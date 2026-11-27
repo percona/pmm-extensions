@@ -342,6 +342,138 @@ class TestRunScan:
         assert "process.argv" not in kept
 
     @pytest.mark.asyncio
+    async def test_folds_in_removal_facts_for_an_uninstall_check(
+        self, session: AsyncSession
+    ) -> None:
+        """Carry a member's credential-free removal facts under the uninstall keys.
+
+        The projection cherry-picks the removal-readiness facts rather than passing the
+        record through, so a secret-bearing field (``process.argv``) and an unrelated
+        public one (``database.set_name``) are both absent, and ``can_elevate`` - which
+        the probe does not measure - is never emitted.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.UNINSTALL_CHECK,
+                subjects=[_subject("m-1", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={
+                "systemd_units": {"mongod": "ActiveState=active"},
+                "owned_packages": ["percona-server-mongodb", "percona-mongodb-mongosh"],
+            },
+            records={
+                "svc-m-1": {
+                    "status": "ok",
+                    "binary_version": "7.0.14",
+                    "marker_run_id": "run-42",
+                    "process": {"argv": ["--keyFile", "/etc/mongod.key"]},
+                    "database": {"set_name": "rs0", "config_sha256": "a" * 64},
+                }
+            },
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        kwargs = ingest.await_args.kwargs
+        assert kwargs["profile"] is ScanProfile.UNINSTALL_CHECK
+        probe_facts = kwargs["probe_facts"]
+        assert probe_facts is not None
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["uninstall_check.marker_present"] is True
+        assert kept["uninstall_check.marker_run_id"] == "run-42"
+        assert kept["uninstall_check.host_reachable"] is True
+        assert kept["uninstall_check.owned_packages"] == [
+            "percona-server-mongodb",
+            "percona-mongodb-mongosh",
+        ]
+        assert kept["uninstall_check.config_sha256"] == "a" * 64
+        assert kept["uninstall_check.binary_version"] == "7.0.14"
+        assert "process.argv" not in kept
+        assert "database.set_name" not in kept
+        assert "uninstall_check.can_elevate" not in kept
+
+    @pytest.mark.asyncio
+    async def test_a_stopped_member_is_stored_from_its_host_removal_facts(
+        self, session: AsyncSession
+    ) -> None:
+        """Store a member whose database did not answer, from its host-level facts.
+
+        A stop-managed member runs no live mongod, so its service probe fails; the
+        removal facts are read without a database login, so the observation is stored
+        and the scan reads ``SUCCESS`` even though no service answered.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.UNINSTALL_CHECK,
+                subjects=[_subject("m-1", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={"owned_packages": ["percona-server-mongodb"]},
+            records={
+                "svc-m-1": {
+                    "status": "failed",
+                    "error": "connection refused",
+                    "marker_run_id": "run-42",
+                }
+            },
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        ingest.assert_awaited_once()
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["uninstall_check.marker_present"] is True
+        assert kept["uninstall_check.marker_run_id"] == "run-42"
+        assert kept["uninstall_check.owned_packages"] == ["percona-server-mongodb"]
+        stored = await ProbeRunManager.get(session, id=run.id)
+        assert stored.status == ProbeRunStatus.SUCCESS
+        assert stored.services_answered == 0
+
+    @pytest.mark.asyncio
+    async def test_an_absent_marker_reads_as_not_present(
+        self, session: AsyncSession
+    ) -> None:
+        """Report a member carrying no install marker as not present, with no run id.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.UNINSTALL_CHECK,
+                subjects=[_subject("m-1", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={"owned_packages": []},
+            records={"svc-m-1": {"status": "ok", "marker_run_id": None}},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["uninstall_check.marker_present"] is False
+        assert "uninstall_check.marker_run_id" not in kept
+        assert kept["uninstall_check.owned_packages"] == []
+
+    @pytest.mark.asyncio
     async def test_partial_when_a_subject_host_did_not_answer(
         self, session: AsyncSession
     ) -> None:
