@@ -42,6 +42,7 @@ gets a 409, instead of dispatching it twice.
 import asyncio
 import logging
 from collections.abc import Callable
+from enum import StrEnum
 from typing import Annotated
 from uuid import UUID
 
@@ -107,12 +108,16 @@ from app.extensions.apps.om_bootstrap.strategy import (
     UninstallStepKind,
 )
 from app.extensions.apps.shared.om.dispatch import dispatch_host_step, HostStepRequest
-from app.extensions.apps.shared.om.executor_adapter import ExecutorTarget
+from app.extensions.apps.shared.om.executor_adapter import (
+    ExecutorObservation,
+    ExecutorTarget,
+)
 from app.extensions.apps.shared.om.step_contract import (
     AgentElevation,
     StepContract,
     StepPrivilege,
     StepResult,
+    StepResultKind,
     StepTargetKind,
 )
 from app.extensions.deps import SessionDep, TasksClient
@@ -276,6 +281,40 @@ class HostStepResponse(BaseModel):
 
     submission_id: str | None
     refusal: StepResult | None
+
+
+class HostStepStatus(StrEnum):
+    """Name one host step's observed lifecycle status, derived from its result.
+
+    The read side of :class:`HostStepResponse`: pmm-managed polls
+    :func:`observe_operation_host_step` and copies this onto its own step.
+
+    :cvar OK: The step's effect is proven present.
+    :cvar FAILED: The step ran and did not achieve its effect.
+    :cvar BLOCKED: A precondition refused the step before it mutated anything.
+    :cvar IN_FLIGHT: The step is still running; it has no result yet.
+    :cvar GONE: The step's task history vanished, so its outcome is unknown.
+    """
+
+    OK = "ok"
+    FAILED = "failed"
+    BLOCKED = "blocked"
+    IN_FLIGHT = "in_flight"
+    GONE = "gone"
+
+
+class HostStepObservation(BaseModel):
+    """Report one submitted host step's current, typed status.
+
+    :param status: The step's observed lifecycle status.
+    :param detail: A bounded, redacted account of a terminal status, or ``None``
+        while the step is still in flight or succeeded. Never a raw stream.
+    :param task_history_id: The Tasks history id backing the step, or ``None``.
+    """
+
+    status: HostStepStatus
+    detail: str | None
+    task_history_id: int | None
 
 
 class FinishRunRequest(BaseModel):
@@ -1276,3 +1315,66 @@ async def dispatch_operation_host_step(
     return HostStepResponse(
         submission_id=outcome.submission_id, refusal=outcome.refusal
     )
+
+
+#: How a known step result maps to the response's lifecycle status. A result OM
+#: observe never produces without ``gone`` (``UNKNOWN``) maps to ``gone`` too.
+_HOST_STEP_STATUS_BY_RESULT_KIND = {
+    StepResultKind.OK: HostStepStatus.OK,
+    StepResultKind.FAILED: HostStepStatus.FAILED,
+    StepResultKind.BLOCKED: HostStepStatus.BLOCKED,
+    StepResultKind.TIMED_OUT: HostStepStatus.FAILED,
+    StepResultKind.UNKNOWN: HostStepStatus.GONE,
+}
+
+
+def _to_host_step_observation(observation: ExecutorObservation) -> HostStepObservation:
+    """Map an executor observation onto the route's typed status response.
+
+    :param observation: The executor's observation of the submission.
+    :return: The step's observed status, bounded detail, and task history id.
+    """
+    if observation.gone:
+        status = HostStepStatus.GONE
+    elif observation.result is None:
+        status = HostStepStatus.IN_FLIGHT
+    else:
+        status = _HOST_STEP_STATUS_BY_RESULT_KIND[observation.result.kind]
+    detail = observation.result.detail if observation.result is not None else None
+    return HostStepObservation(
+        status=status, detail=detail, task_history_id=observation.task_history_id
+    )
+
+
+@router.get("/host-steps/{submission_id}")
+@require_minimum_role(UserRole.ADMIN)
+@admit_service_principal
+async def observe_operation_host_step(
+    submission_id: Annotated[str, StringConstraints(pattern=r"^\d+$")],
+    session: SessionDep,
+    request: Request,
+    tasks_client: TasksClient,
+) -> HostStepObservation:
+    """Read one submitted host step's current status, a pure read.
+
+    The poll side of :func:`dispatch_operation_host_step`: pmm-managed reads this
+    on every tick to learn a dispatched step's real outcome - still in flight,
+    succeeded, failed, or its task history vanished - and never otherwise, since
+    a submit alone leaves the step looking in flight forever. Reads the Tasks
+    history through the executor adapter and maps it to a typed status; it
+    submits nothing and writes no durable state. The read authenticates with PMM
+    Extensions' internal token rather than the caller's, as the run's own read
+    routes do.
+
+    :param submission_id: The submission to observe, the Tasks history id the
+        dispatch returned.
+    :param session: The database session; unused by the read, held by the adapter.
+    :param request: The current request.
+    :param tasks_client: The Tasks API client, authenticated here with PMM
+        Extensions' internal token rather than the caller's.
+    :return: The step's observed status, bounded detail, and task history id.
+    """
+    adapter = ExecArtifactAdapter(session, tasks_client, request)
+    with tasks_client.auth(get_internal_token()):
+        observation = await adapter.observe(submission_id)
+    return _to_host_step_observation(observation)
