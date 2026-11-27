@@ -39,14 +39,17 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, UTC
 from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func
+from sqlalchemy.dialects import postgresql
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.extensions.apps.shared.models import OmRun
 from app.extensions.apps.shared.om.config import om_schema
 from app.extensions.apps.shared.om.executor_adapter import (
     ExecutorAdapter,
@@ -67,6 +70,7 @@ __all__ = [
     "RecordedDispatch",
     "descriptor_fingerprint",
     "dispatch_host_step",
+    "ensure_run",
     "record_dispatch",
 ]
 
@@ -119,6 +123,36 @@ def descriptor_fingerprint(
         separators=(",", ":"),
     )
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+async def ensure_run(
+    session: AsyncSession, run_id: UUID, kind: str, catalogue_version: int
+) -> None:
+    """Create the shared run row for an operation, if no run exists for its id yet.
+
+    pmm-managed's driver keys the run by its operation id, and the dispatch function
+    refuses a dispatch whose run row is missing. The run is created empty and its
+    ``kind`` and ``catalogue_version`` are pinned here, once; a repeat for an existing
+    id is a no-op, so the first call wins and a later one cannot re-pin the run. The
+    caller commits the session.
+
+    :param session: The session to write through; the caller commits it.
+    :param run_id: The operation id the run is keyed by.
+    :param kind: The operation kind pmm-managed negotiated for this run.
+    :param catalogue_version: The step-catalogue version to pin on the run.
+    """
+    statement = (
+        postgresql.insert(OmRun.__table__)
+        .values(
+            id=run_id,
+            created_at=datetime.now(UTC),
+            kind=kind,
+            catalogue_version=catalogue_version,
+            epoch=0,
+        )
+        .on_conflict_do_nothing(index_elements=["id"])
+    )
+    await session.execute(statement)
 
 
 async def record_dispatch(
