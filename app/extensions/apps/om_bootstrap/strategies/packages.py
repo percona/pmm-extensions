@@ -1542,11 +1542,27 @@ class PackagesInstallStrategy:
         return _owned_step(remove, run_id, timeout_s=120)
 
     def _rollback_remove_data(self, spec: BootstrapSpec, run_id: str) -> StepAction:
-        """Remove the data directory, then the ownership marker, as the last step.
+        """Remove the data directory path-safely, then the ownership marker last.
+
+        Resolve the data path on the host and refuse a symlink, the filesystem root
+        or a mount point before removing it, so a swapped or misconfigured path
+        cannot delete an unrelated tree. The marker is removed after the data path,
+        so a retried rollback still runs.
 
         :param spec: The host's bootstrap spec; only its data path is read.
         :param run_id: The run the rollback belongs to.
         :return: The step action.
         """
-        body = f"rm -rf {shlex.quote(spec.data_path)}\nrm -f {OWNERSHIP_MARKER_PATH}"
+        data_path = shlex.quote(spec.data_path)
+        body = (
+            f"d={data_path}\n"
+            'if [ -L "$d" ]; then echo "refusing to remove symlinked data path $d" >&2; exit 1; fi\n'
+            'if [ -e "$d" ]; then\n'
+            '  real=$(realpath -- "$d") || { echo "cannot resolve data path $d" >&2; exit 1; }\n'
+            '  [ "$real" != / ] || { echo "refusing to remove the filesystem root" >&2; exit 1; }\n'
+            '  if mountpoint -q -- "$real"; then echo "refusing to remove mount point $real" >&2; exit 1; fi\n'
+            '  rm -rf -- "$real"\n'
+            "fi\n"
+            f"rm -f {OWNERSHIP_MARKER_PATH}"
+        )
         return _owned_step(body, run_id, timeout_s=60)
