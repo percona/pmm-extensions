@@ -42,6 +42,7 @@ __all__ = [
     "DerivedCapability",
     "build_capability_script",
     "capability_facts",
+    "elevation_runs_anything",
     "parse_capability_report",
 ]
 
@@ -168,6 +169,18 @@ def _derived(
     if elevation is AgentElevation.SUDO_LIMITED and sudo_grants:
         return DerivedCapability.VIA_ELEVATION
     return DerivedCapability.NO
+
+
+def elevation_runs_anything(elevation: str) -> bool:
+    """Return whether a measured elevation runs any command without a per-command grant.
+
+    ``root`` and ``sudo_all`` run anything; ``sudo_limited`` runs only the commands it
+    is granted, and ``blocked_no_new_privileges`` and ``none`` run nothing elevated.
+
+    :param elevation: The ``agent.elevation`` wire value a scan observed.
+    :return: Whether a privileged step needing no per-command grant can run.
+    """
+    return elevation in {member.value for member in _ELEVATION_RUNS_ANYTHING}
 
 
 def capability_facts(output: str) -> dict[str, str]:
