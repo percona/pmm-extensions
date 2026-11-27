@@ -477,11 +477,17 @@ async def delete_estate_host(node_id: str, session: SessionDep) -> None:
 
 @router.delete("/services/{service_id}", status_code=http_status.HTTP_204_NO_CONTENT)
 @require_minimum_role(UserRole.ADMIN)
+@admit_service_principal
 async def delete_estate_service(service_id: str, session: SessionDep) -> None:
     """Forget one service, leaving its host alone.
 
     Same contract as deleting a host: for a row PMM no longer has, and no defence
     against one it still does.
+
+    pmm-managed calls this from an uninstall's ``uninstall_forget`` step, which runs
+    in its background runner with no user behind it, so the route admits
+    ``EXTENSIONS_INTERNAL_TOKEN``'s principal past the admin gate. The host route
+    stays admin-only: no background work forgets a whole host.
 
     :param service_id: PMM's service id.
     :param session: The database session.
