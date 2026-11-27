@@ -1732,6 +1732,7 @@ def _host_step_body(
     """
     return {
         "run_id": str(uuid4()),
+        "kind": "uninstall",
         "idempotency_key": "op/run/remove/1",
         "epoch": 3,
         "catalogue_version": 1,
