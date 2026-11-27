@@ -61,6 +61,8 @@ SERVICE_PRINCIPAL_ROUTES: Final = frozenset(
         # pmm-managed: the switch, and a scoped refresh after an install.
         ("extensions", "PUT", "/api/apps/om_inventory/enabled"),
         ("extensions", "POST", "/api/apps/om_inventory/runs"),
+        # pmm-managed: an uninstall forgets the removed member's service.
+        ("extensions", "DELETE", "/api/apps/om_inventory/services/{service_id}"),
         # pmm-managed: the bootstrap stepper.
         (
             "extensions",
