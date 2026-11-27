@@ -239,11 +239,16 @@ class HostStepParams(BaseModel):
         installing operation already recorded it, so no inventory lookup is
         needed.
     :param data_path: Where mongod stored its data on the member host.
+    :param log_path: Where mongod wrote its log on the member host, so the
+        teardown removes it. Optional: a plan sealed before it was carried, or
+        for a member whose install never recorded it, still has the packaged
+        unit's own log files removed.
     """
 
     owner_run_id: UUID
     os: OperatingSystem
     data_path: str = Field(pattern=_ABSOLUTE_PATH_PATTERN)
+    log_path: str | None = Field(default=None, pattern=_ABSOLUTE_PATH_PATTERN)
 
 
 class HostStepWrite(BaseModel):
@@ -1280,6 +1285,7 @@ async def dispatch_operation_host_step(
         owner_run_id=body.params.owner_run_id,
         os_=body.params.os,
         data_path=body.params.data_path,
+        log_path=body.params.log_path,
     )
     contract = StepContract(
         privilege=StepPrivilege.ROOT,
@@ -1295,6 +1301,7 @@ async def dispatch_operation_host_step(
             "owner_run_id": str(body.params.owner_run_id),
             "os": body.params.os.value,
             "data_path": body.params.data_path,
+            "log_path": body.params.log_path or "",
         },
     )
     adapter = ExecArtifactAdapter(
