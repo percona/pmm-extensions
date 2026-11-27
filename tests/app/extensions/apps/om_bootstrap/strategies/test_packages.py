@@ -34,11 +34,14 @@ from app.extensions.apps.om_bootstrap.strategies import packages
 from app.extensions.apps.om_bootstrap.strategies.packages import (
     _mongosh_eval_command,
     _with_loopback,
+    build_uninstall_action,
     CONFIG_PATH,
     KEY_FILE_PATH,
+    MONGOD_UNIT,
     OWNERSHIP_MARKER_PATH,
     PackagesInstallStrategy,
     PID_FILE_PATH,
+    PSMDB_PACKAGE,
 )
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
@@ -50,6 +53,7 @@ from app.extensions.apps.om_bootstrap.strategy import (
     StepAction,
     StepRecord,
     StepStatus,
+    UninstallStepKind,
 )
 from app.extensions.apps.shared.om.task_failure import describe_task_failure
 from app.tasks.execution.executors.nomad.steps import NomadStep
@@ -2432,3 +2436,92 @@ class TestInstallManifest:
     def test_reads_the_channel_from_the_major_version(self) -> None:
         """Select the channel from major.minor, so a patch version maps the same."""
         assert packages.install_manifest("8.0.4").repo == "psmdb-80"
+
+
+class TestBuildUninstallAction:
+    """Assert the uninstall actions reuse the install rollback builders."""
+
+    _OWNER = UUID("11111111-1111-1111-1111-111111111111")
+    _DATA_PATH = "/var/lib/mongo"
+
+    def _stop_body(self) -> str:
+        """Return the shell body of the uninstall-stop action."""
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_STOP,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=self._DATA_PATH,
+        )
+        assert action.command[:2] == ["sh", "-c"]
+        return action.command[2]
+
+    def _remove_body(self, os_: OperatingSystem = OperatingSystem.UBUNTU) -> str:
+        """Return the shell body of the uninstall-remove action."""
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_REMOVE,
+            owner_run_id=self._OWNER,
+            os_=os_,
+            data_path=self._DATA_PATH,
+        )
+        assert action.command[:2] == ["sh", "-c"]
+        return action.command[2]
+
+    def test_stop_disables_mongod_behind_the_marker_guard(self) -> None:
+        """Stop and disable mongod only on a host this install still owns."""
+        body = self._stop_body()
+
+        assert f"systemctl disable --now {MONGOD_UNIT}" in body
+        assert OWNERSHIP_MARKER_PATH in body
+        assert str(self._OWNER) in body
+
+    def test_remove_is_one_action_under_one_token(self) -> None:
+        """Compose the whole removal into a single host action."""
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_REMOVE,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=self._DATA_PATH,
+        )
+
+        assert action.command[0] == "sh"
+
+    def test_remove_runs_every_teardown_builder(self) -> None:
+        """Remove the config, keyFile, package and data in the composed action."""
+        body = self._remove_body()
+
+        assert f"rm -f {CONFIG_PATH}" in body
+        assert f"rm -f {KEY_FILE_PATH}" in body
+        assert PSMDB_PACKAGE in body
+        assert self._DATA_PATH in body
+
+    def test_remove_takes_the_data_and_marker_last(self) -> None:
+        """Order the data directory and the ownership marker after every other step."""
+        body = self._remove_body()
+
+        assert (
+            body.index(f"rm -f {CONFIG_PATH}")
+            < body.index(f"rm -f {KEY_FILE_PATH}")
+            < body.index(PSMDB_PACKAGE)
+            < body.index(self._DATA_PATH)
+            < body.rindex(OWNERSHIP_MARKER_PATH)
+        )
+
+    def test_remove_reuses_the_path_safe_data_removal(self) -> None:
+        """Keep the committed symlink and mount-point refusals in the composed action."""
+        body = self._remove_body()
+
+        assert "refusing to remove symlinked data path" in body
+        assert "refusing to remove mount point" in body
+        assert "rm -rf -- " in body
+
+    def test_remove_is_marker_guarded(self) -> None:
+        """Do nothing unless the host's marker still holds the owning install run."""
+        body = self._remove_body()
+
+        assert OWNERSHIP_MARKER_PATH in body
+        assert str(self._OWNER) in body
+
+    def test_remove_uses_the_hosts_package_manager(self) -> None:
+        """Purge with dnf on Rocky and apt-get on Ubuntu."""
+        assert "dnf remove" in self._remove_body(OperatingSystem.ROCKY)
+        assert "apt-get remove" in self._remove_body(OperatingSystem.UBUNTU)

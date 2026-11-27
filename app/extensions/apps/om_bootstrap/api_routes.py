@@ -49,6 +49,7 @@ import aiohttp
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi import status as http_status
 from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy.exc import DBAPIError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.deps import admit_service_principal, require_minimum_role
@@ -61,11 +62,12 @@ from app.core.exceptions import (
 from app.core.requests import RemoteAPI
 from app.core.security import get_internal_token
 from app.core.utils.date_time import utc_now
-from app.core.utils.fields import UTCDatetime
+from app.core.utils.fields import NonEmptyStr, UTCDatetime
 from app.extensions.apps.framework.api import schema_endpoint
 from app.extensions.apps.om_bootstrap.crud import BootstrapRunManager
 from app.extensions.apps.om_bootstrap.deps import LockedRun
 from app.extensions.apps.om_bootstrap.dispatch import cleanup_run_scripts, dispatch_step
+from app.extensions.apps.om_bootstrap.executor import ExecArtifactAdapter
 from app.extensions.apps.om_bootstrap.models import BootstrapRun, BootstrapRunStatus
 from app.extensions.apps.om_bootstrap.persistence import (
     dump_host_states,
@@ -86,6 +88,7 @@ from app.extensions.apps.om_bootstrap.releases import (
 from app.extensions.apps.om_bootstrap.schema import om_bootstrap_schema
 from app.extensions.apps.om_bootstrap.strategies import strategy_for
 from app.extensions.apps.om_bootstrap.strategies.packages import (
+    build_uninstall_action,
     install_manifest,
     InstallManifest,
 )
@@ -101,6 +104,16 @@ from app.extensions.apps.om_bootstrap.strategy import (
     StepAction,
     StepRecord,
     StepStatus,
+    UninstallStepKind,
+)
+from app.extensions.apps.shared.om.dispatch import dispatch_host_step, HostStepRequest
+from app.extensions.apps.shared.om.executor_adapter import ExecutorTarget
+from app.extensions.apps.shared.om.step_contract import (
+    AgentElevation,
+    StepContract,
+    StepPrivilege,
+    StepResult,
+    StepTargetKind,
 )
 from app.extensions.deps import SessionDep, TasksClient
 
@@ -203,6 +216,66 @@ class DispatchStepRequest(BaseModel):
     """
 
     params: dict[str, str] = {}
+
+
+class HostStepParams(BaseModel):
+    """Carry the sealed per-member plan a host step needs, from the operation.
+
+    :param owner_run_id: The install run whose on-host ownership marker the
+        teardown is scoped to - the run that installed this member, not the
+        uninstall operation's own run. The reused rollback builders act only
+        when the host's marker still holds it.
+    :param os: The member host's OS, for the package manager the removal uses.
+        Carried in the sealed plan rather than resolved from ``node_id``: the
+        installing operation already recorded it, so no inventory lookup is
+        needed.
+    :param data_path: Where mongod stored its data on the member host.
+    """
+
+    owner_run_id: UUID
+    os: OperatingSystem
+    data_path: str = Field(pattern=_ABSOLUTE_PATH_PATTERN)
+
+
+class HostStepWrite(BaseModel):
+    """Request one operation host step, dispatched through the executor adapter.
+
+    :param run_id: The shared Operations run (``om_run``) this dispatch belongs
+        to - the uninstall operation's own run, not the install marker's.
+    :param idempotency_key: The dispatch's canonical identity; a repeat under it
+        re-submits the same job rather than starting a second.
+    :param epoch: The leader epoch the caller holds.
+    :param catalogue_version: The step-catalogue version pinned on the run.
+    :param node_id: The PMM node the step targets.
+    :param step_kind: Which coarse teardown step to run on the member host.
+    :param target: The executor-side host name the step runs on.
+    :param params: The sealed per-member plan the step needs.
+    :param measured: The host's measured elevation capability, gated fail-closed
+        against the step's ``root`` privilege before anything is submitted.
+    """
+
+    run_id: UUID
+    idempotency_key: NonEmptyStr
+    epoch: int
+    catalogue_version: int
+    node_id: NonEmptyStr
+    step_kind: UninstallStepKind
+    target: HostName
+    params: HostStepParams
+    measured: AgentElevation
+
+
+class HostStepResponse(BaseModel):
+    """Report one host step's dispatch outcome, with exactly one field set.
+
+    :param submission_id: The accepted submission to observe for the step's
+        result, or ``None`` when the step was refused before submit.
+    :param refusal: The terminal result when the privilege gate refused the step
+        before anything was submitted, or ``None`` when it was submitted.
+    """
+
+    submission_id: str | None
+    refusal: StepResult | None
 
 
 class FinishRunRequest(BaseModel):
@@ -1122,3 +1195,84 @@ async def cancel_run(  # raises-family-ok: the ordering test injects a fault the
         await _stop_running_steps(tasks_client, states, run_steps)
 
     return _run_response(run)
+
+
+@router.post("/host-steps", status_code=http_status.HTTP_202_ACCEPTED)
+@require_minimum_role(UserRole.ADMIN)
+@admit_service_principal
+async def dispatch_operation_host_step(
+    body: HostStepWrite,
+    session: SessionDep,
+    request: Request,
+    tasks_client: TasksClient,
+) -> HostStepResponse:
+    """Dispatch one operation host step through the exec-artifact executor adapter.
+
+    The generic host-step seam the shared Operations lifecycle drives: it builds
+    the step's argv by reusing the install strategy's own rollback builders
+    (:func:`~app.extensions.apps.om_bootstrap.strategies.packages.build_uninstall_action`),
+    gates the step's ``root`` privilege against the host's measured elevation
+    fail-closed, records the dispatch and submits it under the recorded token, so
+    a retry re-submits the same job rather than a second one. It returns as soon
+    as the dispatch is accepted - the step's own result is read later by
+    observing the returned submission - the same fire-and-forget shape the run's
+    own dispatch routes commit to. The dispatch authenticates with PMM
+    Extensions' internal token rather than the caller's.
+
+    :param body: The host step to dispatch.
+    :param session: The database session the dispatch is recorded through.
+    :param request: The current request, whose host builds the artifact download
+        URL the executor fetches the step's script from.
+    :param tasks_client: The Tasks API client, authenticated here with PMM
+        Extensions' internal token rather than the caller's.
+    :raises HTTPConflictException: When the record function refuses the dispatch
+        - a stale leader epoch, a drifted descriptor, or a cancelled key.
+    :return: The accepted submission to observe, or the privilege gate's refusal.
+    """
+    action = build_uninstall_action(
+        body.step_kind,
+        owner_run_id=body.params.owner_run_id,
+        os_=body.params.os,
+        data_path=body.params.data_path,
+    )
+    contract = StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+        destroy_intent=body.step_kind is UninstallStepKind.UNINSTALL_STOP,
+    )
+    host_request = HostStepRequest(
+        contract=contract,
+        argv=action.command,
+        params={
+            "step_kind": body.step_kind.value,
+            "owner_run_id": str(body.params.owner_run_id),
+            "os": body.params.os.value,
+            "data_path": body.params.data_path,
+        },
+    )
+    adapter = ExecArtifactAdapter(
+        session, tasks_client, request, step_timeout_s=action.timeout_s
+    )
+    try:
+        with tasks_client.auth(get_internal_token()):
+            outcome = await dispatch_host_step(
+                session,
+                adapter,
+                host_request,
+                run_id=body.run_id,
+                idempotency_key=body.idempotency_key,
+                epoch=body.epoch,
+                catalogue_version=body.catalogue_version,
+                node_id=body.node_id,
+                target=ExecutorTarget(identifier=body.target),
+                measured=body.measured,
+            )
+    except DBAPIError as exc:
+        raise HTTPConflictException(
+            detail="the dispatch was refused: a stale leader epoch, a drifted "
+            "descriptor, or a cancelled key"
+        ) from exc
+    return HostStepResponse(
+        submission_id=outcome.submission_id, refusal=outcome.refusal
+    )
