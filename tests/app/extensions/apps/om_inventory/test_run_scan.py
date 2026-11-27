@@ -49,6 +49,7 @@ from app.extensions.apps.om_inventory.service import (
     run_scan,
 )
 from app.extensions.apps.shared.om.classification import ingestible_facts
+from app.extensions.apps.shared.om.step_contract import AgentElevation
 
 _SUBJECT_PORT = 27019
 _CACHED_PORT = 27018
@@ -349,8 +350,9 @@ class TestRunScan:
 
         The projection cherry-picks the removal-readiness facts rather than passing the
         record through, so a secret-bearing field (``process.argv``) and an unrelated
-        public one (``database.set_name``) are both absent, and ``can_elevate`` - which
-        the probe does not measure - is never emitted.
+        public one (``database.set_name``) are both absent, while the agent's measured
+        elevation is carried under ``agent.elevation`` with the ``can_elevate`` the
+        teardown gates on.
 
         :param session: The database session.
         """
@@ -366,6 +368,7 @@ class TestRunScan:
             host_record={
                 "systemd_units": {"mongod": "ActiveState=active"},
                 "owned_packages": ["percona-server-mongodb", "percona-mongodb-mongosh"],
+                "capability_report": "nnp=0\neuid=0\n",
             },
             records={
                 "svc-m-1": {
@@ -395,9 +398,105 @@ class TestRunScan:
         ]
         assert kept["uninstall_check.config_sha256"] == "a" * 64
         assert kept["uninstall_check.binary_version"] == "7.0.14"
+        assert kept["uninstall_check.can_elevate"] is True
+        assert kept["agent.elevation"] == AgentElevation.ROOT.value
         assert "process.argv" not in kept
         assert "database.set_name" not in kept
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("capability_report", "can_elevate", "elevation"),
+        [
+            (
+                "nnp=0\neuid=1000\nsudo_any=1\nsudo_all=1\n",
+                True,
+                AgentElevation.SUDO_ALL,
+            ),
+            (
+                "nnp=0\neuid=1000\nsudo_any=0\nsudo_all=0\n",
+                False,
+                AgentElevation.NONE,
+            ),
+            ("nnp=1\neuid=0\n", False, AgentElevation.BLOCKED_NO_NEW_PRIVILEGES),
+        ],
+        ids=["sudo-all-elevates", "none-does-not", "nnp-beats-root"],
+    )
+    async def test_elevation_outcomes_gate_can_elevate(
+        self,
+        session: AsyncSession,
+        capability_report: str,
+        elevation: AgentElevation,
+        *,
+        can_elevate: bool,
+    ) -> None:
+        """Project the measured elevation into the teardown's ``can_elevate`` gate.
+
+        An elevation that runs any command (``root``/``sudo_all``) sets ``can_elevate``;
+        one that runs nothing elevated (``none``, ``NoNewPrivileges``) clears it, so a
+        host that would refuse the teardown fails readiness rather than running it.
+
+        :param session: The database session.
+        :param capability_report: The capability probe output the host returned.
+        :param can_elevate: The gate the report derives.
+        :param elevation: The measured elevation the report derives.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.UNINSTALL_CHECK,
+                subjects=[_subject("m-1", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={
+                "owned_packages": ["percona-server-mongodb"],
+                "capability_report": capability_report,
+            },
+            records={"svc-m-1": {"status": "ok", "marker_run_id": "run-42"}},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["uninstall_check.can_elevate"] is can_elevate
+        assert kept["agent.elevation"] == elevation.value
+
+    @pytest.mark.asyncio
+    async def test_unmeasured_elevation_omits_the_gate(
+        self, session: AsyncSession
+    ) -> None:
+        """Omit ``can_elevate`` when the host returned no capability report.
+
+        A host whose capability probe did not run leaves elevation unmeasured rather
+        than reading as elevatable; the gate is absent, so readiness waits for it rather
+        than passing on a faked fact.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.UNINSTALL_CHECK,
+                subjects=[_subject("m-1", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={"owned_packages": ["percona-server-mongodb"]},
+            records={"svc-m-1": {"status": "ok", "marker_run_id": "run-42"}},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["uninstall_check.marker_present"] is True
         assert "uninstall_check.can_elevate" not in kept
+        assert "agent.elevation" not in kept
 
     @pytest.mark.asyncio
     async def test_a_stopped_member_is_stored_from_its_host_removal_facts(
@@ -740,6 +839,16 @@ class TestBuildConfigScanUnits:
     def test_the_monitored_sweep_config_is_unchanged(self) -> None:
         """Leave ``scan_units`` out of the config when the sweep sends none."""
         assert "scan_units" not in json.loads(build_config([]))
+
+    def test_removal_scan_embeds_the_capability_probe(self) -> None:
+        """Ship the capability script so the payload measures the agent's elevation."""
+        config = json.loads(build_config([], collect_removal=True))
+        assert config["collect_removal"] is True
+        assert "/proc/self/status" in config["capability_probe"]
+
+    def test_a_non_removal_scan_embeds_no_capability_probe(self) -> None:
+        """Leave the capability script out of every other profile's config."""
+        assert "capability_probe" not in json.loads(build_config([]))
 
 
 class TestProbeFactClassification:

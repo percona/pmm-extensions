@@ -103,6 +103,10 @@ from app.extensions.apps.om_inventory.payload.probe import (
     CLUSTER_ROLE_CONFIGSVR,
     STATUS_FAILED,
 )
+from app.extensions.apps.shared.om.capability import (
+    capability_facts,
+    elevation_runs_anything,
+)
 from app.extensions.apps.shared.om.classification import FactClass
 from app.extensions.config import extensions_settings
 from app.extensions.db import get_async_session_maker
@@ -1488,8 +1492,10 @@ def _scan_terminal_status(observed: int, total: int) -> ProbeRunStatus:
 #: path (the path alone, never the keyFile's secret contents). The ``uninstall_check``
 #: entries are the credential-free removal-readiness facts :func:`_uninstall_check_facts`
 #: derives, not raw record leaves - marker presence and its sealed-match run id, host
-#: reachability, the owned-package set, and the config and binary fingerprints. Every
-#: other field a record carries is left unclassified so ``ingestible_facts`` drops it
+#: reachability, the owned-package set, the config and binary fingerprints, and the
+#: agent's measured elevation (``agent.elevation``) with the ``can_elevate`` the teardown
+#: gates on. Every other field a record carries is left unclassified so
+#: ``ingestible_facts`` drops it
 #: fail-closed - a process ``argv`` (credentials), ``database.raw`` (the raw command
 #: output), the database error detail, the host name, and the repository facts.
 PROBE_FACT_ALLOWLIST: frozenset[str] = frozenset(
@@ -1527,6 +1533,8 @@ PROBE_FACT_ALLOWLIST: frozenset[str] = frozenset(
         "uninstall_check.owned_packages",
         "uninstall_check.config_sha256",
         "uninstall_check.binary_version",
+        "uninstall_check.can_elevate",
+        "agent.elevation",
     }
 )
 
@@ -1628,18 +1636,20 @@ def _uninstall_check_facts(
 
     Uninstall readiness is credential-free: the facts a teardown decision needs are the
     on-host install marker (the proof the deployment is PMM's own to remove), the owned
-    package set, and the installed binary and config fingerprints - all read without a
-    database login, so they survive a member whose mongod is stopped and whose service
-    record reports a failed probe. The member answered the dispatch to be ingested at
-    all, so ``host_reachable`` is ``True``; an unreachable member yields no observation
-    and reads as missing rather than reachable. ``marker_present`` is derived so the
-    consumer gates on a ready-or-not fact, and the run id, owned packages, config hash
-    and binary version are carried only when the probe read them.
+    package set, the installed binary and config fingerprints, and the agent's measured
+    elevation - all read without a database login, so they survive a member whose mongod
+    is stopped and whose service record reports a failed probe. The member answered the
+    dispatch to be ingested at all, so ``host_reachable`` is ``True``; an unreachable
+    member yields no observation and reads as missing rather than reachable.
+    ``marker_present`` and ``can_elevate`` are derived so the consumer gates on
+    ready-or-not facts, and the run id, owned packages, config hash, binary version and
+    elevation are carried only when the probe read them.
 
     :param record: The member's own probe record, or ``None`` when its host answered but
         the member returned none; the marker run id, binary version and config hash are
         read from it.
-    :param host_record: The host's own probe record, carrying the owned-package set.
+    :param host_record: The host's own probe record, carrying the owned-package set and
+        the capability report the agent's elevation is read from.
     :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
     """
     record = record or {}
@@ -1657,7 +1667,13 @@ def _uninstall_check_facts(
         uninstall_check["binary_version"] = record["binary_version"]
     if database.get("config_sha256") is not None:
         uninstall_check["config_sha256"] = database["config_sha256"]
-    return _probe_facts_from_record({"uninstall_check": uninstall_check})
+    facts: dict[str, Any] = {"uninstall_check": uninstall_check}
+    capability_report = host_record.get("capability_report")
+    if capability_report:
+        elevation = capability_facts(capability_report)["agent.elevation"]
+        uninstall_check["can_elevate"] = elevation_runs_anything(elevation)
+        facts["agent"] = {"elevation": elevation}
+    return _probe_facts_from_record(facts)
 
 
 async def _ingest_subjects(
