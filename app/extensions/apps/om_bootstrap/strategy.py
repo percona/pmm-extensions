@@ -91,6 +91,23 @@ class OperatingSystem(StrEnum):
     ROCKY = "rocky"
 
 
+class UninstallStepKind(StrEnum):
+    """Name one coarse host step an uninstall operation dispatches.
+
+    The pmm-managed uninstall kind emits these two; each maps to the install
+    strategy's own rollback builders so teardown reuses exactly what install
+    laid down. ``UNINSTALL_REMOVE`` composes the config, keyFile, package and
+    data removals into one host action, the data directory and the ownership
+    marker last.
+
+    :cvar UNINSTALL_STOP: Stop and disable mongod.
+    :cvar UNINSTALL_REMOVE: Remove the config, keyFile, package and data.
+    """
+
+    UNINSTALL_STOP = "uninstall_stop"
+    UNINSTALL_REMOVE = "uninstall_remove"
+
+
 #: No whitespace or other control characters. ``replica_set_name``, the run-level
 #: ``bind_ip`` and :attr:`MemberConfig.bind_ip` all land in ``mongod.conf``
 #: (``_mongod_config``, strategies/packages.py), which already writes them as
