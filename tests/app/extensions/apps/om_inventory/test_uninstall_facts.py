@@ -103,3 +103,22 @@ def test_collect_owned_packages_is_empty_without_a_package_manager() -> None:
     """Return an empty list on a host with no supported package manager."""
     with patch.object(probe.shutil, "which", return_value=None):
         assert probe.collect_owned_packages() == []
+
+
+def test_collect_capability_report_runs_the_script() -> None:
+    """Run the dispatcher's capability script and return its report."""
+    with patch.object(
+        probe, "run_command", return_value="nnp=0\neuid=0\n"
+    ) as run_command:
+        report = probe.collect_capability_report("#!/bin/sh\necho euid=$(id -u)\n")
+
+    assert report == "nnp=0\neuid=0\n"
+    run_command.assert_called_once_with(["sh", "-c", "#!/bin/sh\necho euid=$(id -u)\n"])
+
+
+def test_collect_capability_report_is_none_without_a_script() -> None:
+    """Return ``None`` without running anything when the scan sent no script."""
+    with patch.object(probe, "run_command") as run_command:
+        assert probe.collect_capability_report(None) is None
+
+    run_command.assert_not_called()

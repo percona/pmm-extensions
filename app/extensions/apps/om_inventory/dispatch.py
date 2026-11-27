@@ -49,6 +49,7 @@ from app.extensions.apps.om_inventory import payload as payload_pkg
 from app.extensions.apps.om_inventory.config import om_inventory_settings
 from app.extensions.apps.om_inventory.mapping import MappedService
 from app.extensions.apps.om_inventory.models import ScanFailure
+from app.extensions.apps.shared.om.capability import build_capability_script
 from app.extensions.apps.shared.om.task_failure import (
     describe_task_failure,
     failed_step,
@@ -359,8 +360,9 @@ def build_config(
         presence also turns on the ``pbm status`` read. ``None`` on the monitored
         sweep, which leaves the config, and so the payload's work, unchanged.
     :param collect_removal: Whether the payload also reports the install marker, owned
-        packages and removal sizes an uninstall-readiness scan needs. ``False`` on
-        every other profile, which leaves the payload's work unchanged.
+        packages, removal sizes and the agent's elevation an uninstall-readiness scan
+        needs. ``False`` on every other profile, which leaves the payload's work
+        unchanged.
     :return: The JSON config placed in ``meta.config``.
     """
     config: dict[str, Any] = {
@@ -389,6 +391,11 @@ def build_config(
         config["scan_units"] = list(scan_units)
     if collect_removal:
         config["collect_removal"] = True
+        # Uninstall readiness reads only the host-wide elevation, which is
+        # path-independent, so the per-member file tests are left empty.
+        config["capability_probe"] = build_capability_script(
+            config_path="", keyfile_path=""
+        )
     return json.dumps(config, separators=(",", ":"), sort_keys=True)
 
 
