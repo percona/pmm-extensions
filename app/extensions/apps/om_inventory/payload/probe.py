@@ -1122,6 +1122,24 @@ def collect_owned_packages():
     return sorted(name for name in candidates if _owns_package(name))
 
 
+def collect_capability_report(script):
+    """Run the agent capability probe the dispatcher built and return its report.
+
+    The dispatcher builds the POSIX shell script on the server, where the capability
+    rules live, and ships it in the config; this host runs it in the same executor
+    context the teardown steps will run in, so the measured elevation is the one those
+    steps actually get. Best-effort, like every other host probe: a run that fails
+    yields ``None`` and the consumer reads elevation as unmeasured.
+
+    :param script: The capability script the config carried, or ``None`` when the scan
+        requested no capability probe.
+    :return: The script's stdout, or ``None`` when no script ran or the run failed.
+    """
+    if not script:
+        return None
+    return run_command(["sh", "-c", script])
+
+
 def _owns_package(name):
     """Return whether ``name`` is a package a PMM MongoDB install owns.
 
@@ -1274,9 +1292,13 @@ def main():
         host_record["pbm_status"] = run_command(["pbm", "status", "--out", "json"])
 
     # An uninstall-readiness scan reports what a teardown would own and remove. The
-    # packages are a host property; the marker and sizes are per member, below.
+    # packages and the agent's elevation are host properties; the marker and sizes are
+    # per member, below.
     if config.get("collect_removal"):
         host_record["owned_packages"] = collect_owned_packages()
+        host_record["capability_report"] = collect_capability_report(
+            config.get("capability_probe")
+        )
 
     print(json.dumps(host_record, default=str), flush=True)
 
