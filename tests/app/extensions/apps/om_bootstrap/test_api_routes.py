@@ -1722,14 +1722,23 @@ def _host_step_body(
     step_kind: UninstallStepKind,
     measured: AgentElevation,
     data_path: str = "/var/lib/mongo",
+    log_path: str | None = None,
 ) -> dict:
     """Build a realistic host-step request body.
 
     :param step_kind: The coarse teardown step to request.
     :param measured: The host's measured elevation.
     :param data_path: Where mongod stored its data.
+    :param log_path: Where mongod wrote its log, omitted from the plan when ``None``.
     :return: The JSON body.
     """
+    params = {
+        "owner_run_id": str(_OWNER_RUN_ID),
+        "os": OperatingSystem.UBUNTU.value,
+        "data_path": data_path,
+    }
+    if log_path is not None:
+        params["log_path"] = log_path
     return {
         "run_id": str(uuid4()),
         "kind": "uninstall",
@@ -1739,11 +1748,7 @@ def _host_step_body(
         "node_id": "node-1",
         "step_kind": step_kind.value,
         "target": "node00",
-        "params": {
-            "owner_run_id": str(_OWNER_RUN_ID),
-            "os": OperatingSystem.UBUNTU.value,
-            "data_path": data_path,
-        },
+        "params": params,
         "measured": measured.value,
     }
 
@@ -1821,6 +1826,39 @@ class TestDispatchOperationHostStep:
         )
         assert dispatched.await_args.kwargs["measured"] is AgentElevation.ROOT
         assert dispatched.await_args.kwargs["node_id"] == "node-1"
+
+    def test_the_sealed_log_path_reaches_the_removal(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Build the remove argv from the log path the operation sealed."""
+        dispatched = AsyncMock(
+            return_value=HostStepDispatch(submission_id="sub-9", refusal=None)
+        )
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.dispatch_host_step", dispatched
+        ):
+            api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/host-steps",
+                json=_host_step_body(
+                    step_kind=UninstallStepKind.UNINSTALL_REMOVE,
+                    measured=AgentElevation.ROOT,
+                    log_path="/srv/logs/mongod.log",
+                ),
+            )
+
+        host_request = dispatched.await_args.args[2]
+        assert (
+            host_request.argv
+            == build_uninstall_action(
+                UninstallStepKind.UNINSTALL_REMOVE,
+                owner_run_id=_OWNER_RUN_ID,
+                os_=OperatingSystem.UBUNTU,
+                data_path="/var/lib/mongo",
+                log_path="/srv/logs/mongod.log",
+            ).command
+        )
+        assert "/srv/logs/mongod.log" in host_request.argv[2]
+        assert host_request.params["log_path"] == "/srv/logs/mongod.log"
 
 
 def _observing_tasks_api(
