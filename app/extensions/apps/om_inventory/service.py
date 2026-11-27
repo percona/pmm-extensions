@@ -1485,10 +1485,13 @@ def _scan_terminal_status(observed: int, total: int) -> ProbeRunStatus:
 #: The probe-record fields a scan keeps as public facts: OS and kernel identity,
 #: process liveness, the installed binary, MongoDB topology, version and state, and
 #: the config file's own non-secret facts - its path, the TLS mode and the keyFile
-#: path (the path alone, never the keyFile's secret contents). Every other field a
-#: record carries is left unclassified so ``ingestible_facts`` drops it fail-closed -
-#: a process ``argv`` (credentials), ``database.raw`` (the raw command output), the
-#: database error detail, the host name, and the repository and readiness facts.
+#: path (the path alone, never the keyFile's secret contents). The ``uninstall_check``
+#: entries are the credential-free removal-readiness facts :func:`_uninstall_check_facts`
+#: derives, not raw record leaves - marker presence and its sealed-match run id, host
+#: reachability, the owned-package set, and the config and binary fingerprints. Every
+#: other field a record carries is left unclassified so ``ingestible_facts`` drops it
+#: fail-closed - a process ``argv`` (credentials), ``database.raw`` (the raw command
+#: output), the database error detail, the host name, and the repository facts.
 PROBE_FACT_ALLOWLIST: frozenset[str] = frozenset(
     {
         "system.os_name",
@@ -1518,6 +1521,12 @@ PROBE_FACT_ALLOWLIST: frozenset[str] = frozenset(
         "database.config_file",
         "database.tls_mode",
         "database.keyfile_path",
+        "uninstall_check.marker_present",
+        "uninstall_check.marker_run_id",
+        "uninstall_check.host_reachable",
+        "uninstall_check.owned_packages",
+        "uninstall_check.config_sha256",
+        "uninstall_check.binary_version",
     }
 )
 
@@ -1612,6 +1621,45 @@ def _install_readiness_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
     return _probe_facts_from_record(readiness)
 
 
+def _uninstall_check_facts(
+    record: Mapping[str, Any] | None, host_record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Classify a member's uninstall-readiness facts for an ``uninstall_check`` scan.
+
+    Uninstall readiness is credential-free: the facts a teardown decision needs are the
+    on-host install marker (the proof the deployment is PMM's own to remove), the owned
+    package set, and the installed binary and config fingerprints - all read without a
+    database login, so they survive a member whose mongod is stopped and whose service
+    record reports a failed probe. The member answered the dispatch to be ingested at
+    all, so ``host_reachable`` is ``True``; an unreachable member yields no observation
+    and reads as missing rather than reachable. ``marker_present`` is derived so the
+    consumer gates on a ready-or-not fact, and the run id, owned packages, config hash
+    and binary version are carried only when the probe read them.
+
+    :param record: The member's own probe record, or ``None`` when its host answered but
+        the member returned none; the marker run id, binary version and config hash are
+        read from it.
+    :param host_record: The host's own probe record, carrying the owned-package set.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
+    """
+    record = record or {}
+    database = record.get("database")
+    database = database if isinstance(database, dict) else {}
+    marker_run_id = record.get("marker_run_id")
+    uninstall_check: dict[str, Any] = {
+        "host_reachable": True,
+        "marker_present": marker_run_id is not None,
+        "owned_packages": host_record.get("owned_packages") or [],
+    }
+    if marker_run_id is not None:
+        uninstall_check["marker_run_id"] = marker_run_id
+    if record.get("binary_version") is not None:
+        uninstall_check["binary_version"] = record["binary_version"]
+    if database.get("config_sha256") is not None:
+        uninstall_check["config_sha256"] = database["config_sha256"]
+    return _probe_facts_from_record({"uninstall_check": uninstall_check})
+
+
 async def _ingest_subjects(
     session: AsyncSession,
     subjects: list[ScanSubject],
@@ -1623,10 +1671,13 @@ async def _ingest_subjects(
 ) -> tuple[int, int]:
     """Store one observation per subject that answered, counting what answered.
 
-    A subject whose host did not answer, or that carries a service id whose service
-    returned no usable record, is left unstored: the store keeps the newer of two
-    results, so writing a host-only document for a member whose service facts did not
-    come back would replace a prior complete observation with a degraded one. A
+    A subject whose host did not answer is left unstored. On a managed scan a subject
+    whose service returned no usable record is also left unstored: the store keeps the
+    newer of two results, so writing a host-only document for a member whose service
+    facts did not come back would replace a prior complete observation with a degraded
+    one. An ``uninstall_check`` scan stores regardless of the member's database answer,
+    since its removal-readiness facts are host-level and need no database login, and its
+    observations land under their own profile where they never degrade a managed one. A
     subject with no service id is host-only by design, and its host record is its
     answer. The counts reflect what answered rather than which write won a race, so a
     complete answer the store superseded with a newer one still counts.
@@ -1654,14 +1705,16 @@ async def _ingest_subjects(
             )
             continue
         host_record = result.host_record
+        record = (
+            result.records.get(subject.service_id)
+            if subject.service_id is not None
+            else None
+        )
         if profile is ScanProfile.INSTALL_CHECK:
             probe_facts = _install_readiness_facts(host_record)
+        elif profile is ScanProfile.UNINSTALL_CHECK:
+            probe_facts = _uninstall_check_facts(record, host_record)
         else:
-            record = (
-                result.records.get(subject.service_id)
-                if subject.service_id is not None
-                else None
-            )
             if subject.service_id is not None and not _answered(record):
                 logger.info(
                     "OM inventory: scan %s subject %s service %s returned no usable "
@@ -1686,7 +1739,7 @@ async def _ingest_subjects(
             probe_facts=probe_facts,
         )
         observed += 1
-        if subject.service_id is not None:
+        if subject.service_id is not None and _answered(record):
             answered_services += 1
     await session.commit()
     return observed, answered_services
