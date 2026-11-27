@@ -2690,3 +2690,90 @@ class TestBuildUninstallAction:
         """Purge with dnf on Rocky and apt-get on Ubuntu."""
         assert "dnf remove" in self._remove_body(OperatingSystem.ROCKY)
         assert "apt-get remove" in self._remove_body(OperatingSystem.UBUNTU)
+
+
+class TestUninstallMarkerPreflight:
+    """Run the uninstall actions for real to prove the marker preflight's three ways."""
+
+    _OWNER = UUID("11111111-1111-1111-1111-111111111111")
+    _DATA_PATH = "/var/lib/mongo"
+
+    @pytest.fixture
+    def marker(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """Point the ownership marker at a scratch file and return its path."""
+        path = tmp_path / "mongod.om-bootstrap"
+        monkeypatch.setattr(packages, "OWNERSHIP_MARKER_PATH", str(path))
+        return path
+
+    def _calls(self, tmp_path: Path) -> list[str]:
+        """Return the faked commands the action actually ran."""
+        log = tmp_path / "calls.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def _run_stop(self, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+        """Build and run the uninstall-stop action against ``tmp_path``'s fakes."""
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_STOP,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=self._DATA_PATH,
+        )
+        return _run_step(action, tmp_path, _recording_bin(tmp_path, ["systemctl"]))
+
+    def test_stop_runs_when_the_marker_holds_the_owning_run(
+        self, tmp_path: Path, marker: Path
+    ) -> None:
+        """Stop mongod on a host whose marker still holds the owning install run."""
+        marker.write_text(f"{self._OWNER}\n")
+
+        result = self._run_stop(tmp_path)
+
+        assert result.returncode == 0, result.stderr
+        assert self._calls(tmp_path) == [f"systemctl disable --now {MONGOD_UNIT}"]
+
+    def test_stop_is_a_no_op_success_when_the_marker_is_absent(
+        self, tmp_path: Path, marker: Path
+    ) -> None:
+        """Succeed without touching mongod when the marker is already gone."""
+        assert not marker.exists()
+
+        result = self._run_stop(tmp_path)
+
+        assert result.returncode == 0, result.stderr
+        assert self._calls(tmp_path) == []
+
+    def test_stop_fails_when_the_marker_holds_another_run(
+        self, tmp_path: Path, marker: Path
+    ) -> None:
+        """Refuse to stop mongod on a host that now holds a different install."""
+        marker.write_text(f"{OTHER_RUN_ID}\n")
+
+        result = self._run_stop(tmp_path)
+
+        assert result.returncode != 0
+        assert self._calls(tmp_path) == []
+        assert str(OTHER_RUN_ID) in result.stderr
+
+    def test_remove_refuses_a_reused_host_and_removes_nothing(
+        self, tmp_path: Path, marker: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Leave a reused host's install intact when the sealed remove plan is stale."""
+        config = tmp_path / "mongod.conf"
+        config.write_text("net: {}\n")
+        monkeypatch.setattr(packages, "CONFIG_PATH", str(config))
+        marker.write_text(f"{OTHER_RUN_ID}\n")
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_REMOVE,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=str(tmp_path / "data"),
+        )
+
+        result = _run_step(
+            action, tmp_path, _recording_bin(tmp_path, ["systemctl", "apt-get"])
+        )
+
+        assert result.returncode != 0
+        assert self._calls(tmp_path) == []
+        assert config.exists()
+        assert marker.read_text() == f"{OTHER_RUN_ID}\n"
