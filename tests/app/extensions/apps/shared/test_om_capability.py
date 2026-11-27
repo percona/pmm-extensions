@@ -20,6 +20,7 @@ import pytest
 from app.extensions.apps.shared.om.capability import (
     build_capability_script,
     capability_facts,
+    elevation_runs_anything,
     parse_capability_report,
 )
 from app.extensions.apps.shared.om.step_contract import AgentElevation
@@ -106,3 +107,28 @@ class TestDerivedCapabilities:
         )
         assert facts["host.config_writable"] == "direct"
         assert facts["member.keyfile_readable"] == "no"
+
+
+class TestElevationRunsAnything:
+    """Classify which measured elevations run any command without a per-command grant."""
+
+    @pytest.mark.parametrize(
+        ("elevation", "runs_anything"),
+        [
+            (AgentElevation.ROOT, True),
+            (AgentElevation.SUDO_ALL, True),
+            (AgentElevation.SUDO_LIMITED, False),
+            (AgentElevation.BLOCKED_NO_NEW_PRIVILEGES, False),
+            (AgentElevation.NONE, False),
+        ],
+        ids=["root", "sudo-all", "sudo-limited", "blocked", "none"],
+    )
+    def test_runs_anything(
+        self, elevation: AgentElevation, *, runs_anything: bool
+    ) -> None:
+        """Run anything only for ``root`` and ``sudo_all``.
+
+        :param elevation: The measured elevation.
+        :param runs_anything: Whether it runs a command needing no per-command grant.
+        """
+        assert elevation_runs_anything(elevation.value) is runs_anything
