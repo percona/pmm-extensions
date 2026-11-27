@@ -83,6 +83,13 @@ KEY_FILE_PATH = "/etc/mongod.key"
 #: Fixed for the same reason as :data:`KEY_FILE_PATH`.
 CONFIG_PATH = "/etc/mongod.conf"
 
+#: Where the packaged mongod unit writes ``mongod.stdout`` and ``mongod.stderr``
+#: (its ``StandardOutput=file:`` / ``StandardError=file:``), wherever
+#: ``systemLog.path`` puts mongod's own log. Fixed for the same reason as
+#: :data:`KEY_FILE_PATH`; an uninstall removes both, see
+#: :func:`_remove_logs_step`.
+MONGOD_UNIT_LOG_DIR = "/var/log/mongodb"
+
 #: Written by ``install_package``, holding the run's id, once ``pre_check`` has
 #: proven the host had no MongoDB of its own. Every rollback step first checks
 #: that it holds its own run's id, so rolling back a host this run never
@@ -1686,17 +1693,50 @@ def _uninstall_marker_preflight(owner_run_id: str) -> str:
     )
 
 
+def _remove_logs_step(log_path: str | None, run_id: str) -> StepAction:
+    """Build the step that removes mongod's log files, behind the ownership marker.
+
+    ``purge_package`` leaves them: the package manager does not own files mongod
+    wrote at run time. The step removes mongod's own log, the rotated copies mongod
+    renames beside it (``<log>.<timestamp>``), and the ``mongod.stdout`` and
+    ``mongod.stderr`` the packaged unit writes in :data:`MONGOD_UNIT_LOG_DIR`. It
+    then removes each directory it cleared if that left it empty, which is the
+    directory ``configure_mongod`` created for the log; a directory still holding
+    anything else stays.
+
+    Only named files are removed, never a directory's contents, so a ``log_path``
+    that is wrong costs at most the files named after it.
+
+    :param log_path: Where mongod wrote its log, or ``None`` when the plan does not
+        carry it; the unit's own files are removed regardless.
+    :param run_id: The install run whose ownership marker the removal is scoped to.
+    :return: The step action.
+    """
+    directories = [MONGOD_UNIT_LOG_DIR]
+    lines = []
+    if log_path:
+        quoted_log = shlex.quote(log_path)
+        lines.append(f"rm -f -- {quoted_log} {quoted_log}.*")
+        directories.append(posixpath.dirname(log_path))
+    for directory in dict.fromkeys(directories):
+        quoted_dir = shlex.quote(directory)
+        lines.append(f"rm -f -- {quoted_dir}/mongod.stdout {quoted_dir}/mongod.stderr")
+        lines.append(f"rmdir -- {quoted_dir} 2>/dev/null || true")
+    return _owned_step("\n".join(lines), run_id)
+
+
 def build_uninstall_action(
     step_kind: UninstallStepKind,
     *,
     owner_run_id: UUID,
     os_: OperatingSystem,
     data_path: str,
+    log_path: str | None = None,
 ) -> StepAction:
     """Build one uninstall host action by reusing the install rollback builders.
 
     ``UNINSTALL_STOP`` is the ``stop_service`` rollback step. ``UNINSTALL_REMOVE``
-    composes the config, keyFile, package and data removals into one action, the
+    composes the config, keyFile, package, log and data removals into one action, the
     data directory and the ownership marker removed last, so the whole teardown
     is one dispatch under one executor token and stays idempotent because each
     reused builder guards on the ownership marker.
@@ -1710,6 +1750,8 @@ def build_uninstall_action(
         scoped to.
     :param os_: The host's OS, for the package manager the removal uses.
     :param data_path: Where mongod stored its data.
+    :param log_path: Where mongod wrote its log, or ``None`` for a plan sealed
+        without it, which still has the unit's own log files removed.
     :return: The host action.
     :raises ValueError: When ``os_`` is not a supported OS.
     """
@@ -1719,9 +1761,12 @@ def build_uninstall_action(
     if step_kind is UninstallStepKind.UNINSTALL_STOP:
         action = strategy.build_rollback_step("stop_service", "", spec)
         return _shell_step(preflight + _shell_body(action), timeout_s=action.timeout_s)
-    actions = [
-        strategy.build_rollback_step(name, "", spec) for name in _UNINSTALL_REMOVE_STEPS
-    ]
+    actions: list[StepAction] = []
+    for name in _UNINSTALL_REMOVE_STEPS:
+        if name == "remove_data":
+            # Before the data removal, which takes the ownership marker with it.
+            actions.append(_remove_logs_step(log_path, str(owner_run_id)))
+        actions.append(strategy.build_rollback_step(name, "", spec))
     return _shell_step(
         preflight + "\n".join(_shell_body(action) for action in actions),
         timeout_s=sum(action.timeout_s for action in actions),
