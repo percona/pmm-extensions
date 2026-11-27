@@ -1654,14 +1654,30 @@ class TestBuildRollbackStep:
             )
 
     def test_remove_data_removes_the_marker_last(self) -> None:
-        """Remove the marker after everything else, so a retried rollback still runs."""
+        """Remove the marker after the data path, so a retried rollback still runs."""
         action = PackagesInstallStrategy().build_rollback_step(
             "remove_data", "node00", _spec(OperatingSystem.UBUNTU)
         )
 
-        lines = _body(action.command).strip().splitlines()
-        assert lines[-2] == "rm -rf /var/lib/mongo"
-        assert lines[-1] == f"rm -f {OWNERSHIP_MARKER_PATH}"
+        body = _body(action.command)
+        assert body.strip().splitlines()[-1] == f"rm -f {OWNERSHIP_MARKER_PATH}"
+        assert 'rm -rf -- "$real"' in body
+        assert body.index('rm -rf -- "$real"') < body.index(
+            f"rm -f {OWNERSHIP_MARKER_PATH}"
+        )
+
+    def test_remove_data_refuses_an_unsafe_path(self) -> None:
+        """Guard the data removal against a symlink, the filesystem root or a mount point."""
+        body = _body(
+            PackagesInstallStrategy()
+            .build_rollback_step("remove_data", "node00", _spec(OperatingSystem.UBUNTU))
+            .command
+        )
+
+        assert '[ -L "$d" ]' in body
+        assert 'realpath -- "$d"' in body
+        assert '[ "$real" != / ]' in body
+        assert 'mountpoint -q -- "$real"' in body
 
     def test_unknown_rollback_step_name_raises(self) -> None:
         """Reject a forward step name as a rollback step; no silent no-op."""
@@ -1700,7 +1716,7 @@ def _recording_bin(
     outputs: dict[str, str] | None = None,
     real: tuple[str, ...] = (),
 ) -> Path:
-    """Build a ``PATH`` directory with ``cat``/``rm``/``awk`` and fakes that log their argv.
+    """Build a ``PATH`` directory with the real tools a rollback step runs and fakes that log their argv.
 
     Each fake appends its name and arguments to ``calls.log`` in ``tmp_path``.
 
@@ -1713,7 +1729,7 @@ def _recording_bin(
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for tool in ("cat", "rm", "awk", *real):
+    for tool in ("cat", "rm", "awk", "realpath", "mountpoint", *real):
         found = shutil.which(tool)
         assert found is not None
         (bin_dir / tool).symlink_to(found)
