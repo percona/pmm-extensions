@@ -41,7 +41,9 @@ from app.extensions.apps.om_bootstrap import dispatch
 from app.extensions.apps.om_bootstrap.api_routes import (
     dispatch_operation_host_step,
     HostStepParams,
+    HostStepStatus,
     HostStepWrite,
+    observe_operation_host_step,
 )
 from app.extensions.apps.om_bootstrap.strategy import (
     OperatingSystem,
@@ -55,6 +57,7 @@ from app.extensions.apps.shared.models import (
 from app.extensions.apps.shared.om.config import om_schema
 from app.extensions.apps.shared.om.step_contract import AgentElevation
 from app.extensions.config import extensions_settings
+from app.tasks.task_status import TaskHistoryStatusEnum
 from tests.app.alembic_paths import ALEMBIC_INI
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
@@ -189,3 +192,67 @@ async def test_the_route_records_and_submits_through_the_real_dispatch(
     assert (
         await dispatch_session.exec(select(func.count()).select_from(OmDispatchReceipt))
     ).one()[0] == 1
+
+
+async def test_a_step_goes_submit_then_in_flight_then_ok_end_to_end(
+    dispatch_session: AsyncSession,
+) -> None:
+    """Submit a step through POST, then read it in flight and then ok through GET."""
+    run = OmRun(id=uuid4(), kind="uninstall", catalogue_version=1, epoch=1)
+    dispatch_session.add(run)
+    await dispatch_session.commit()
+    body = _body(run.id, uuid4())
+    submit_tasks = _tasks_client()
+
+    try:
+        with (
+            patch.object(
+                dispatch, "build_artifact_download_url", return_value="https://x/a/t"
+            ),
+            patch.object(
+                dispatch,
+                "post_task_execution",
+                AsyncMock(return_value=_TASK_HISTORY_ID),
+            ),
+        ):
+            submitted = await dispatch_operation_host_step(
+                body=body,
+                session=dispatch_session,
+                request=None,
+                tasks_client=submit_tasks,
+            )
+        submission_id = submitted.submission_id
+        assert submission_id == str(_TASK_HISTORY_ID)
+
+        running = await observe_operation_host_step(
+            submission_id=submission_id,
+            session=dispatch_session,
+            request=None,
+            tasks_client=_reading_tasks(TaskHistoryStatusEnum.RUNNING.value),
+        )
+        assert running.status is HostStepStatus.IN_FLIGHT
+
+        succeeded = await observe_operation_host_step(
+            submission_id=submission_id,
+            session=dispatch_session,
+            request=None,
+            tasks_client=_reading_tasks(TaskHistoryStatusEnum.SUCCESS.value),
+        )
+        assert succeeded.status is HostStepStatus.OK
+    finally:
+        dispatch.cleanup_token_script(
+            (
+                await dispatch_session.exec(select(OmDispatchReceipt.executor_token))
+            ).one()[0]
+        )
+
+
+def _reading_tasks(status: str) -> MagicMock:
+    """Build a Tasks API stand-in whose history read returns ``status``.
+
+    :param status: The history status to answer with.
+    :return: The client.
+    """
+    client = _tasks_client()
+    client.get = AsyncMock(return_value={"status": status})
+    return client

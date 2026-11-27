@@ -38,6 +38,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.api.deps import minimum_role_for
 from app.core.auth.models import UserRole
 from app.core.auth.providers.casdoor.models import CasdoorUser
+from app.core.exceptions import HTTPGoneException, HTTPNotFoundException
 from app.extensions.apps.om_bootstrap.api_routes import (
     _spec_for,
     cancel_run,
@@ -47,6 +48,8 @@ from app.extensions.apps.om_bootstrap.api_routes import (
     dispatch_run_run_step,
     dispatch_run_step,
     finish_run,
+    HostStepStatus,
+    observe_operation_host_step,
     trigger_run,
 )
 from app.extensions.apps.om_bootstrap.crud import BootstrapRunManager
@@ -64,6 +67,7 @@ from app.extensions.apps.om_bootstrap.strategy import (
 from app.extensions.apps.shared.om.dispatch import HostStepDispatch
 from app.extensions.apps.shared.om.step_contract import AgentElevation, StepResultKind
 from app.extensions.deps import get_session
+from app.tasks.task_status import TaskHistoryStatusEnum
 from tests.app.extensions.apps.om_bootstrap.conftest import api_client, BASE
 from tests.app.extensions.apps.om_bootstrap.factories import BootstrapRunFactory
 
@@ -126,6 +130,10 @@ class TestAdminGateIsRegistered:
     def test_dispatch_operation_host_step_requires_admin(self) -> None:
         """Gate an operation host step as admin-only, since it is root execution."""
         assert minimum_role_for_endpoint(dispatch_operation_host_step) == UserRole.ADMIN
+
+    def test_observe_operation_host_step_registers_the_admin_role(self) -> None:
+        """Register the same admin role on the read; safe methods leave it inert."""
+        assert minimum_role_for_endpoint(observe_operation_host_step) == UserRole.ADMIN
 
 
 def minimum_role_for_endpoint(endpoint: object) -> UserRole:
@@ -1812,3 +1820,97 @@ class TestDispatchOperationHostStep:
         )
         assert dispatched.await_args.kwargs["measured"] is AgentElevation.ROOT
         assert dispatched.await_args.kwargs["node_id"] == "node-1"
+
+
+def _observing_tasks_api(
+    *,
+    status: str | None = None,
+    failure_reason: str | None = None,
+    error: Exception | None = None,
+) -> MagicMock:
+    """Build a Tasks API stand-in whose history read returns a status or raises.
+
+    :param status: The history status to answer with.
+    :param failure_reason: The failure reason to answer with.
+    :param error: An exception the history read raises instead.
+    :return: The client.
+    """
+    client = _fake_tasks_api()
+    if error is not None:
+        client.get = AsyncMock(side_effect=error)
+    else:
+        client.get = AsyncMock(
+            return_value={"status": status, "failure_reason": failure_reason}
+        )
+    return client
+
+
+_OBSERVED_SUBMISSION_ID = "55"
+
+
+class TestObserveOperationHostStep:
+    """Assert the read route maps each observed outcome onto a typed status."""
+
+    def _observe(
+        self, regular_user: CasdoorUser, session: AsyncSession, tasks_api: MagicMock
+    ) -> dict:
+        """Read one submission through the route and return its JSON body."""
+        response = api_client(regular_user, session, tasks_api).get(
+            f"{BASE}/host-steps/{_OBSERVED_SUBMISSION_ID}"
+        )
+        assert response.status_code == status.HTTP_200_OK
+        return response.json()
+
+    def test_a_running_step_reads_in_flight(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Report a still-running step as in flight, with no detail."""
+        body = self._observe(
+            regular_user,
+            session,
+            _observing_tasks_api(status=TaskHistoryStatusEnum.RUNNING.value),
+        )
+
+        assert body["status"] == HostStepStatus.IN_FLIGHT.value
+        assert body["detail"] is None
+        assert body["task_history_id"] == int(_OBSERVED_SUBMISSION_ID)
+
+    def test_a_succeeded_step_reads_ok(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Report a succeeded step as ok."""
+        body = self._observe(
+            regular_user,
+            session,
+            _observing_tasks_api(status=TaskHistoryStatusEnum.SUCCESS.value),
+        )
+
+        assert body["status"] == HostStepStatus.OK.value
+
+    def test_a_failed_step_reads_failed_with_its_reason(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Report a failed step as failed, carrying the Tasks service's reason."""
+        body = self._observe(
+            regular_user,
+            session,
+            _observing_tasks_api(
+                status=TaskHistoryStatusEnum.FAILED.value,
+                failure_reason="dnf could not reach the repo",
+            ),
+        )
+
+        assert body["status"] == HostStepStatus.FAILED.value
+        assert body["detail"] == "dnf could not reach the repo"
+
+    @pytest.mark.parametrize(
+        "error", [HTTPNotFoundException(detail="x"), HTTPGoneException(detail="x")]
+    )
+    def test_a_vanished_history_reads_gone(
+        self, regular_user: CasdoorUser, session: AsyncSession, error: Exception
+    ) -> None:
+        """Report a vanished task history as gone."""
+        body = self._observe(regular_user, session, _observing_tasks_api(error=error))
+
+        assert body["status"] == HostStepStatus.GONE.value
+        assert body["detail"] is not None
