@@ -205,7 +205,7 @@ class TestProbeAllTargets:
         handed: dict[str, UUID | None] = {}
 
         async def fake_probe_host(
-            _api, host, _entries, *, run_id=None, scan_units=None
+            _api, host, _entries, *, run_id=None, scan_units=None, **_kwargs
         ):
             handed[host] = run_id
             return type("R", (), {"executor_host": host})()
