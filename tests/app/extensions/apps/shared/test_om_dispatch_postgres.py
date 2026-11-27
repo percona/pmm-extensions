@@ -45,15 +45,32 @@ from app.extensions.apps.shared.models import (
     OmRun,
 )
 from app.extensions.apps.shared.om.config import om_schema
-from app.extensions.apps.shared.om.dispatch import record_dispatch
+from app.extensions.apps.shared.om.dispatch import (
+    dispatch_host_step,
+    HostStepRequest,
+    record_dispatch,
+)
+from app.extensions.apps.shared.om.executor_adapter import ExecutorTarget
+from app.extensions.apps.shared.om.step_contract import (
+    AgentElevation,
+    StepContract,
+    StepPrivilege,
+    StepTargetKind,
+)
 from app.extensions.config import extensions_settings
 from tests.app.alembic_paths import ALEMBIC_INI
+from tests.app.extensions.apps.shared.conftest import FakeExecutorAdapter
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
 
 #: The epoch a run is seeded at, and the next one a later dispatch advances it to.
 _START_EPOCH = 5
 _NEWER_EPOCH = 6
+
+#: An unprivileged member-targeted step, so the privilege gate never refuses it.
+_NONE_MEMBER = StepContract(
+    privilege=StepPrivilege.NONE, target_kind=StepTargetKind.MEMBER, idempotent=False
+)
 
 
 @pytest_asyncio.fixture
@@ -312,3 +329,65 @@ async def test_a_newer_epoch_advances_the_run(dispatch_session: AsyncSession) ->
     )
     await dispatch_session.commit()
     assert await _run_epoch(dispatch_session, run.id) == _NEWER_EPOCH
+
+
+async def test_dispatch_host_step_records_and_submits(
+    dispatch_session: AsyncSession, fake_executor_adapter: FakeExecutorAdapter
+) -> None:
+    """Record the dispatch and submit the argv through the adapter when allowed."""
+    run = await _seed_run(dispatch_session, epoch=_START_EPOCH)
+    request = HostStepRequest(contract=_NONE_MEMBER, argv=["rm", "-rf", "/srv/data"])
+    outcome = await dispatch_host_step(
+        dispatch_session,
+        fake_executor_adapter,
+        request,
+        run_id=run.id,
+        idempotency_key="op/run/remove/1",
+        epoch=_START_EPOCH,
+        catalogue_version=1,
+        node_id="node-1",
+        target=ExecutorTarget(identifier="node-1"),
+        measured=AgentElevation.NONE,
+    )
+    assert outcome.refusal is None
+    assert outcome.submission_id is not None
+    assert list(fake_executor_adapter.submitted.values()) == [
+        ["rm", "-rf", "/srv/data"]
+    ]
+    assert await _receipt_count(dispatch_session) == 1
+
+
+async def test_dispatch_host_step_resubmits_the_same_token_on_a_repeat(
+    dispatch_session: AsyncSession, fake_executor_adapter: FakeExecutorAdapter
+) -> None:
+    """Re-submit the stored token on a repeated key and record no second receipt."""
+    run = await _seed_run(dispatch_session, epoch=_START_EPOCH)
+    request = HostStepRequest(contract=_NONE_MEMBER, argv=["rm", "-rf", "/srv/data"])
+    target = ExecutorTarget(identifier="node-1")
+    first = await dispatch_host_step(
+        dispatch_session,
+        fake_executor_adapter,
+        request,
+        run_id=run.id,
+        idempotency_key="op/run/remove/1",
+        epoch=_START_EPOCH,
+        catalogue_version=1,
+        node_id="node-1",
+        target=target,
+        measured=AgentElevation.NONE,
+    )
+    second = await dispatch_host_step(
+        dispatch_session,
+        fake_executor_adapter,
+        request,
+        run_id=run.id,
+        idempotency_key="op/run/remove/1",
+        epoch=_START_EPOCH,
+        catalogue_version=1,
+        node_id="node-1",
+        target=target,
+        measured=AgentElevation.NONE,
+    )
+    assert first.submission_id == second.submission_id
+    assert await _receipt_count(dispatch_session) == 1
+    assert len(fake_executor_adapter.submitted) == 1

@@ -28,6 +28,11 @@ a function named in raw text).
 key must match: the catalogue version, the step's declared privilege and target,
 the non-secret parameters, and a secret's ``secret_id`` reference -- never the
 secret's bytes.
+
+:func:`dispatch_host_step` is the reusable path an operation kind runs a host step
+through: it gates the step's privilege against the host's measured elevation
+fail-closed, records the dispatch, and submits the argv through the one executor
+adapter, handing back either a refusal or the submission to observe.
 """
 
 import hashlib
@@ -35,17 +40,35 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.extensions.apps.shared.om.config import om_schema
-from app.extensions.apps.shared.om.step_contract import StepContract
+from app.extensions.apps.shared.om.executor_adapter import (
+    ExecutorAdapter,
+    ExecutorTarget,
+)
+from app.extensions.apps.shared.om.step_contract import (
+    AgentElevation,
+    authorise_privilege,
+    StepContract,
+    StepResult,
+    StepResultKind,
+)
 from app.extensions.config import extensions_settings
 
-__all__ = ["RecordedDispatch", "descriptor_fingerprint", "record_dispatch"]
+__all__ = [
+    "HostStepDispatch",
+    "HostStepRequest",
+    "RecordedDispatch",
+    "descriptor_fingerprint",
+    "dispatch_host_step",
+    "record_dispatch",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,3 +167,100 @@ async def record_dispatch(
     return RecordedDispatch(
         receipt_key=receipt_key, first_time=first_time, executor_token=stored_token
     )
+
+
+class HostStepRequest(BaseModel):
+    """Carry one host step ready to dispatch against the executor adapter.
+
+    :param contract: The step's declared contract, gated against the host's measured
+        elevation before submit.
+    :param argv: The command line the executor runs on the member host.
+    :param params: The non-secret parameters a repeated dispatch key must match.
+    :param secret_id: The referenced secret's id, or ``None`` when the step reads no
+        secret.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    contract: StepContract
+    argv: list[str]
+    params: dict[str, Any] = Field(default_factory=dict)
+    secret_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HostStepDispatch:
+    """Carry a host step's dispatch outcome, with exactly one field set.
+
+    :param submission_id: The accepted submission to observe for the step's result,
+        or ``None`` when the step was refused before submit.
+    :param refusal: A terminal result when the privilege gate refused the step
+        before anything was submitted, or ``None`` when it was submitted.
+    """
+
+    submission_id: str | None
+    refusal: StepResult | None
+
+
+async def dispatch_host_step(
+    session: AsyncSession,
+    adapter: ExecutorAdapter,
+    request: HostStepRequest,
+    *,
+    run_id: UUID,
+    idempotency_key: str,
+    epoch: int,
+    catalogue_version: int,
+    node_id: str,
+    target: ExecutorTarget,
+    measured: AgentElevation,
+) -> HostStepDispatch:
+    """Gate, record and submit one host step, returning a refusal or a submission.
+
+    Fail-closed on privilege: a step whose declared privilege the host's measured
+    elevation does not grant is refused with a terminal result, and nothing is
+    recorded or submitted. Otherwise the dispatch is recorded through
+    :func:`record_dispatch` and committed before the argv is submitted through the
+    executor adapter under the stored token, so a retry re-submits the same token
+    rather than minting one. The step's typed result is read later through
+    ``adapter.observe`` on the returned submission; this returns no result of its
+    own beyond the refusal.
+
+    :param session: The session the dispatch is recorded and committed through.
+    :param adapter: The executor boundary the argv is submitted through.
+    :param request: The host step to dispatch: its contract, argv, params and
+        optional secret reference.
+    :param run_id: The run the dispatch belongs to.
+    :param idempotency_key: The dispatch's canonical identity.
+    :param epoch: The leader epoch the caller holds.
+    :param catalogue_version: The step-catalogue version pinned on the run.
+    :param node_id: The PMM node the dispatch targets.
+    :param target: The executor-side target the argv runs on.
+    :param measured: The host's measured elevation capability.
+    :return: A refusal when the privilege gate declined the step, else the accepted
+        submission to observe.
+    :raises sqlalchemy.exc.DBAPIError: When :func:`record_dispatch` refuses the
+        dispatch (a stale epoch, a descriptor mismatch, a cancelled key, a missing
+        run, or a key belonging to another run).
+    """
+    decision = authorise_privilege(request.contract, measured)
+    if decision is not None:
+        detail = f"{decision.required.value} refused: host elevation {decision.measured.value}"
+        return HostStepDispatch(
+            submission_id=None,
+            refusal=StepResult.redacted(StepResultKind.BLOCKED, detail),
+        )
+    recorded = await record_dispatch(
+        session,
+        run_id=run_id,
+        idempotency_key=idempotency_key,
+        epoch=epoch,
+        executor_token=str(uuid4()),
+        descriptor_fingerprint=descriptor_fingerprint(
+            catalogue_version, request.contract, request.params, request.secret_id
+        ),
+        node_id=node_id,
+    )
+    await session.commit()
+    submission_id = await adapter.submit(recorded.executor_token, target, request.argv)
+    return HostStepDispatch(submission_id=submission_id, refusal=None)
