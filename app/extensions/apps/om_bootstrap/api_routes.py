@@ -107,7 +107,11 @@ from app.extensions.apps.om_bootstrap.strategy import (
     StepStatus,
     UninstallStepKind,
 )
-from app.extensions.apps.shared.om.dispatch import dispatch_host_step, HostStepRequest
+from app.extensions.apps.shared.om.dispatch import (
+    dispatch_host_step,
+    ensure_run,
+    HostStepRequest,
+)
 from app.extensions.apps.shared.om.executor_adapter import (
     ExecutorObservation,
     ExecutorTarget,
@@ -247,6 +251,8 @@ class HostStepWrite(BaseModel):
 
     :param run_id: The shared Operations run (``om_run``) this dispatch belongs
         to - the uninstall operation's own run, not the install marker's.
+    :param kind: The operation kind pmm-managed negotiated for the run; pins the
+        run's kind the first time the run is created.
     :param idempotency_key: The dispatch's canonical identity; a repeat under it
         re-submits the same job rather than starting a second.
     :param epoch: The leader epoch the caller holds.
@@ -260,6 +266,7 @@ class HostStepWrite(BaseModel):
     """
 
     run_id: UUID
+    kind: NonEmptyStr
     idempotency_key: NonEmptyStr
     epoch: int
     catalogue_version: int
@@ -1295,6 +1302,12 @@ async def dispatch_operation_host_step(
     )
     try:
         with tasks_client.auth(get_internal_token()):
+            await ensure_run(
+                session,
+                body.run_id,
+                kind=body.kind,
+                catalogue_version=body.catalogue_version,
+            )
             outcome = await dispatch_host_step(
                 session,
                 adapter,
