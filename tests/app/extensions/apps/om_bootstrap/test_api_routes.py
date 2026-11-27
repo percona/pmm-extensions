@@ -28,7 +28,7 @@ mutating routes is asserted by inspection instead
 
 from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import aiohttp
 import pytest
@@ -42,6 +42,7 @@ from app.extensions.apps.om_bootstrap.api_routes import (
     _spec_for,
     cancel_run,
     dispatch_finalize_step,
+    dispatch_operation_host_step,
     dispatch_rollback_step,
     dispatch_run_run_step,
     dispatch_run_step,
@@ -52,11 +53,16 @@ from app.extensions.apps.om_bootstrap.crud import BootstrapRunManager
 from app.extensions.apps.om_bootstrap.models import BootstrapRun, BootstrapRunStatus
 from app.extensions.apps.om_bootstrap.persistence import dump_host_states
 from app.extensions.apps.om_bootstrap.releases import SUPPORTED_OPERATING_SYSTEMS
+from app.extensions.apps.om_bootstrap.strategies.packages import build_uninstall_action
 from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
+    OperatingSystem,
     StepRecord,
     StepStatus,
+    UninstallStepKind,
 )
+from app.extensions.apps.shared.om.dispatch import HostStepDispatch
+from app.extensions.apps.shared.om.step_contract import AgentElevation, StepResultKind
 from app.extensions.deps import get_session
 from tests.app.extensions.apps.om_bootstrap.conftest import api_client, BASE
 from tests.app.extensions.apps.om_bootstrap.factories import BootstrapRunFactory
@@ -116,6 +122,10 @@ class TestAdminGateIsRegistered:
     def test_cancel_run_requires_admin(self) -> None:
         """Gate aborting a live deployment as privileged as starting one."""
         assert minimum_role_for_endpoint(cancel_run) == UserRole.ADMIN
+
+    def test_dispatch_operation_host_step_requires_admin(self) -> None:
+        """Gate an operation host step as admin-only, since it is root execution."""
+        assert minimum_role_for_endpoint(dispatch_operation_host_step) == UserRole.ADMIN
 
 
 def minimum_role_for_endpoint(endpoint: object) -> UserRole:
@@ -1694,3 +1704,111 @@ class TestCancelRun:
         )
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+_OWNER_RUN_ID = UUID("22222222-2222-2222-2222-222222222222")
+
+
+def _host_step_body(
+    *,
+    step_kind: UninstallStepKind,
+    measured: AgentElevation,
+    data_path: str = "/var/lib/mongo",
+) -> dict:
+    """Build a realistic host-step request body.
+
+    :param step_kind: The coarse teardown step to request.
+    :param measured: The host's measured elevation.
+    :param data_path: Where mongod stored its data.
+    :return: The JSON body.
+    """
+    return {
+        "run_id": str(uuid4()),
+        "idempotency_key": "op/run/remove/1",
+        "epoch": 3,
+        "catalogue_version": 1,
+        "node_id": "node-1",
+        "step_kind": step_kind.value,
+        "target": "node00",
+        "params": {
+            "owner_run_id": str(_OWNER_RUN_ID),
+            "os": OperatingSystem.UBUNTU.value,
+            "data_path": data_path,
+        },
+        "measured": measured.value,
+    }
+
+
+class TestDispatchOperationHostStep:
+    """Assert the host-step route gates privilege and wires the dispatch."""
+
+    def test_an_insufficient_elevation_is_refused_without_a_submission(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Refuse a root step on a host that cannot elevate, submitting nothing."""
+        response = api_client(regular_user, session, _fake_tasks_api()).post(
+            f"{BASE}/host-steps",
+            json=_host_step_body(
+                step_kind=UninstallStepKind.UNINSTALL_REMOVE,
+                measured=AgentElevation.NONE,
+            ),
+        )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        payload = response.json()
+        assert payload["submission_id"] is None
+        assert payload["refusal"]["kind"] == StepResultKind.BLOCKED.value
+
+    def test_an_accepted_step_returns_its_submission(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Return the submission the dispatch accepted when the host can elevate."""
+        dispatched = AsyncMock(
+            return_value=HostStepDispatch(submission_id="sub-9", refusal=None)
+        )
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.dispatch_host_step", dispatched
+        ):
+            response = api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/host-steps",
+                json=_host_step_body(
+                    step_kind=UninstallStepKind.UNINSTALL_STOP,
+                    measured=AgentElevation.SUDO_ALL,
+                ),
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.json()["submission_id"] == "sub-9"
+        dispatched.assert_awaited_once()
+
+    def test_the_dispatch_carries_the_reused_argv_and_destroy_intent(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Pass the rollback-built argv and a destroy-intent stop to the dispatch."""
+        dispatched = AsyncMock(
+            return_value=HostStepDispatch(submission_id="sub-9", refusal=None)
+        )
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.dispatch_host_step", dispatched
+        ):
+            api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/host-steps",
+                json=_host_step_body(
+                    step_kind=UninstallStepKind.UNINSTALL_STOP,
+                    measured=AgentElevation.ROOT,
+                ),
+            )
+
+        host_request = dispatched.await_args.args[2]
+        assert host_request.contract.destroy_intent is True
+        assert (
+            host_request.argv
+            == build_uninstall_action(
+                UninstallStepKind.UNINSTALL_STOP,
+                owner_run_id=_OWNER_RUN_ID,
+                os_=OperatingSystem.UBUNTU,
+                data_path="/var/lib/mongo",
+            ).command
+        )
+        assert dispatched.await_args.kwargs["measured"] is AgentElevation.ROOT
+        assert dispatched.await_args.kwargs["node_id"] == "node-1"

@@ -48,6 +48,7 @@ import json
 import posixpath
 import shlex
 from dataclasses import dataclass
+from uuid import UUID
 
 from app.extensions.apps.om_bootstrap.releases import (
     major_minor,
@@ -59,10 +60,12 @@ from app.extensions.apps.om_bootstrap.strategy import (
     CREATE_ADMIN_USER_STEP,
     CREATE_PMM_AUTOMATION_USER_STEP,
     HostBootstrapState,
+    InstallMethod,
     MemberConfig,
     OperatingSystem,
     StepAction,
     StepStatus,
+    UninstallStepKind,
 )
 
 #: The step that only inspects the host, so a retry fails the same way.
@@ -1604,3 +1607,92 @@ class PackagesInstallStrategy:
             f"rm -f {OWNERSHIP_MARKER_PATH}"
         )
         return _owned_step(body, run_id, timeout_s=60)
+
+
+#: The rollback builders ``UNINSTALL_REMOVE`` composes, in order; the data
+#: directory and the ownership marker are removed last.
+_UNINSTALL_REMOVE_STEPS = (
+    "remove_config",
+    "remove_keyfile",
+    "purge_package",
+    "remove_data",
+)
+
+
+def _teardown_spec(
+    owner_run_id: UUID, os_: OperatingSystem, data_path: str
+) -> BootstrapSpec:
+    """Build the minimal spec the rollback builders read for a teardown.
+
+    Only ``run_id`` (the install run that planted the host's ownership marker),
+    ``os`` (its package manager) and ``data_path`` are read by the rollback
+    builders; the remaining fields are install-only and carry benign placeholders.
+
+    :param owner_run_id: The install run whose ownership marker the teardown is
+        scoped to, not the uninstall operation's own run.
+    :param os_: The host's OS.
+    :param data_path: Where mongod stored its data.
+    :return: A spec the rollback builders accept.
+    """
+    return BootstrapSpec(
+        install_method=InstallMethod.PACKAGES,
+        os=os_,
+        mongodb_version="",
+        replica_set_name="",
+        run_id=owner_run_id,
+        data_path=data_path,
+        log_path="",
+        port=0,
+        bind_ip="",
+        hosts=[],
+    )
+
+
+def _shell_body(action: StepAction) -> str:
+    """Return the shell body of a ``["sh", "-c", body]`` rollback action.
+
+    :param action: A rollback builder's action, always shell-wrapped.
+    :return: Its shell body.
+    :raises ValueError: When the action is not shell-wrapped.
+    """
+    match action.command:
+        case ["sh", "-c", str(body)]:
+            return body
+        case _:
+            raise ValueError("expected a shell-wrapped rollback action")
+
+
+def build_uninstall_action(
+    step_kind: UninstallStepKind,
+    *,
+    owner_run_id: UUID,
+    os_: OperatingSystem,
+    data_path: str,
+) -> StepAction:
+    """Build one uninstall host action by reusing the install rollback builders.
+
+    ``UNINSTALL_STOP`` is the ``stop_service`` rollback step. ``UNINSTALL_REMOVE``
+    composes the config, keyFile, package and data removals into one action, the
+    data directory and the ownership marker removed last, so the whole teardown
+    is one dispatch under one executor token and stays idempotent because each
+    reused builder guards on the ownership marker.
+
+    :param step_kind: Which coarse teardown step to build.
+    :param owner_run_id: The install run whose ownership marker the teardown is
+        scoped to.
+    :param os_: The host's OS, for the package manager the removal uses.
+    :param data_path: Where mongod stored its data.
+    :return: The host action.
+    :raises ValueError: When ``os_`` is not a supported OS.
+    """
+    strategy = PackagesInstallStrategy()
+    spec = _teardown_spec(owner_run_id, os_, data_path)
+    if step_kind is UninstallStepKind.UNINSTALL_STOP:
+        return strategy.build_rollback_step("stop_service", "", spec)
+    actions = [
+        strategy.build_rollback_step(name, "", spec) for name in _UNINSTALL_REMOVE_STEPS
+    ]
+    return _shell_step(
+        "\n".join(_shell_body(action) for action in actions),
+        timeout_s=sum(action.timeout_s for action in actions),
+    )
