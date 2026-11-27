@@ -20,12 +20,25 @@ privilege, target, parameters, and a secret's reference -- so a repeat whose
 descriptor drifted is refused, while a secret's bytes never enter it.
 """
 
-from app.extensions.apps.shared.om.dispatch import descriptor_fingerprint
+from uuid import uuid4
+
+import pytest
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from app.extensions.apps.shared.om.dispatch import (
+    descriptor_fingerprint,
+    dispatch_host_step,
+    HostStepRequest,
+)
+from app.extensions.apps.shared.om.executor_adapter import ExecutorTarget
 from app.extensions.apps.shared.om.step_contract import (
+    AgentElevation,
     StepContract,
     StepPrivilege,
+    StepResultKind,
     StepTargetKind,
 )
+from tests.app.extensions.apps.shared.conftest import FakeExecutorAdapter
 
 _ROOT_NODE = StepContract(
     privilege=StepPrivilege.ROOT, target_kind=StepTargetKind.NODE, idempotent=True
@@ -75,3 +88,27 @@ def test_fingerprint_binds_the_secret_reference() -> None:
     absent = descriptor_fingerprint(1, _ROOT_NODE, {}, None)
     assert first != second
     assert first != absent
+
+
+@pytest.mark.asyncio
+async def test_dispatch_host_step_refuses_an_unelevated_root_step(
+    session: AsyncSession, fake_executor_adapter: FakeExecutorAdapter
+) -> None:
+    """Refuse a root step on a host that cannot elevate, before any submit."""
+    request = HostStepRequest(contract=_ROOT_NODE, argv=["systemctl", "stop", "mongod"])
+    outcome = await dispatch_host_step(
+        session,
+        fake_executor_adapter,
+        request,
+        run_id=uuid4(),
+        idempotency_key="op/run/stop/1",
+        epoch=1,
+        catalogue_version=1,
+        node_id="node-1",
+        target=ExecutorTarget(identifier="node-1"),
+        measured=AgentElevation.NONE,
+    )
+    assert outcome.submission_id is None
+    assert outcome.refusal is not None
+    assert outcome.refusal.kind is StepResultKind.BLOCKED
+    assert fake_executor_adapter.submitted == {}
