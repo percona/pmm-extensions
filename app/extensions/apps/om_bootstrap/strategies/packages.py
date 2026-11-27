@@ -1662,6 +1662,30 @@ def _shell_body(action: StepAction) -> str:
             raise ValueError("expected a shell-wrapped rollback action")
 
 
+def _uninstall_marker_preflight(owner_run_id: str) -> str:
+    """Return the preflight an uninstall host action runs before any removal.
+
+    The reused install rollback steps skip a host whose ownership marker does not
+    hold their run's id, so a sealed removal plan dispatched against a host that now
+    holds a different install would no-op to success and let the operation tombstone
+    a cluster still running there. This preflight keeps an absent marker a resume-safe
+    success - the removal already ran, or nothing was ever installed - but turns a
+    present-but-mismatched marker into a failure, so a reused host is refused rather
+    than reported removed.
+
+    :param owner_run_id: The install run whose marker the teardown is scoped to.
+    :return: A shell snippet that exits ``0`` when the marker is absent, exits
+        non-zero when it holds another run's id, and falls through when it matches.
+    """
+    quoted = shlex.quote(owner_run_id)
+    return (
+        f"marker=$(cat {OWNERSHIP_MARKER_PATH} 2>/dev/null || true)\n"
+        '[ -n "$marker" ] || exit 0\n'
+        f'[ "$marker" = {quoted} ] || {{ echo "ownership marker holds $marker,'
+        f' not {quoted}; refusing to remove a reused host" >&2; exit 1; }}\n'
+    )
+
+
 def build_uninstall_action(
     step_kind: UninstallStepKind,
     *,
@@ -1677,6 +1701,10 @@ def build_uninstall_action(
     is one dispatch under one executor token and stays idempotent because each
     reused builder guards on the ownership marker.
 
+    Both actions open with :func:`_uninstall_marker_preflight`, which fails the step
+    on a host whose marker now holds a different install rather than skipping it to
+    success the way the reused builders do on their own.
+
     :param step_kind: Which coarse teardown step to build.
     :param owner_run_id: The install run whose ownership marker the teardown is
         scoped to.
@@ -1687,12 +1715,14 @@ def build_uninstall_action(
     """
     strategy = PackagesInstallStrategy()
     spec = _teardown_spec(owner_run_id, os_, data_path)
+    preflight = _uninstall_marker_preflight(str(owner_run_id))
     if step_kind is UninstallStepKind.UNINSTALL_STOP:
-        return strategy.build_rollback_step("stop_service", "", spec)
+        action = strategy.build_rollback_step("stop_service", "", spec)
+        return _shell_step(preflight + _shell_body(action), timeout_s=action.timeout_s)
     actions = [
         strategy.build_rollback_step(name, "", spec) for name in _UNINSTALL_REMOVE_STEPS
     ]
     return _shell_step(
-        "\n".join(_shell_body(action) for action in actions),
+        preflight + "\n".join(_shell_body(action) for action in actions),
         timeout_s=sum(action.timeout_s for action in actions),
     )
