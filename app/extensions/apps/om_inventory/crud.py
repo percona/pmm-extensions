@@ -23,7 +23,7 @@ wipes it on the next sweep, and the test that catches that has to exist before t
 field does, not after.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -524,6 +524,37 @@ async def delete_service(session: AsyncSession, service: OmService) -> None:
     :param service: The row to delete.
     """
     await OmServiceManager.delete(session, service)
+
+
+async def prune_services(
+    session: AsyncSession,
+    node_ids: Collection[str],
+    keep_service_ids: Collection[str],
+) -> int:
+    """Stage deletion of the swept hosts' service rows that the sweep no longer enumerated.
+
+    A sweep enumerates services from the inventory PMM still holds, so a service PMM has
+    retired drops out; its ``om_service`` row would otherwise linger forever, since a
+    sweep only ever upserts what it sees. Restricted to ``node_ids`` so a sweep of one
+    host never drops another's rows, and staged like :func:`delete_host` so the caller's
+    sweep stays one transaction.
+
+    :param session: The database session.
+    :param node_ids: The hosts the sweep enumerated.
+    :param keep_service_ids: The service ids the sweep enumerated on those hosts.
+    :return: How many rows were staged for deletion.
+    """
+    if not node_ids:
+        return 0
+    keep = set(keep_service_ids)
+    candidates = await OmServiceManager.list(
+        session, col(OmService.node_id).in_(node_ids)
+    )
+    stale = [service for service in candidates if service.service_id not in keep]
+    for service in stale:
+        # Staged, not OmServiceManager.delete(): see the matching comment in delete_host.
+        await session.delete(service)
+    return len(stale)
 
 
 async def list_hosts(session: AsyncSession) -> list[OmHost]:
