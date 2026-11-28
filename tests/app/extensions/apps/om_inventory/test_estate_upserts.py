@@ -757,3 +757,141 @@ class TestAFailedAttemptRefreshesTheProcessFacts:
         await session.commit()
 
         assert (await list_services(session))[0].observed == kept
+
+
+class TestARetiredServiceLeavesTheEstate:
+    """Assert a sweep drops the service rows it no longer enumerates on the hosts it covered.
+
+    A service PMM has retired leaves the enumeration, so against an upsert-only sweep its
+    row would otherwise linger forever: the estate reporting a service that no longer
+    exists, and a reinstall on its host refused because one looks registered there.
+    """
+
+    @staticmethod
+    def _host(node_id: str = NODE_ID, name: str = "db00") -> InventoryHost:
+        """Build the enumerated host a sweep covers.
+
+        :param node_id: PMM's node id.
+        :param name: The node's registered name.
+        :return: The enumerated host.
+        """
+        return InventoryHost(
+            node_id=node_id,
+            name=name,
+            address="10.0.0.1",
+            executor_host=name,
+            resolution=NodeResolution.NAME,
+            executor_state=None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_service_the_sweep_no_longer_sees_is_removed(
+        self, session: AsyncSession
+    ) -> None:
+        """Remove the row for a service a covered host no longer carries.
+
+        :param session: The database session.
+        """
+        await add_host(session)
+        await upsert_service(
+            session,
+            service_id=SERVICE_ID,
+            node_id=NODE_ID,
+            name="db00",
+            port=27017,
+            role="primary",
+            observed=RUNNING_SERVICE,
+        )
+        await session.commit()
+
+        outcome = SweepOutcome(total=0, hosts=[self._host()])
+        with patch(
+            "app.extensions.apps.om_inventory.service.get_async_session_maker",
+            return_value=lambda: nullcontext(session),
+        ):
+            await persist_estate(outcome, uuid4())
+
+        assert await list_services(session) == []
+
+    @pytest.mark.asyncio
+    async def test_a_service_still_enumerated_survives(
+        self, session: AsyncSession
+    ) -> None:
+        """Keep a service the sweep still enumerated on its host.
+
+        The positive control for the removal above: the prune drops what is gone, not
+        whatever the sweep happens not to have probed.
+
+        :param session: The database session.
+        """
+        await add_host(session)
+        await upsert_service(
+            session,
+            service_id=SERVICE_ID,
+            node_id=NODE_ID,
+            name="db00",
+            port=27017,
+            role="primary",
+            observed=RUNNING_SERVICE,
+        )
+        await session.commit()
+
+        service = InventoryService(
+            service_id=1,
+            external_id=SERVICE_ID,
+            name="db00",
+            port=27017,
+            node_name="db00",
+            node_address="10.0.0.1",
+        )
+        outcome = SweepOutcome(total=1, hosts=[self._host()], seen=[(service, NODE_ID)])
+        with patch(
+            "app.extensions.apps.om_inventory.service.get_async_session_maker",
+            return_value=lambda: nullcontext(session),
+        ):
+            await persist_estate(outcome, uuid4())
+
+        assert [service.service_id for service in await list_services(session)] == [
+            SERVICE_ID
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_scoped_sweep_keeps_an_uncovered_host_service(
+        self, session: AsyncSession
+    ) -> None:
+        """Leave a service on a host this sweep did not cover.
+
+        A scoped refresh enumerates only its own hosts, so the prune must never reach a
+        service on a host outside the sweep.
+
+        :param session: The database session.
+        """
+        await add_host(session)
+        await add_host(
+            session,
+            node_id="id-db01",
+            name="db01",
+            address="10.0.0.2",
+            executor_host="db01",
+        )
+        await upsert_service(
+            session,
+            service_id="svc-db01",
+            node_id="id-db01",
+            name="db01",
+            port=27017,
+            role="primary",
+            observed=RUNNING_SERVICE,
+        )
+        await session.commit()
+
+        outcome = SweepOutcome(total=0, hosts=[self._host()])
+        with patch(
+            "app.extensions.apps.om_inventory.service.get_async_session_maker",
+            return_value=lambda: nullcontext(session),
+        ):
+            await persist_estate(outcome, uuid4())
+
+        assert [service.service_id for service in await list_services(session)] == [
+            "svc-db01"
+        ]
