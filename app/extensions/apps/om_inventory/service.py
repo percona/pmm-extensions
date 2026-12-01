@@ -1548,6 +1548,8 @@ PROBE_FACT_ALLOWLIST: frozenset[str] = frozenset(
         "uninstall_check.config_sha256",
         "uninstall_check.binary_version",
         "uninstall_check.can_elevate",
+        "import.replset_name",
+        "import.replset_config",
         "agent.elevation",
     }
 )
@@ -1690,6 +1692,26 @@ def _uninstall_check_facts(
     return _probe_facts_from_record(facts)
 
 
+def _import_check_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
+    """Classify an import candidate's replica-set facts for an ``import_check`` scan.
+
+    An import candidate is scanned before PMM knows the cluster's members, so its facts
+    are the replica set's name and the member list carried under the ``import`` keys the
+    plan seals from. Each member's ``rs_member_id`` is optional, absent when a
+    credential-free pass could not read it.
+
+    :param host_record: The candidate host's own probe record, carrying the replica-set
+        configuration under ``repl_set_config``.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
+    """
+    repl_set_config = host_record.get("repl_set_config") or {}
+    import_check = {
+        "replset_name": repl_set_config.get("name"),
+        "replset_config": repl_set_config.get("members") or [],
+    }
+    return _probe_facts_from_record({"import": import_check})
+
+
 async def _ingest_subjects(
     session: AsyncSession,
     subjects: list[ScanSubject],
@@ -1744,6 +1766,8 @@ async def _ingest_subjects(
             probe_facts = _install_readiness_facts(host_record)
         elif profile is ScanProfile.UNINSTALL_CHECK:
             probe_facts = _uninstall_check_facts(record, host_record)
+        elif profile is ScanProfile.IMPORT_CHECK:
+            probe_facts = _import_check_facts(host_record)
         else:
             if subject.service_id is not None and not _answered(record):
                 logger.info(
