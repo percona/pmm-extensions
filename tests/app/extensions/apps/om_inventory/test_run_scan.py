@@ -152,6 +152,20 @@ def _install_node_subject(subject_key: str, host: str) -> dict:
     }
 
 
+def _import_candidate_subject(subject_key: str, host: str) -> dict:
+    """Build one stored import-candidate scan subject, which carries no service.
+
+    :param subject_key: The key the subject's observation lands under.
+    :param host: The subject's host address.
+    :return: The subject as a JSON-shaped dict.
+    """
+    return {
+        "subject_kind": ObservationSubjectKind.IMPORT_CANDIDATE.value,
+        "subject_key": subject_key,
+        "host": host,
+    }
+
+
 def _host_result(host: str, records: dict[str, dict] | None = None) -> HostProbeResult:
     """Build a probe result carrying a host record with scan output.
 
@@ -340,6 +354,48 @@ class TestRunScan:
         assert kept["system.os_id"] == "ubuntu"
         assert kept["process.running"] is False
         assert "repo.error" not in kept
+        assert "process.argv" not in kept
+
+    @pytest.mark.asyncio
+    async def test_folds_in_replica_set_facts_for_an_import_candidate(
+        self, session: AsyncSession
+    ) -> None:
+        """Carry an import candidate's replica-set name and member list, dropping the rest.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.IMPORT_CHECK,
+                subjects=[_import_candidate_subject("mongo-1:27017", "host-a")],
+            ),
+        )
+        members = [
+            {"host": "mongo-1:27017", "rs_member_id": 0, "arbiter": False},
+            {"host": "mongo-2:27017", "rs_member_id": 1, "arbiter": False},
+            {"host": "arb:27017", "rs_member_id": 2, "arbiter": True},
+        ]
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={
+                "repl_set_config": {"name": "rs0", "members": members},
+                "process": {"running": True, "argv": ["--keyFile", "/etc/mongod.key"]},
+            },
+            records={},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        kwargs = ingest.await_args.kwargs
+        assert kwargs["subject_kind"] is ObservationSubjectKind.IMPORT_CANDIDATE
+        assert kwargs["profile"] is ScanProfile.IMPORT_CHECK
+        probe_facts = kwargs["probe_facts"]
+        assert probe_facts is not None
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["import.replset_name"] == "rs0"
+        assert kept["import.replset_config"] == members
         assert "process.argv" not in kept
 
     @pytest.mark.asyncio
