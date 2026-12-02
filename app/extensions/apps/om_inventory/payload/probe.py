@@ -67,6 +67,7 @@ pip requirements by the dispatcher. It is imported lazily so that a run with
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess  # nosec B404 - the payload's whole job is asking the host
 import sys
@@ -94,6 +95,10 @@ STATUS_FAILED = "failed"
 #: The ``sharding.clusterRole`` values :func:`parse_cluster_role` reports.
 CLUSTER_ROLE_CONFIGSVR = "configsvr"
 CLUSTER_ROLE_SHARDSVR = "shardsvr"
+#: Matches the ``clusterRole`` key and its value in block, flow-mapping and quoted-key form.
+_CLUSTER_ROLE_PATTERN = re.compile(
+    r"""(?:^|[{,\s])["']?clusterRole["']?\s*:\s*["']?([A-Za-z]+)"""
+)
 
 
 def load_config():
@@ -311,7 +316,10 @@ def parse_cluster_role(argv, config_path):
     argument of its own; otherwise the configuration file's ``sharding.clusterRole``
     is read, the same credential-free source :func:`parse_port` already reads for the
     port, because a config server ordinarily declares its role inside that file
-    rather than on argv. A quoted value is read without its quotes.
+    rather than on argv. The key is read as a block line (``clusterRole: configsvr``),
+    inside a single-line flow mapping (``sharding: {clusterRole: configsvr}``), or
+    with a quoted key or value; a multi-line flow mapping is not read. A comment is
+    ignored, and the first ``clusterRole`` found decides.
 
     :param argv: The full command line.
     :param config_path: The configuration file the process was started with.
@@ -324,14 +332,13 @@ def parse_cluster_role(argv, config_path):
     if "--shardsvr" in tokens:
         return CLUSTER_ROLE_SHARDSVR
     for line in read_config_lines(config_path):
-        if not line.startswith("clusterRole"):
+        match = _CLUSTER_ROLE_PATTERN.search(line.split("#", 1)[0])
+        if match is None:
             continue
-        remainder = line[len("clusterRole") :].lstrip()
-        if remainder.startswith(":"):
-            value = remainder[1:].split("#")[0].strip().strip("\"'")
-            if value in (CLUSTER_ROLE_CONFIGSVR, CLUSTER_ROLE_SHARDSVR):
-                return value
-            return None
+        value = match.group(1)
+        if value in (CLUSTER_ROLE_CONFIGSVR, CLUSTER_ROLE_SHARDSVR):
+            return value
+        return None
     return None
 
 
