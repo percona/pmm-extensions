@@ -66,8 +66,6 @@ from tests.app.extensions.apps.om_inventory.conftest import (
 
 HISTORY_ID = 811
 NODE_ID = "id-db00"
-#: MongoDB's ``AuthenticationFailed``.
-AUTH_FAILED = 18
 #: The payload's record for the host itself, which carries a null ``service``.
 HOST_RECORD = {"service": None, "system": {"os_name": "Ubuntu 24.04"}}
 #: What the tasks service says when ``prepare-env`` cannot find ``python3``.
@@ -415,15 +413,11 @@ class TestTheFailedStepIsReadFromTheTasksService:
 
 
 class TestAFailedRecordIsClassifiedByItsType:
-    """Key a database failure off its exception type and code, not its message."""
+    """Key a database failure off its exception type, not its message."""
 
     @pytest.mark.parametrize(
         ("record", "expected"),
         [
-            (
-                {"error_type": "OperationFailure", "error_code": AUTH_FAILED},
-                ScanFailure.DATABASE_AUTH_FAILED,
-            ),
             (
                 {"error_type": "ServerSelectionTimeoutError", "error_code": None},
                 ScanFailure.DATABASE_UNREACHABLE,
@@ -433,7 +427,6 @@ class TestAFailedRecordIsClassifiedByItsType:
                 ScanFailure.ENVIRONMENT_SETUP_FAILED,
             ),
             (
-                # A server error that is not an authentication failure.
                 {"error_type": "OperationFailure", "error_code": 13},
                 ScanFailure.DATABASE_ERROR,
             ),

@@ -2402,10 +2402,6 @@ export interface paths {
      *     sweeping every 10 minutes" is answerable without also reading the
      *     deployment's YAML.
      *
-     *     ``CREDENTIALS_PATH`` is the one exception: its row is present, with ``value``
-     *     forced to ``None`` regardless of the deployment's real setting. See
-     *     :func:`_redact_config` for why the whole route is not gated instead.
-     *
      *     :param session: The database session.
      *     :return: One row per configuration field.
      */
@@ -11405,7 +11401,8 @@ export interface components {
      *     :cvar NO_OUTPUT: The scan finished but reported nothing for this node or service.
      *     :cvar DATABASE_UNREACHABLE: The scan ran but could not connect to the database.
      *     :cvar DATABASE_AUTH_FAILED: The scan ran but the database rejected its
-     *         credentials.
+     *         credentials. The scan no longer offers any, so no new failure carries this
+     *         code; it stays because stored rows still hold it.
      *     :cvar DATABASE_ERROR: The scan ran but the database failed it some other way.
      *     :cvar UNKNOWN: Anything not recognised. A reader gets the raw detail and no hint,
      *         rather than a guessed one.
