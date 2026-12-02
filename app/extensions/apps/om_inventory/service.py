@@ -1550,6 +1550,7 @@ PROBE_FACT_ALLOWLIST: frozenset[str] = frozenset(
         "uninstall_check.can_elevate",
         "import.replset_name",
         "import.replset_config",
+        "import.automation_verified",
         "agent.elevation",
     }
 )
@@ -1698,10 +1699,13 @@ def _import_check_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
     An import candidate is scanned before PMM knows the cluster's members, so its facts
     are the replica set's name and the member list carried under the ``import`` keys the
     plan seals from. Each member's ``rs_member_id`` is optional, absent when a
-    credential-free pass could not read it.
+    credential-free pass could not read it. For the show-a-command route a credentialed
+    pass also reports whether the operator's automation user is present with its roles,
+    carried under ``automation_check``; the import stays checking until it is verified.
 
     :param host_record: The candidate host's own probe record, carrying the replica-set
-        configuration under ``repl_set_config``.
+        configuration under ``repl_set_config`` and, when checked, the automation user's
+        verdict under ``automation_check``.
     :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
     """
     repl_set_config = host_record.get("repl_set_config") or {}
@@ -1709,6 +1713,9 @@ def _import_check_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
         "replset_name": repl_set_config.get("name"),
         "replset_config": repl_set_config.get("members") or [],
     }
+    automation_check = host_record.get("automation_check")
+    if automation_check is not None:
+        import_check["automation_verified"] = bool(automation_check.get("verified"))
     return _probe_facts_from_record({"import": import_check})
 
 
