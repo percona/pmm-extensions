@@ -31,6 +31,6 @@
     "@mui/material": "^7.3.7",
     "@tanstack/react-query": "^5.75.0",
     "react": "^19.0.0",
-    "react-router": "^8.3.0"
+    "react-router": "^8.5.1"
   }
 }
