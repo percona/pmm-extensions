@@ -98,14 +98,6 @@ class OmInventorySettings(BaseYamlSettings):
     a job someone triggers by hand: nothing else refreshes a row, and a puller must
     never be the thing that waits for a Nomad job.
 
-    Every field is ``hot_field`` except ``CREDENTIALS_PATH``, which stays YAML/env only
-    on purpose. It names a file the payload reads off the *node* and hands to a MongoDB
-    driver as a URI; making it settable over the API would turn "change this app's
-    configuration" into "read a chosen file on every database host" — every other
-    field here only changes how PMM Extensions itself behaves, not what a probe reads off a
-    monitored machine's filesystem. It is a deployment fact, and it belongs with the
-    deployment.
-
     :cvar SETTINGS_PREFIXES: Places this section under ``EXTENSIONS.OM_INVENTORY``.
     :cvar CROSS_FIELD_RULES: The probe-timing relationships below, refused on load
         and on every API change rather than discovered mid-sweep.
@@ -130,12 +122,10 @@ class OmInventorySettings(BaseYamlSettings):
         skipped run that pushes a real one out of ``RUN_RETENTION``. Past a day,
         scanning by hand serves better. The floor also keeps every start at least
         ``TASK_TIMEOUT``'s ceiling apart.
-    :param PROBE_DATABASE: Whether the payload connects to mongod and runs database
-        commands. ``False`` collects process and OS facts only, which needs no credentials
-        — and still yields ``installed_version``, the field this app exists for.
-    :param CREDENTIALS_PATH: Node-side file holding the MongoDB URI to take credentials
-        from. ``None`` falls back to ``~/.mongodb_uri``, the same file the PBM payloads
-        read.
+    :param PROBE_DATABASE: Whether the payload connects to mongod and runs the
+        unauthenticated ``buildInfo`` and ``hello`` commands. It never offers
+        credentials. ``False`` collects process and OS facts only - and still yields
+        ``installed_version``, the field this app exists for.
     :param REPO_URL: The file each host fetches to prove it can reach Percona's
         repository. Configurable because an air-gapped estate mirrors it somewhere
         else, and checking the public one there would report every host as broken.
@@ -216,7 +206,6 @@ class OmInventorySettings(BaseYamlSettings):
         "https://repo.percona.com/percona/yum/PERCONA-PACKAGING-KEY", advanced=True
     )
     REPO_TIMEOUT: Annotated[int, Ge(2), Le(30)] = hot_field(8, advanced=True)
-    CREDENTIALS_PATH: str | None = None
     CONNECT_TIMEOUT: Annotated[int, Ge(1), Le(30)] = hot_field(5, advanced=True)
     TASK_TIMEOUT: Annotated[int, Ge(60), Le(300)] = hot_field(180, advanced=True)
     POLL_INTERVAL: Annotated[int, Ge(1), Le(30)] = hot_field(3, advanced=True)
