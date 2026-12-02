@@ -424,6 +424,35 @@ class TestParseClusterRole:
 
         assert parse_cluster_role(f"mongod --config {config}", str(config)) is None
 
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            ("sharding: {clusterRole: configsvr}", CLUSTER_ROLE_CONFIGSVR),
+            (
+                "sharding: {configDB: rs0/h:27019, clusterRole: shardsvr}",
+                CLUSTER_ROLE_SHARDSVR,
+            ),
+            ('sharding:\n  "clusterRole": configsvr', CLUSTER_ROLE_CONFIGSVR),
+            ("sharding:\n  'clusterRole': configsvr", CLUSTER_ROLE_CONFIGSVR),
+        ],
+        ids=["flow", "flow-with-sibling", "double-quoted-key", "single-quoted-key"],
+    )
+    def test_flow_mapping_and_quoted_key_forms_are_read(
+        self, tmp_path: Path, body: str, expected: str
+    ) -> None:
+        """Read ``sharding.clusterRole`` written as a flow mapping or a quoted key."""
+        config = tmp_path / "mongod.conf"
+        config.write_text(f"{body}\n", encoding="utf-8")
+
+        assert parse_cluster_role(f"mongod --config {config}", str(config)) == expected
+
+    def test_a_commented_out_flow_mapping_reads_as_none(self, tmp_path: Path) -> None:
+        """Ignore a flow-mapping ``clusterRole`` that is commented out."""
+        config = tmp_path / "mongod.conf"
+        config.write_text("# sharding: {clusterRole: configsvr}\n", encoding="utf-8")
+
+        assert parse_cluster_role(f"mongod --config {config}", str(config)) is None
+
 
 class TestProbeRecord:
     """Assert how a database failure shapes the record the payload prints."""
@@ -476,32 +505,3 @@ class TestProbeRecord:
         assert record["status"] == STATUS_OK
         uri = modules["pymongo"].MongoClient.call_args.args[0]
         assert "@" not in uri
-
-    @pytest.mark.parametrize(
-        ("body", "expected"),
-        [
-            ("sharding: {clusterRole: configsvr}", CLUSTER_ROLE_CONFIGSVR),
-            (
-                "sharding: {configDB: rs0/h:27019, clusterRole: shardsvr}",
-                CLUSTER_ROLE_SHARDSVR,
-            ),
-            ('sharding:\n  "clusterRole": configsvr', CLUSTER_ROLE_CONFIGSVR),
-            ("sharding:\n  'clusterRole': configsvr", CLUSTER_ROLE_CONFIGSVR),
-        ],
-        ids=["flow", "flow-with-sibling", "double-quoted-key", "single-quoted-key"],
-    )
-    def test_flow_mapping_and_quoted_key_forms_are_read(
-        self, tmp_path: Path, body: str, expected: str
-    ) -> None:
-        """Read ``sharding.clusterRole`` written as a flow mapping or a quoted key."""
-        config = tmp_path / "mongod.conf"
-        config.write_text(f"{body}\n", encoding="utf-8")
-
-        assert parse_cluster_role(f"mongod --config {config}", str(config)) == expected
-
-    def test_a_commented_out_flow_mapping_reads_as_none(self, tmp_path: Path) -> None:
-        """Ignore a flow-mapping ``clusterRole`` that is commented out."""
-        config = tmp_path / "mongod.conf"
-        config.write_text("# sharding: {clusterRole: configsvr}\n", encoding="utf-8")
-
-        assert parse_cluster_role(f"mongod --config {config}", str(config)) is None
