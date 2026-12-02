@@ -397,6 +397,38 @@ class TestRunScan:
         assert kept["import.replset_name"] == "rs0"
         assert kept["import.replset_config"] == members
         assert "process.argv" not in kept
+        assert "import.automation_verified" not in kept
+
+    @pytest.mark.asyncio
+    async def test_folds_in_the_automation_verify_verdict_for_an_import_candidate(
+        self, session: AsyncSession
+    ) -> None:
+        """Carry the automation user's verify verdict for the show-a-command route.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.IMPORT_CHECK,
+                subjects=[_import_candidate_subject("mongo-1:27017", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={
+                "repl_set_config": {"name": "rs0", "members": []},
+                "automation_check": {"verified": True},
+            },
+            records={},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["import.automation_verified"] is True
 
     @pytest.mark.asyncio
     async def test_folds_in_removal_facts_for_an_uninstall_check(
