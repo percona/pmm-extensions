@@ -15,6 +15,7 @@
 
 """Unit tests for the field-introspection and override-provenance helpers in ``registry.py`` and the response builder ``_settings_response_from_field`` in ``api.routes``."""
 
+import re
 from datetime import datetime, timedelta
 from typing import Annotated, ClassVar
 
@@ -872,6 +873,9 @@ class _BoundedSettings(BaseYamlSettings):
     NAME: Annotated[
         str, StringConstraints(min_length=1, max_length=64, pattern=r"^[a-z]+$")
     ] = hot_field("abc")
+    COMPILED: Annotated[str, StringConstraints(pattern=re.compile(r"^[a-z]+$"))] = (
+        hot_field("abc")
+    )
     UNBOUNDED: int = hot_field(3)
 
 
@@ -891,6 +895,7 @@ class _BoundedSettings(BaseYamlSettings):
             "NAME",
             SettingConstraints(min_length=1, max_length=64, pattern=r"^[a-z]+$"),
         ),
+        ("COMPILED", SettingConstraints(pattern=r"^[a-z]+$")),
         ("UNBOUNDED", None),
     ],
 )

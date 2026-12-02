@@ -24,10 +24,12 @@ __all__ = [
     "flatten_metadata",
     "loc_to_dot_sep",
     "numeric_bounds",
+    "numeric_constraints",
     "run_pydantic_type_validator",
     "string_constraints",
 ]
 
+import re
 from collections.abc import Callable, Hashable
 from contextlib import suppress
 from functools import cache
@@ -44,7 +46,7 @@ from typing import (
     Union,
 )
 
-from annotated_types import Ge, GroupedMetadata, Le, MaxLen, MinLen
+from annotated_types import Ge, GroupedMetadata, Gt, Le, Lt, MaxLen, MinLen, MultipleOf
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic.fields import Field, FieldInfo
 from pydantic_core import PydanticUndefined
@@ -361,13 +363,36 @@ def numeric_bounds(metadata: list[Any]) -> dict[str, Any]:
     return {"ge": ge, "le": le}
 
 
+def numeric_constraints(metadata: list[Any]) -> dict[str, Any]:
+    """Return every numeric constraint extracted from ``annotated_types`` metadata.
+
+    :param metadata: The bound-carrying metadata, as :func:`bound_metadata`
+        returns it; ``GroupedMetadata`` containers are flattened first.
+    :return: ``{"ge": ..., "gt": ..., "le": ..., "lt": ..., "multiple_of": ...}``,
+        each the first such constraint found, or ``None`` when there is none.
+    """
+    metadata = flatten_metadata(metadata)
+    bounds = numeric_bounds(metadata)
+    return {
+        "ge": bounds["ge"],
+        "gt": next((item.gt for item in metadata if isinstance(item, Gt)), None),
+        "le": bounds["le"],
+        "lt": next((item.lt for item in metadata if isinstance(item, Lt)), None),
+        "multiple_of": next(
+            (item.multiple_of for item in metadata if isinstance(item, MultipleOf)),
+            None,
+        ),
+    }
+
+
 def string_constraints(metadata: list[Any]) -> dict[str, Any]:
     """Return ``min_length`` / ``max_length`` / ``pattern`` from string metadata.
 
     :param metadata: The bound-carrying metadata, as :func:`bound_metadata`
         returns it; ``GroupedMetadata`` containers are flattened first.
     :return: ``{"min_length": ..., "max_length": ..., "pattern": ...}``, each the
-        first constraint found, or ``None`` when there is none.
+        first constraint found, or ``None`` when there is none. A compiled
+        ``pattern`` is returned as its source string.
     """
     metadata = flatten_metadata(metadata)
     min_length = next(
@@ -384,6 +409,8 @@ def string_constraints(metadata: list[Any]) -> dict[str, Any]:
         ),
         None,
     )
+    if isinstance(pattern, re.Pattern):
+        pattern = pattern.pattern
     return {"min_length": min_length, "max_length": max_length, "pattern": pattern}
 
 

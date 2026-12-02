@@ -32,7 +32,6 @@ from enum import Enum
 from functools import partial
 from typing import Annotated, Any
 
-from annotated_types import Gt, Lt, MultipleOf
 from fastapi import APIRouter, Depends, HTTPException, params, Request, status
 from pydantic import BaseModel, ValidationError
 from pydantic.fields import FieldInfo
@@ -122,8 +121,7 @@ from app.core.utils.exceptions import exception_detail
 from app.core.utils.pydantic import (
     annotation_pydantic_class,
     bound_metadata,
-    flatten_metadata,
-    numeric_bounds,
+    numeric_constraints,
     string_constraints,
 )
 
@@ -408,21 +406,10 @@ def _setting_constraints(field_info: FieldInfo) -> SettingConstraints | None:
         bounds and its ``min_length`` / ``max_length`` / ``pattern``, or ``None``
         when it declares none of them.
     """
-    metadata = flatten_metadata(bound_metadata(field_info))
-    bounds = numeric_bounds(metadata)
-    numeric = {
-        "ge": bounds["ge"],
-        "gt": next((item.gt for item in metadata if isinstance(item, Gt)), None),
-        "le": bounds["le"],
-        "lt": next((item.lt for item in metadata if isinstance(item, Lt)), None),
-        "multiple_of": next(
-            (item.multiple_of for item in metadata if isinstance(item, MultipleOf)),
-            None,
-        ),
-    }
+    metadata = bound_metadata(field_info)
     constraints = {
         name: None if bound is None else dump_field_value(field_info, bound)
-        for name, bound in numeric.items()
+        for name, bound in numeric_constraints(metadata).items()
     } | string_constraints(metadata)
     if all(value is None for value in constraints.values()):
         return None
