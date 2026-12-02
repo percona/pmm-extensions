@@ -588,8 +588,6 @@ def query_database(uri):
         # otherwise surface only as per-command errors and leave the record ``ok``.
         # It also costs one connect timeout instead of one per command.
         admin.command("ping")
-        # No login: hello always answers, buildInfo only up to MongoDB 8.0 when the
-        # server has authentication enabled.
         for key, command in (
             ("build_info", "buildInfo"),
             ("hello", "hello"),
