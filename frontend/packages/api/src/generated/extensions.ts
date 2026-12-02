@@ -11401,7 +11401,8 @@ export interface components {
      *     :cvar NO_OUTPUT: The scan finished but reported nothing for this node or service.
      *     :cvar DATABASE_UNREACHABLE: The scan ran but could not connect to the database.
      *     :cvar DATABASE_AUTH_FAILED: The scan ran but the database rejected its
-     *         credentials.
+     *         credentials. The scan no longer offers any, so no new failure carries this
+     *         code; it stays because stored rows still hold it.
      *     :cvar DATABASE_ERROR: The scan ran but the database failed it some other way.
      *     :cvar UNKNOWN: Anything not recognised. A reader gets the raw detail and no hint,
      *         rather than a guessed one.

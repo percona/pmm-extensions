@@ -232,8 +232,6 @@ _UNREACHABLE_ERRORS = frozenset(
         "ServerSelectionTimeoutError",
     }
 )
-#: MongoDB's ``AuthenticationFailed``.
-_AUTHENTICATION_FAILED = 18
 #: What a payload whose interpreter cannot import its one dependency reports. The
 #: venv was built but ``pymongo`` is not in it, which is an environment failure, not
 #: a database one.
@@ -243,17 +241,13 @@ _IMPORT_ERRORS = frozenset({"ImportError", "ModuleNotFoundError"})
 def classify_record_failure(record: dict[str, Any]) -> ScanFailure:
     """Return what kind of failure a record the payload marked failed is.
 
-    Keyed off the exception type and server code the payload records beside the
-    message, never the message itself.
+    Keyed off the exception type the payload records beside the message, never the
+    message itself.
 
     :param record: A record with ``status: failed``.
     :return: The failure's kind.
     """
     error_type = record.get("error_type")
-    if error_type == "OperationFailure" and (
-        record.get("error_code") == _AUTHENTICATION_FAILED
-    ):
-        return ScanFailure.DATABASE_AUTH_FAILED
     if error_type in _UNREACHABLE_ERRORS:
         return ScanFailure.DATABASE_UNREACHABLE
     if error_type in _IMPORT_ERRORS:
@@ -265,7 +259,7 @@ def _record_failure(record: dict[str, Any] | None) -> tuple[str, ScanFailure] | 
     """Return why a probe record is a failed attempt, or ``None`` if it is not.
 
     The payload prints a record for every target, including one it could not query -
-    a refused connection or a rejected password - and marks that record
+    a refused connection, for one - and marks that record
     ``status: failed``. A failed record is not an answer: the caller stores it as a
     failed attempt and keeps the last good document.
 
