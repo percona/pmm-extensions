@@ -60,6 +60,7 @@ from app.extensions.apps.om_inventory.crud import (
     get_service,
     ProbeRunManager,
     prune_runs,
+    prune_services,
     RUN_LEASE,
     skip_running_run,
     touch_run,
@@ -1124,6 +1125,10 @@ async def persist_estate(outcome: SweepOutcome, run_id: UUID) -> None:
     its failure history stays where it was — which is what keeps "unreachable for
     three days" from resetting to "unreachable since the last sweep".
 
+    A service the sweep no longer enumerates on a swept host, because PMM has retired it,
+    is removed so the estate does not keep it forever; the removal is scoped to the hosts
+    this sweep covered, so a scoped refresh never drops another host's services.
+
     :param outcome: What the sweep produced.
     :param run_id: The run being recorded.
     """
@@ -1171,6 +1176,15 @@ async def persist_estate(outcome: SweepOutcome, run_id: UUID) -> None:
                 run_id=run_id,
                 attempted=service_id in outcome.attempted,
             )
+        await prune_services(
+            session,
+            node_ids=[host.node_id for host in outcome.hosts],
+            keep_service_ids={
+                service.external_id
+                for service, _ in outcome.seen
+                if service.external_id
+            },
+        )
         await session.commit()
 
 
