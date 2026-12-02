@@ -33,7 +33,10 @@ from fastapi import status
 from app.api.deps import minimum_role_for
 from app.core.auth.models import UserRole
 from app.core.auth.providers.casdoor.models import CasdoorUser
-from app.extensions.apps.om_dbops.api_routes import trigger_create_user
+from app.extensions.apps.om_dbops.api_routes import (
+    trigger_create_user,
+    trigger_drop_user,
+)
 from app.extensions.apps.shared.om.step_contract import StepResult, StepResultKind
 from tests.app.extensions.apps.om_dbops.conftest import api_client, BASE
 
@@ -76,6 +79,22 @@ def _trigger_body(key: str = "op-1-createuser") -> dict[str, object]:
     }
 
 
+def _drop_body(key: str = "op-1-dropuser") -> dict[str, object]:
+    """Build a valid dropUser trigger body, carrying only the automation credential.
+
+    :param key: The idempotency key to send.
+    :return: The request body.
+    """
+    return {
+        "idempotency_key": key,
+        "replica_set_name": "rs-test",
+        "target_host": "node00",
+        "port": 27017,
+        "automation_username": "pmm_automation",
+        "automation_password": "automation-secret",
+    }
+
+
 def minimum_role_for_endpoint(endpoint: object) -> UserRole:
     """Read the role ``@require_minimum_role`` registered for ``endpoint``.
 
@@ -92,11 +111,15 @@ def minimum_role_for_endpoint(endpoint: object) -> UserRole:
 
 
 class TestAdminGateIsRegistered:
-    """Assert the mutating route actually registered the ADMIN minimum."""
+    """Assert the mutating routes actually registered the ADMIN minimum."""
 
     def test_trigger_requires_admin(self) -> None:
         """Require admin to dispatch a createUser, since it provisions a DB user."""
         assert minimum_role_for_endpoint(trigger_create_user) == UserRole.ADMIN
+
+    def test_drop_requires_admin(self) -> None:
+        """Require admin to dispatch a dropUser, since it removes a DB user."""
+        assert minimum_role_for_endpoint(trigger_drop_user) == UserRole.ADMIN
 
 
 class TestTriggerCreateUser:
@@ -137,6 +160,32 @@ class TestTriggerCreateUser:
             second = client.post(f"{BASE}/runs", json=_trigger_body())
         assert first.json()["id"] == second.json()["id"]
         dispatch.assert_awaited_once()
+
+
+class TestTriggerDropUser:
+    """Assert POST /drop-runs dispatches a dropUser once, idempotently on the key."""
+
+    def test_creates_and_dispatches_a_running_run(
+        self, regular_user: CasdoorUser, session: object
+    ) -> None:
+        """Create a drop run, dispatch its step once, and report it running."""
+        client = api_client(regular_user, session, _fake_tasks_api())
+        with patch(_DISPATCH, AsyncMock(return_value=FAKE_TASK_HISTORY_ID)) as dispatch:
+            response = client.post(f"{BASE}/drop-runs", json=_drop_body())
+        assert response.status_code == status.HTTP_201_CREATED
+        body = response.json()
+        assert body["status"] == "running"
+        assert body["target_host"] == "node00"
+        dispatch.assert_awaited_once()
+
+    def test_the_automation_password_is_not_in_the_response(
+        self, regular_user: CasdoorUser, session: object
+    ) -> None:
+        """Keep the automation password out of the run the drop trigger returns."""
+        client = api_client(regular_user, session, _fake_tasks_api())
+        with patch(_DISPATCH, AsyncMock(return_value=FAKE_TASK_HISTORY_ID)):
+            response = client.post(f"{BASE}/drop-runs", json=_drop_body())
+        assert "automation-secret" not in response.text
 
 
 class TestGetDbopsRun:
