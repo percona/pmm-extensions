@@ -30,12 +30,15 @@ from enum import Enum
 from types import UnionType
 from typing import Any, get_args, get_origin, Literal, TYPE_CHECKING, Union
 
-import annotated_types
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
-from app.core.utils.pydantic import bound_metadata, flatten_metadata, numeric_bounds
+from app.core.utils.pydantic import (
+    bound_metadata,
+    numeric_bounds,
+    string_constraints,
+)
 from app.extensions.apps.framework.form_dsl.markers import (
     Choices,
     FieldWidget,
@@ -375,36 +378,6 @@ def _derive_choices(name: str, base: Any, choices: Choices | None) -> list[Choic
         f"field {name!r} is a choice field but no options could be derived; "
         "annotate it with Choices([...]) (or an Enum / Literal base type)"
     )
-
-
-def _string_constraints(metadata: list[Any]) -> dict[str, Any]:
-    """Return ``min_length`` / ``max_length`` / ``pattern`` from string metadata."""
-    metadata = flatten_metadata(metadata)
-    min_length = next(
-        (
-            item.min_length
-            for item in metadata
-            if isinstance(item, annotated_types.MinLen)
-        ),
-        None,
-    )
-    max_length = next(
-        (
-            item.max_length
-            for item in metadata
-            if isinstance(item, annotated_types.MaxLen)
-        ),
-        None,
-    )
-    pattern = next(
-        (
-            item.pattern
-            for item in metadata
-            if getattr(item, "pattern", None) is not None
-        ),
-        None,
-    )
-    return {"min_length": min_length, "max_length": max_length, "pattern": pattern}
 
 
 def _build_ref_field(
@@ -817,7 +790,7 @@ def _build_scalar_field(
     if base is float:
         return FloatField(**common, **numeric_bounds(metadata))
     if base is str:
-        return StringField(**common, **_string_constraints(metadata))
+        return StringField(**common, **string_constraints(metadata))
     field_class = _SIMPLE_SCALAR_FIELDS.get(base)
     if field_class is None:
         raise ValueError(

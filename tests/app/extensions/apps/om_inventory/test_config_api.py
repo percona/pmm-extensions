@@ -608,28 +608,44 @@ class TestGetConfig:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("key", "bounds"),
+        ("key", "constraints"),
         [
-            ("TASK_TIMEOUT", (60, 300)),
-            ("RUN_RETENTION", (10, 1000)),
-            ("STALE_RUN_AFTER", (None, 86400)),
-            ("SCHEDULE__every", (None, None)),
+            ("TASK_TIMEOUT", {"ge": 60, "le": 300}),
+            ("RUN_RETENTION", {"ge": 10, "le": 1000}),
+            ("STALE_RUN_AFTER", {"gt": 0, "le": 86400}),
+            ("SCHEDULE__every", {"gt": 0}),
         ],
     )
-    async def test_each_field_reports_its_inclusive_range(
-        self, api: AsyncClient, key: str, bounds: tuple[int | None, int | None]
+    async def test_each_field_reports_its_constraints(
+        self, api: AsyncClient, key: str, constraints: dict[str, int] | None
     ) -> None:
-        """Report each field's range, in the unit its value is reported in.
+        """Report each field's constraints, in the unit its value is reported in.
 
-        ``SCHEDULE__every`` has none of its own: its range depends on the period.
+        ``SCHEDULE__every`` declares only a positive bound: its upper range depends on the period.
 
         :param api: The authenticated client.
         :param key: The field under test.
-        :param bounds: The ``(minimum, maximum)`` expected for it.
+        :param constraints: The declared constraints expected for it; the response
+            also carries every other constraint as ``None``.
         """
         rows = {row["key"]: row for row in (await api.get(f"{BASE}/config")).json()}
 
-        assert (rows[key]["minimum"], rows[key]["maximum"]) == bounds
+        expected = (
+            None
+            if constraints is None
+            else {
+                "ge": None,
+                "gt": None,
+                "le": None,
+                "lt": None,
+                "multiple_of": None,
+                "min_length": None,
+                "max_length": None,
+                "pattern": None,
+            }
+            | constraints
+        )
+        assert rows[key]["constraints"] == expected
 
     @pytest.mark.asyncio
     async def test_credentials_path_is_redacted_for_this_routes_audience(

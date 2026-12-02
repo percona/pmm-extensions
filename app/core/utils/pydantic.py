@@ -25,6 +25,7 @@ __all__ = [
     "loc_to_dot_sep",
     "numeric_bounds",
     "run_pydantic_type_validator",
+    "string_constraints",
 ]
 
 from collections.abc import Callable, Hashable
@@ -43,7 +44,7 @@ from typing import (
     Union,
 )
 
-from annotated_types import Ge, GroupedMetadata, Le
+from annotated_types import Ge, GroupedMetadata, Le, MaxLen, MinLen
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic.fields import Field, FieldInfo
 from pydantic_core import PydanticUndefined
@@ -358,6 +359,32 @@ def numeric_bounds(metadata: list[Any]) -> dict[str, Any]:
     ge = next((item.ge for item in metadata if isinstance(item, Ge)), None)
     le = next((item.le for item in metadata if isinstance(item, Le)), None)
     return {"ge": ge, "le": le}
+
+
+def string_constraints(metadata: list[Any]) -> dict[str, Any]:
+    """Return ``min_length`` / ``max_length`` / ``pattern`` from string metadata.
+
+    :param metadata: The bound-carrying metadata, as :func:`bound_metadata`
+        returns it; ``GroupedMetadata`` containers are flattened first.
+    :return: ``{"min_length": ..., "max_length": ..., "pattern": ...}``, each the
+        first constraint found, or ``None`` when there is none.
+    """
+    metadata = flatten_metadata(metadata)
+    min_length = next(
+        (item.min_length for item in metadata if isinstance(item, MinLen)), None
+    )
+    max_length = next(
+        (item.max_length for item in metadata if isinstance(item, MaxLen)), None
+    )
+    pattern = next(
+        (
+            item.pattern
+            for item in metadata
+            if getattr(item, "pattern", None) is not None
+        ),
+        None,
+    )
+    return {"min_length": min_length, "max_length": max_length, "pattern": pattern}
 
 
 def loc_to_dot_sep(loc: tuple[str | int, ...]) -> str:

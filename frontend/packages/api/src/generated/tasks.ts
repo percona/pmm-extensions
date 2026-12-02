@@ -1282,6 +1282,44 @@ export interface components {
       settings: components['schemas']['SettingResponse'][];
     };
     /**
+     * SettingConstraints
+     * @description Represent the constraints a setting's field declares.
+     *
+     *     Numeric bounds are dumped like the field's value, so a ``TimedeltaSeconds``
+     *     field reports them in seconds.
+     *
+     *     :param ge: The inclusive lower bound, or ``None`` when there is none.
+     *     :param gt: The exclusive lower bound, or ``None`` when there is none.
+     *     :param le: The inclusive upper bound, or ``None`` when there is none.
+     *     :param lt: The exclusive upper bound, or ``None`` when there is none.
+     *     :param multiple_of: The step the value must be a multiple of, or ``None``
+     *         when there is none.
+     *     :param min_length: The minimum length of a string or collection, or ``None``
+     *         when there is none.
+     *     :param max_length: The maximum length of a string or collection, or ``None``
+     *         when there is none.
+     *     :param pattern: The regular expression a string must match, or ``None``
+     *         when there is none.
+     */
+    SettingConstraints: {
+      /** Ge */
+      ge?: unknown;
+      /** Gt */
+      gt?: unknown;
+      /** Le */
+      le?: unknown;
+      /** Lt */
+      lt?: unknown;
+      /** Max Length */
+      max_length?: number | null;
+      /** Min Length */
+      min_length?: number | null;
+      /** Multiple Of */
+      multiple_of?: unknown;
+      /** Pattern */
+      pattern?: string | null;
+    };
+    /**
      * SettingOption
      * @description Represent one selectable member for an enum-typed setting.
      *
@@ -1340,11 +1378,9 @@ export interface components {
      *         PATCH/DELETE server-side; the runtime gate is the real enforcement.
      *     :param options: Selectable enum members for dropdown UIs, or ``None`` when
      *         the field is not an ``Enum`` annotation. Aliased members are excluded.
-     *     :param minimum: The field's inclusive lower bound, dumped like ``value``, or
-     *         ``None`` when it declares none. An exclusive bound, such as
-     *         ``PositiveInt``'s, is not reported.
-     *     :param maximum: The field's inclusive upper bound, dumped like ``value``, or
-     *         ``None`` when it declares none.
+     *     :param constraints: The constraints the field declares (inclusive and
+     *         exclusive numeric bounds, ``multiple_of``, string length bounds and
+     *         ``pattern``), or ``None`` when it declares none of them.
      *     :param updated_at: When the override applying to this key was last saved,
      *         falling back to the row's creation time for a row written before the
      *         stamp was recorded. ``None`` when ``has_override`` is ``False``.
@@ -1369,6 +1405,7 @@ export interface components {
      *         successful refresh.
      */
     SettingResponse: {
+      constraints?: components['schemas']['SettingConstraints'] | null;
       /** Default Value */
       default_value: unknown;
       /** Description */
@@ -1393,10 +1430,6 @@ export interface components {
       key: string;
       /** Key Path */
       key_path?: string[];
-      /** Maximum */
-      maximum?: unknown;
-      /** Minimum */
-      minimum?: unknown;
       /** Options */
       options?: components['schemas']['SettingOption'][] | null;
       /** Override Ignored Reason */
