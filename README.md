@@ -55,7 +55,7 @@
 | app/core/pmm.py                                                                                                                     |       55 |        1 |       12 |        1 |     97% |        53 |
 | app/core/requests/connectivity.py                                                                                                   |       33 |        0 |        8 |        0 |    100% |           |
 | app/core/requests/registry.py                                                                                                       |       63 |        2 |       16 |        2 |     95% |  105, 116 |
-| app/core/requests/remote\_api.py                                                                                                    |      527 |        4 |      120 |        6 |     98% |435, 782, 860-\>865, 868-\>exit, 1030-\>exit, 1539-\>1538, 1652, 1664 |
+| app/core/requests/remote\_api.py                                                                                                    |      527 |        4 |      120 |        5 |     99% |435, 782, 860-\>865, 868-\>exit, 1539-\>1538, 1652, 1664 |
 | app/core/security.py                                                                                                                |       13 |        0 |        0 |        0 |    100% |           |
 | app/core/settings\_override/alembic\_ops.py                                                                                         |      153 |       15 |       56 |       14 |     86% |93, 96, 99, 101-\>103, 122, 124, 160, 162, 176, 178, 219, 263, 308, 337, 363-364 |
 | app/core/settings\_override/api/export.py                                                                                           |        9 |        0 |        0 |        0 |    100% |           |
@@ -275,13 +275,13 @@
 | app/extensions/apps/om\_bootstrap/schema.py                                                                                         |        2 |        0 |        0 |        0 |    100% |           |
 | app/extensions/apps/om\_bootstrap/strategies/packages.py                                                                            |      232 |        3 |       46 |        3 |     98% |948, 1132, 1461 |
 | app/extensions/apps/om\_bootstrap/strategy.py                                                                                       |       79 |        3 |       16 |        3 |     94% |151, 153, 155 |
-| app/extensions/apps/om\_inventory/api\_routes.py                                                                                    |      161 |        1 |       36 |        1 |     99% |       469 |
+| app/extensions/apps/om\_inventory/api\_routes.py                                                                                    |      158 |        1 |       36 |        1 |     99% |       437 |
 | app/extensions/apps/om\_inventory/app.py                                                                                            |       12 |        0 |        2 |        0 |    100% |           |
 | app/extensions/apps/om\_inventory/app\_owned\_settings.py                                                                           |        3 |        0 |        0 |        0 |    100% |           |
 | app/extensions/apps/om\_inventory/celery.py                                                                                         |       11 |        2 |        0 |        0 |     82% |     56-63 |
-| app/extensions/apps/om\_inventory/config.py                                                                                         |       34 |        0 |        0 |        0 |    100% |           |
+| app/extensions/apps/om\_inventory/config.py                                                                                         |       33 |        0 |        0 |        0 |    100% |           |
 | app/extensions/apps/om\_inventory/crud.py                                                                                           |      172 |        0 |       48 |        0 |    100% |           |
-| app/extensions/apps/om\_inventory/dispatch.py                                                                                       |      215 |        9 |       56 |        7 |     94% |237, 239, 410-411, 413, 418-\>404, 444, 586, 657-662 |
+| app/extensions/apps/om\_inventory/dispatch.py                                                                                       |      215 |        9 |       56 |        7 |     94% |237, 239, 409-410, 412, 417-\>403, 443, 585, 656-661 |
 | app/extensions/apps/om\_inventory/enumeration.py                                                                                    |       50 |        0 |       16 |        1 |     98% | 142-\>146 |
 | app/extensions/apps/om\_inventory/inventory.py                                                                                      |       22 |        7 |        2 |        0 |     62% |     72-82 |
 | app/extensions/apps/om\_inventory/mapping.py                                                                                        |       46 |        1 |       14 |        1 |     97% |       115 |
@@ -289,9 +289,9 @@
 | app/extensions/apps/om\_inventory/migrations/versions/2026\_10\_06\_1200-309bd5bdeec9\_add\_last\_error\_code.py                    |       27 |        0 |        4 |        0 |    100% |           |
 | app/extensions/apps/om\_inventory/migrations/versions/2026\_10\_07\_2200-77f3037c84cf\_add\_hosts\_finished.py                      |       13 |        1 |        0 |        0 |     92% |        56 |
 | app/extensions/apps/om\_inventory/models.py                                                                                         |      134 |        0 |        0 |        0 |    100% |           |
-| app/extensions/apps/om\_inventory/payload/probe.py                                                                                  |      349 |       73 |      134 |       16 |     77% |106-114, 137-139, 147-157, 267-\>269, 271-\>265, 275, 285-\>278, 287-\>278, 291, 311-335, 352-\>350, 424-429, 462, 466-468, 470, 473, 476, 667, 815-816, 980, 1011-1066, 1070 |
+| app/extensions/apps/om\_inventory/payload/probe.py                                                                                  |      319 |       47 |      128 |       13 |     84% |109-117, 141, 150-160, 268, 292-\>294, 296-\>290, 305-\>299, 307-\>299, 370, 373, 404-\>402, 476-481, 636, 926, 957-1012, 1016 |
 | app/extensions/apps/om\_inventory/schema.py                                                                                         |        2 |        0 |        0 |        0 |    100% |           |
-| app/extensions/apps/om\_inventory/service.py                                                                                        |      392 |       12 |      108 |        7 |     95% |221, 626, 770, 974, 1025-1037, 1243-\>1245, 1388-1391 |
+| app/extensions/apps/om\_inventory/service.py                                                                                        |      387 |       12 |      106 |        7 |     95% |218, 616, 760, 964, 1015-1027, 1233-\>1235, 1378-1381 |
 | app/extensions/apps/report/api\_routes.py                                                                                           |       68 |        2 |       18 |        3 |     94% |80, 86-\>90, 195-\>197, 231 |
 | app/extensions/apps/report/app.py                                                                                                   |       26 |        3 |       14 |        6 |     78% |47-\>49, 50, 51-\>53, 54, 56, 57-\>59 |
 | app/extensions/apps/report/app\_owned\_settings.py                                                                                  |        3 |        0 |        0 |        0 |    100% |           |
@@ -554,7 +554,7 @@
 | app/tasks/run\_result.py                                                                                                            |       73 |        0 |       18 |        0 |    100% |           |
 | app/tasks/settings/routes.py                                                                                                        |       13 |        0 |        0 |        0 |    100% |           |
 | app/tasks/task\_status.py                                                                                                           |       25 |        0 |        0 |        0 |    100% |           |
-| **TOTAL**                                                                                                                           | **35734** | **1507** | **8642** |  **670** | **94%** |           |
+| **TOTAL**                                                                                                                           | **35695** | **1481** | **8634** |  **666** | **95%** |           |
 
 
 ## Setup coverage badge
