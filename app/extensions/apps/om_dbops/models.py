@@ -50,9 +50,11 @@ from app.extensions.apps.shared.om.step_contract import StepResultKind
 __all__ = [
     "OM_SCHEMA",
     "DbopsRun",
+    "DbopsRunBase",
     "DbopsRunResponse",
     "DbopsRunStatus",
     "DbopsRunWrite",
+    "DropUserWrite",
     "RoleSpec",
 ]
 
@@ -152,36 +154,58 @@ class RoleSpec(BaseModel):
     db: _SafeName
 
 
-class DbopsRunWrite(BaseModel):
-    """Request one ``createUser`` run against a resolved primary member.
+class DbopsRunBase(BaseModel):
+    """Carry the inputs every DB-ops run shares against a resolved primary member.
 
-    Carries both credentials transiently: they reach the dispatched script and are
-    never persisted. pmm-managed resolves the current primary and sends it as
-    ``target_host``, and re-sends this body against a freshly resolved primary when
-    a prior run reported the target was no longer primary.
+    pmm-managed resolves the current primary and sends it as ``target_host``, and
+    re-sends the body against a freshly resolved primary when a prior run reported
+    the target was no longer primary. The automation credential rides the dispatched
+    script transiently and is never persisted.
 
     :param idempotency_key: pmm-managed's step-attempt key; a re-sent body with the
         same key returns the existing run rather than dispatching again.
-    :param replica_set_name: The replica set the automation user is created on.
+    :param replica_set_name: The replica set the automation user belongs to.
     :param target_host: The member to run against, as the executor names it.
     :param port: The port the member's mongod listens on.
-    :param admin_username: The operator administrator the connection authenticates
-        as.
-    :param admin_password: The administrator's password, used only to authenticate.
-    :param automation_username: The automation user to create or re-assert.
-    :param automation_password: The automation user's password to set.
-    :param roles: The roles to grant the automation user; at least one.
+    :param automation_username: The automation user the run acts on.
+    :param automation_password: The automation user's password.
     """
 
     idempotency_key: NonEmptyStr
     replica_set_name: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
     target_host: _HostName
     port: int = Field(default=27017, gt=0, le=65535)
-    admin_username: _SafeName
-    admin_password: SecretStr
     automation_username: _SafeName
     automation_password: SecretStr
+
+
+class DbopsRunWrite(DbopsRunBase):
+    """Request one ``createUser`` run against a resolved primary member.
+
+    Carries the administrator credential transiently alongside the base inputs: it
+    reaches the dispatched script to authenticate the connection and is never
+    persisted. The automation password it inherits is the password the created user
+    is given.
+
+    :param admin_username: The operator administrator the connection authenticates
+        as.
+    :param admin_password: The administrator's password, used only to authenticate.
+    :param roles: The roles to grant the automation user; at least one.
+    """
+
+    admin_username: _SafeName
+    admin_password: SecretStr
     roles: Annotated[list[RoleSpec], Field(min_length=1)]
+
+
+class DropUserWrite(DbopsRunBase):
+    """Request one ``dropUser`` run against a resolved primary member.
+
+    Needs no administrator credential: the automation user it inherits holds
+    ``userAdminAnyDatabase``, so it authenticates as that user and drops itself. The
+    inherited automation password is the credential the connection authenticates
+    with, not a password to set.
+    """
 
 
 class DbopsRunResponse(BaseModel):
