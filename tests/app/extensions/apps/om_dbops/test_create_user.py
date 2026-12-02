@@ -77,6 +77,12 @@ def test_script_connects_directly_to_the_local_member() -> None:
     assert "replicaSet=" not in script
 
 
+def test_script_checks_primary_before_authenticating() -> None:
+    """Check ``isWritablePrimary`` before ``auth`` so an arbiter or secondary needs no credential."""
+    script = _script()
+    assert script.index("isWritablePrimary") < script.index("admin.auth(")
+
+
 def test_a_nonce_makes_each_rendered_script_unique() -> None:
     """Stamp the per-dispatch nonce into the script so its digest is unique."""
     one = build_create_user_script(
@@ -134,7 +140,5 @@ def test_a_marker_for_another_nonce_is_ignored() -> None:
 
 def test_the_last_valid_marker_wins() -> None:
     """Take the last valid marker so an earlier echo cannot pre-empt the result."""
-    output = (
-        f"{OUTCOME_MARKER}:n0nce:not_primary\n{OUTCOME_MARKER}:n0nce:created"
-    )
+    output = f"{OUTCOME_MARKER}:n0nce:not_primary\n{OUTCOME_MARKER}:n0nce:created"
     assert parse_outcome(output, "n0nce") is DbopsOutcome.CREATED

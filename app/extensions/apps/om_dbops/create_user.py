@@ -167,28 +167,30 @@ def build_create_user_script(
         "set -eu\n"
         "umask 077\n"
         "js=$(mktemp)\n"
-        'trap \'rm -f -- "$js"\' EXIT INT TERM\n'
-        'cat > "$js" <<\'OM_DBOPS_JS\'\n'
+        "trap 'rm -f -- \"$js\"' EXIT INT TERM\n"
+        "cat > \"$js\" <<'OM_DBOPS_JS'\n"
         f"{js}\n"
         "OM_DBOPS_JS\n"
         f'exec mongosh --quiet "{uri}" --file "$js"\n'
     )
 
 
-#: The JS the script runs through ``mongosh --file``. Authenticates as the
-#: administrator, refuses a non-primary target, and creates-or-updates the
-#: automation user, printing exactly one marker line and always quitting 0 so the
-#: outcome travels in the output rather than the (``xargs``-flattened) exit code.
-#: A duplicate-key race on a concurrent create (code 11000) reads as already
-#: present and re-asserts, and an authorization failure (code 13) reads as blocked.
+#: The JS the script runs through ``mongosh --file``. Refuses a non-primary target
+#: before authenticating -- so an arbiter or a secondary, where the administrator
+#: user does not exist, reports not-primary rather than failing an auth -- then
+#: authenticates and creates-or-updates the automation user, printing exactly one
+#: marker line and always quitting 0 so the outcome travels in the output rather than
+#: the (``xargs``-flattened) exit code. A duplicate-key race on a concurrent create
+#: (code 11000) reads as already present and re-asserts, and an authorization failure
+#: (code 13) reads as blocked.
 _CREATE_USER_JS = """\
 var marker = {marker};
 var admin = db.getSiblingDB("admin");
-admin.auth({admin_user}, {admin_pwd});
 if (!admin.hello().isWritablePrimary) {{
   print(marker + ":{not_primary}");
   quit(0);
 }}
+admin.auth({admin_user}, {admin_pwd});
 try {{
   if (admin.getUser({auto_user}) === null) {{
     admin.createUser({{user: {auto_user}, pwd: {auto_pwd}, roles: {roles}}});
