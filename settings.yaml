@@ -112,6 +112,8 @@ default:
         ENABLED: true
       - MODULE_NAME: om_bootstrap
         ENABLED: true
+      - MODULE_NAME: om_dbops
+        ENABLED: true
     HEALTH_REPORT:
       # Periodic report generation - empty by default (no automatic generation).
       # Each entry pairs a SCHEDULE (interval or crontab) with optional params:
