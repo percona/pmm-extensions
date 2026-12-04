@@ -75,6 +75,7 @@ from app.tasks.execution.executors.nomad.log_follow import (
     LogFileStarts,
 )
 from app.tasks.execution.executors.nomad.models import (
+    _all_producers_finished,
     _alloc_step_state,
     _alloc_task_states,
     _ANONYMIZED_STEPS,
@@ -146,6 +147,7 @@ DRAIN_SETTINGS_VARIANTS = [
 MOCK_LOG_STREAM_BODY_START_MONOTONIC = 1000.0
 STALENESS_THRESHOLD_OVERRIDE = 300
 PENDING_ALLOCATION_TIMEOUT_OVERRIDE = 60
+CAPTURE_HOLD_STALL_TIMEOUT_OVERRIDE = 60
 PENDING_ALLOCATION_WITHIN_BOUND_AGE = 30
 PENDING_ALLOCATION_BOUNDARY_AGE = 30
 PENDING_ALLOCATION_PAST_BOUND_AGE = 120
@@ -10190,6 +10192,44 @@ class TestNomadCaptureHoldDetection:
 
         assert _status_from_step_states(alloc) == TaskHistoryStatusEnum.FAILED
 
+    def test_producers_finished_when_every_step_has_a_finish_time(self) -> None:
+        """Assert a finished producer counts even when it is not marked dead.
+
+        This is the gap :func:`_detect_capture_hold_ready` cannot see: the step
+        has a ``FinishedAt`` but a ``running`` state, the shape a stalled
+        capture leaves behind.
+        """
+        alloc = self._alloc(
+            {
+                "run-script": {
+                    "State": "running",
+                    "FinishedAt": "2023-11-14T22:13:20Z",
+                },
+                NomadStep.LOG_CAPTURE_HOLD: {"State": "running"},
+            }
+        )
+
+        assert _detect_capture_hold_ready(alloc) is False
+        assert _all_producers_finished(alloc) is True
+
+    def test_producers_not_finished_while_one_has_no_finish_time(self) -> None:
+        """Assert a producer still running keeps the set from being finished."""
+        alloc = self._alloc(
+            {
+                "run-script": {"State": "running"},
+                "clean-up": {"State": "dead", "FinishedAt": "2023-11-14T22:13:20Z"},
+                NomadStep.LOG_CAPTURE_HOLD: {"State": "running"},
+            }
+        )
+
+        assert _all_producers_finished(alloc) is False
+
+    def test_hold_only_allocation_has_no_producers_to_finish(self) -> None:
+        """Assert an allocation whose only step is the hold is not finished."""
+        alloc = self._alloc({NomadStep.LOG_CAPTURE_HOLD: {"State": "running"}})
+
+        assert _all_producers_finished(alloc) is False
+
 
 class TestNomadCaptureHoldReadyJobIds:
     """Cover the listing of capture-hold-ready jobs."""
@@ -11358,6 +11398,160 @@ class TestNomadSyncWithCaptureHold:
 
         assert result.status == TaskHistoryStatusEnum.SUCCESS
         mock_backend.client.allocation.signal_allocation.assert_not_called()
+
+    @staticmethod
+    def _quiescent_for(mock_backend: MagicMock, seconds: int) -> datetime:
+        """Return a fake now the given seconds after the allocation's last change."""
+        modify_ns = mock_backend.allocation.get_allocation.return_value["ModifyTime"]
+        return datetime.fromtimestamp(modify_ns / 10**9, UTC) + timedelta(
+            seconds=seconds
+        )
+
+    @pytest.mark.asyncio
+    @patch("app.tasks.execution.executors.nomad.models.utc_now")
+    @patch("app.tasks.execution.executors.nomad.models.Nomad")
+    async def test_stalled_capture_hold_past_bound_finalizes_from_steps(
+        self, mock_nomad_cls, mock_utc_now: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Assert a finished producer stuck non-dead behind a live hold finalizes.
+
+        The producing step ran to completion, yet Nomad never marked it dead, so
+        the hold is never released and the job never dies. Once the allocation
+        has sat unchanged past the bound, the row must leave RUNNING rather than
+        wedge the operation polling it. The hold is left to expire on its own.
+        """
+        monkeypatch.setattr(
+            tasks_settings,
+            "CAPTURE_HOLD_STALL_TIMEOUT_SECONDS",
+            CAPTURE_HOLD_STALL_TIMEOUT_OVERRIDE,
+        )
+        mock_backend = self._backend(
+            mock_nomad_cls,
+            {
+                "run-script": {
+                    "State": "running",
+                    "Failed": False,
+                    "FinishedAt": "2023-11-14T22:13:20Z",
+                },
+                NomadStep.LOG_CAPTURE_HOLD: {"State": "running", "Failed": False},
+            },
+            job={"ID": "job-1", "Status": "running", "Stop": False},
+        )
+        mock_utc_now.return_value = self._quiescent_for(
+            mock_backend, CAPTURE_HOLD_STALL_TIMEOUT_OVERRIDE * 2
+        )
+        executor = _build_executor()
+
+        result = await executor._sync_task_history(self._queue_item())
+
+        assert result.status == TaskHistoryStatusEnum.SUCCESS
+        assert result.finished_at is not None
+        mock_backend.client.allocation.signal_allocation.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("app.tasks.execution.executors.nomad.models.utc_now")
+    @patch("app.tasks.execution.executors.nomad.models.Nomad")
+    async def test_stalled_capture_hold_past_bound_reports_failed_producer(
+        self, mock_nomad_cls, mock_utc_now: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Assert the stalled finalize reads the producer's own failure."""
+        monkeypatch.setattr(
+            tasks_settings,
+            "CAPTURE_HOLD_STALL_TIMEOUT_SECONDS",
+            CAPTURE_HOLD_STALL_TIMEOUT_OVERRIDE,
+        )
+        mock_backend = self._backend(
+            mock_nomad_cls,
+            {
+                "run-script": {
+                    "State": "running",
+                    "Failed": True,
+                    "FinishedAt": "2023-11-14T22:13:20Z",
+                },
+                NomadStep.LOG_CAPTURE_HOLD: {"State": "running", "Failed": False},
+            },
+            job={"ID": "job-1", "Status": "running", "Stop": False},
+        )
+        mock_utc_now.return_value = self._quiescent_for(
+            mock_backend, CAPTURE_HOLD_STALL_TIMEOUT_OVERRIDE * 2
+        )
+        executor = _build_executor()
+
+        result = await executor._sync_task_history(self._queue_item())
+
+        assert result.status == TaskHistoryStatusEnum.FAILED
+
+    @pytest.mark.asyncio
+    @patch("app.tasks.execution.executors.nomad.models.utc_now")
+    @patch("app.tasks.execution.executors.nomad.models.Nomad")
+    async def test_capture_hold_within_bound_stays_running(
+        self, mock_nomad_cls, mock_utc_now: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Assert a just-finished producer is left RUNNING before the bound.
+
+        A finish that has only just landed is the normal window the strict
+        capture-hold path still owns, so the fallback must not pre-empt it.
+        """
+        monkeypatch.setattr(
+            tasks_settings,
+            "CAPTURE_HOLD_STALL_TIMEOUT_SECONDS",
+            CAPTURE_HOLD_STALL_TIMEOUT_OVERRIDE,
+        )
+        mock_backend = self._backend(
+            mock_nomad_cls,
+            {
+                "run-script": {
+                    "State": "running",
+                    "Failed": False,
+                    "FinishedAt": "2023-11-14T22:13:20Z",
+                },
+                NomadStep.LOG_CAPTURE_HOLD: {"State": "running", "Failed": False},
+            },
+            job={"ID": "job-1", "Status": "running", "Stop": False},
+        )
+        mock_utc_now.return_value = self._quiescent_for(
+            mock_backend, CAPTURE_HOLD_STALL_TIMEOUT_OVERRIDE // 2
+        )
+        executor = _build_executor()
+
+        result = await executor._sync_task_history(self._queue_item())
+
+        assert result.status == TaskHistoryStatusEnum.RUNNING
+        assert result.finished_at is None
+
+    @pytest.mark.asyncio
+    @patch("app.tasks.execution.executors.nomad.models.utc_now")
+    @patch("app.tasks.execution.executors.nomad.models.Nomad")
+    async def test_running_producer_without_finish_time_stays_running(
+        self, mock_nomad_cls, mock_utc_now: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Assert a genuinely running producer is never finalized by the fallback.
+
+        Without a ``FinishedAt`` the work is not done, so even an allocation
+        quiescent past the bound must keep the row RUNNING rather than report a
+        still-executing task as terminal.
+        """
+        monkeypatch.setattr(
+            tasks_settings,
+            "CAPTURE_HOLD_STALL_TIMEOUT_SECONDS",
+            CAPTURE_HOLD_STALL_TIMEOUT_OVERRIDE,
+        )
+        mock_backend = self._backend(
+            mock_nomad_cls,
+            {
+                "run-script": {"State": "running", "Failed": False},
+                NomadStep.LOG_CAPTURE_HOLD: {"State": "running", "Failed": False},
+            },
+            job={"ID": "job-1", "Status": "running", "Stop": False},
+        )
+        mock_utc_now.return_value = self._quiescent_for(
+            mock_backend, CAPTURE_HOLD_STALL_TIMEOUT_OVERRIDE * 2
+        )
+        executor = _build_executor()
+
+        result = await executor._sync_task_history(self._queue_item())
+
+        assert result.status == TaskHistoryStatusEnum.RUNNING
 
 
 class TestNomadTerminalHook:
