@@ -166,6 +166,11 @@ class TasksSettings(BaseYamlAppSettings):
         capacity) or behind an allocation that has never produced TaskStates
         before sync escalates it to LOST. Measured from ``started_at``. Must be
         positive. Defaults to ``3600``.
+    :param CAPTURE_HOLD_STALL_TIMEOUT_SECONDS: The maximum seconds a RUNNING
+        TaskHistory row whose producing steps have all finished may stay behind
+        a log-capture hold that never reports those steps ``dead`` before sync
+        finalizes it from their own outcomes. Measured from the allocation's
+        last change. Must be positive. Defaults to ``300``.
     :param LOG_RETENTION_DAYS: The age in days beyond which finished task-execution
         logs (``taskhistory_log`` rows) are purged. Runtime-overridable; must be a
         positive integer no greater than 365. Defaults to 90.
@@ -231,6 +236,7 @@ class TasksSettings(BaseYamlAppSettings):
     )
     STALENESS_THRESHOLD_SECONDS: PositiveInt = hot_field(3600, advanced=True)
     PENDING_ALLOCATION_TIMEOUT_SECONDS: PositiveInt = hot_field(3600, advanced=True)
+    CAPTURE_HOLD_STALL_TIMEOUT_SECONDS: PositiveInt = hot_field(300, advanced=True)
     LOG_RETENTION_DAYS: Annotated[int, Gt(0), Le(MAX_LOG_RETENTION_DAYS)] = hot_field(
         90, advanced=True
     )
