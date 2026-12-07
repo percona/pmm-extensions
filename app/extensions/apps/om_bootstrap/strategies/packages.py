@@ -48,6 +48,7 @@ import json
 import posixpath
 import shlex
 from dataclasses import dataclass
+from uuid import UUID
 
 from app.extensions.apps.om_bootstrap.releases import (
     major_minor,
@@ -59,10 +60,12 @@ from app.extensions.apps.om_bootstrap.strategy import (
     CREATE_ADMIN_USER_STEP,
     CREATE_PMM_AUTOMATION_USER_STEP,
     HostBootstrapState,
+    InstallMethod,
     MemberConfig,
     OperatingSystem,
     StepAction,
     StepStatus,
+    UninstallStepKind,
 )
 
 #: The step that only inspects the host, so a retry fails the same way.
@@ -79,6 +82,13 @@ KEY_FILE_PATH = "/etc/mongod.key"
 #: Where the packaged mongod's own config file lives on both supported OSes.
 #: Fixed for the same reason as :data:`KEY_FILE_PATH`.
 CONFIG_PATH = "/etc/mongod.conf"
+
+#: Where the packaged mongod unit writes ``mongod.stdout`` and ``mongod.stderr``
+#: (its ``StandardOutput=file:`` / ``StandardError=file:``), wherever
+#: ``systemLog.path`` puts mongod's own log. Fixed for the same reason as
+#: :data:`KEY_FILE_PATH`; an uninstall removes both, see
+#: :func:`_remove_logs_step`.
+MONGOD_UNIT_LOG_DIR = "/var/log/mongodb"
 
 #: Written by ``install_package``, holding the run's id, once ``pre_check`` has
 #: proven the host had no MongoDB of its own. Every rollback step first checks
@@ -1580,11 +1590,184 @@ class PackagesInstallStrategy:
         return _owned_step(remove, run_id, timeout_s=120)
 
     def _rollback_remove_data(self, spec: BootstrapSpec, run_id: str) -> StepAction:
-        """Remove the data directory, then the ownership marker, as the last step.
+        """Remove the data directory path-safely, then the ownership marker last.
+
+        Resolve the data path on the host and refuse a symlink, the filesystem root
+        or a mount point before removing it, so a swapped or misconfigured path
+        cannot delete an unrelated tree. The marker is removed after the data path,
+        so a retried rollback still runs.
 
         :param spec: The host's bootstrap spec; only its data path is read.
         :param run_id: The run the rollback belongs to.
         :return: The step action.
         """
-        body = f"rm -rf {shlex.quote(spec.data_path)}\nrm -f {OWNERSHIP_MARKER_PATH}"
+        data_path = shlex.quote(spec.data_path)
+        body = (
+            f"d={data_path}\n"
+            'if [ -L "$d" ]; then echo "refusing to remove symlinked data path $d" >&2; exit 1; fi\n'
+            'if [ -e "$d" ]; then\n'
+            '  real=$(realpath -- "$d") || { echo "cannot resolve data path $d" >&2; exit 1; }\n'
+            '  [ "$real" != / ] || { echo "refusing to remove the filesystem root" >&2; exit 1; }\n'
+            '  if mountpoint -q -- "$real"; then echo "refusing to remove mount point $real" >&2; exit 1; fi\n'
+            '  rm -rf -- "$real"\n'
+            "fi\n"
+            f"rm -f {OWNERSHIP_MARKER_PATH}"
+        )
         return _owned_step(body, run_id, timeout_s=60)
+
+
+#: The rollback builders ``UNINSTALL_REMOVE`` composes, in order; the data
+#: directory and the ownership marker are removed last.
+_UNINSTALL_REMOVE_STEPS = (
+    "remove_config",
+    "remove_keyfile",
+    "purge_package",
+    "remove_data",
+)
+
+
+def _teardown_spec(
+    owner_run_id: UUID, os_: OperatingSystem, data_path: str
+) -> BootstrapSpec:
+    """Build the minimal spec the rollback builders read for a teardown.
+
+    Only ``run_id`` (the install run that planted the host's ownership marker),
+    ``os`` (its package manager) and ``data_path`` are read by the rollback
+    builders; the remaining fields are install-only and carry benign placeholders.
+
+    :param owner_run_id: The install run whose ownership marker the teardown is
+        scoped to, not the uninstall operation's own run.
+    :param os_: The host's OS.
+    :param data_path: Where mongod stored its data.
+    :return: A spec the rollback builders accept.
+    """
+    return BootstrapSpec(
+        install_method=InstallMethod.PACKAGES,
+        os=os_,
+        mongodb_version="",
+        replica_set_name="",
+        run_id=owner_run_id,
+        data_path=data_path,
+        log_path="",
+        port=0,
+        bind_ip="",
+        hosts=[],
+    )
+
+
+def _shell_body(action: StepAction) -> str:
+    """Return the shell body of a ``["sh", "-c", body]`` rollback action.
+
+    :param action: A rollback builder's action, always shell-wrapped.
+    :return: Its shell body.
+    :raises ValueError: When the action is not shell-wrapped.
+    """
+    match action.command:
+        case ["sh", "-c", str(body)]:
+            return body
+        case _:
+            raise ValueError("expected a shell-wrapped rollback action")
+
+
+def _uninstall_marker_preflight(owner_run_id: str) -> str:
+    """Return the preflight an uninstall host action runs before any removal.
+
+    The reused install rollback steps skip a host whose ownership marker does not
+    hold their run's id, so a sealed removal plan dispatched against a host that now
+    holds a different install would no-op to success and let the operation tombstone
+    a cluster still running there. This preflight keeps an absent marker a resume-safe
+    success - the removal already ran, or nothing was ever installed - but turns a
+    present-but-mismatched marker into a failure, so a reused host is refused rather
+    than reported removed.
+
+    :param owner_run_id: The install run whose marker the teardown is scoped to.
+    :return: A shell snippet that exits ``0`` when the marker is absent, exits
+        non-zero when it holds another run's id, and falls through when it matches.
+    """
+    quoted = shlex.quote(owner_run_id)
+    return (
+        f"marker=$(cat {OWNERSHIP_MARKER_PATH} 2>/dev/null || true)\n"
+        '[ -n "$marker" ] || exit 0\n'
+        f'[ "$marker" = {quoted} ] || {{ echo "ownership marker holds $marker,'
+        f' not {quoted}; refusing to remove a reused host" >&2; exit 1; }}\n'
+    )
+
+
+def _remove_logs_step(log_path: str | None, run_id: str) -> StepAction:
+    """Build the step that removes mongod's log files, behind the ownership marker.
+
+    ``purge_package`` leaves them: the package manager does not own files mongod
+    wrote at run time. The step removes mongod's own log, the rotated copies mongod
+    renames beside it (``<log>.<timestamp>``), and the ``mongod.stdout`` and
+    ``mongod.stderr`` the packaged unit writes in :data:`MONGOD_UNIT_LOG_DIR`. It
+    then removes each directory it cleared if that left it empty, which is the
+    directory ``configure_mongod`` created for the log; a directory still holding
+    anything else stays.
+
+    Only named files are removed, never a directory's contents, so a ``log_path``
+    that is wrong costs at most the files named after it.
+
+    :param log_path: Where mongod wrote its log, or ``None`` when the plan does not
+        carry it; the unit's own files are removed regardless.
+    :param run_id: The install run whose ownership marker the removal is scoped to.
+    :return: The step action.
+    """
+    directories = [MONGOD_UNIT_LOG_DIR]
+    lines = []
+    if log_path:
+        quoted_log = shlex.quote(log_path)
+        lines.append(f"rm -f -- {quoted_log} {quoted_log}.*")
+        directories.append(posixpath.dirname(log_path))
+    for directory in dict.fromkeys(directories):
+        quoted_dir = shlex.quote(directory)
+        lines.append(f"rm -f -- {quoted_dir}/mongod.stdout {quoted_dir}/mongod.stderr")
+        lines.append(f"rmdir -- {quoted_dir} 2>/dev/null || true")
+    return _owned_step("\n".join(lines), run_id)
+
+
+def build_uninstall_action(
+    step_kind: UninstallStepKind,
+    *,
+    owner_run_id: UUID,
+    os_: OperatingSystem,
+    data_path: str,
+    log_path: str | None = None,
+) -> StepAction:
+    """Build one uninstall host action by reusing the install rollback builders.
+
+    ``UNINSTALL_STOP`` is the ``stop_service`` rollback step. ``UNINSTALL_REMOVE``
+    composes the config, keyFile, package, log and data removals into one action, the
+    data directory and the ownership marker removed last, so the whole teardown
+    is one dispatch under one executor token and stays idempotent because each
+    reused builder guards on the ownership marker.
+
+    Both actions open with :func:`_uninstall_marker_preflight`, which fails the step
+    on a host whose marker now holds a different install rather than skipping it to
+    success the way the reused builders do on their own.
+
+    :param step_kind: Which coarse teardown step to build.
+    :param owner_run_id: The install run whose ownership marker the teardown is
+        scoped to.
+    :param os_: The host's OS, for the package manager the removal uses.
+    :param data_path: Where mongod stored its data.
+    :param log_path: Where mongod wrote its log, or ``None`` for a plan sealed
+        without it, which still has the unit's own log files removed.
+    :return: The host action.
+    :raises ValueError: When ``os_`` is not a supported OS.
+    """
+    strategy = PackagesInstallStrategy()
+    spec = _teardown_spec(owner_run_id, os_, data_path)
+    preflight = _uninstall_marker_preflight(str(owner_run_id))
+    if step_kind is UninstallStepKind.UNINSTALL_STOP:
+        action = strategy.build_rollback_step("stop_service", "", spec)
+        return _shell_step(preflight + _shell_body(action), timeout_s=action.timeout_s)
+    actions: list[StepAction] = []
+    for name in _UNINSTALL_REMOVE_STEPS:
+        if name == "remove_data":
+            # Before the data removal, which takes the ownership marker with it.
+            actions.append(_remove_logs_step(log_path, str(owner_run_id)))
+        actions.append(strategy.build_rollback_step(name, "", spec))
+    return _shell_step(
+        preflight + "\n".join(_shell_body(action) for action in actions),
+        timeout_s=sum(action.timeout_s for action in actions),
+    )
