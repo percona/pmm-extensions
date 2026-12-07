@@ -59,9 +59,9 @@
 | app/core/security.py                                                                                                                |       13 |        0 |        0 |        0 |    100% |           |
 | app/core/settings\_override/alembic\_ops.py                                                                                         |      153 |       15 |       56 |       14 |     86% |93, 96, 99, 101-\>103, 122, 124, 160, 162, 176, 178, 219, 263, 308, 337, 363-364 |
 | app/core/settings\_override/api/export.py                                                                                           |        9 |        0 |        0 |        0 |    100% |           |
-| app/core/settings\_override/api/models.py                                                                                           |       25 |        0 |        0 |        0 |    100% |           |
-| app/core/settings\_override/api/routes.py                                                                                           |      376 |       12 |      112 |        8 |     96% |474, 525, 549, 553, 694-701, 828, 905-906, 1240, 1505-1506 |
-| app/core/settings\_override/cache.py                                                                                                |      142 |       13 |       50 |        6 |     88% |270-275, 288-293, 379, 442, 483, 487-494 |
+| app/core/settings\_override/api/models.py                                                                                           |       35 |        0 |        0 |        0 |    100% |           |
+| app/core/settings\_override/api/routes.py                                                                                           |      433 |       13 |      134 |        9 |     96% |504, 555, 579, 583, 811, 848-855, 982, 1059-1060, 1394, 1664-1665 |
+| app/core/settings\_override/cache.py                                                                                                |      160 |       14 |       56 |        7 |     88% |320-325, 338-343, 416, 445, 510, 553, 557-564 |
 | app/core/settings\_override/constants.py                                                                                            |       15 |        0 |        0 |        0 |    100% |           |
 | app/core/settings\_override/extensions\_owned.py                                                                                    |       40 |        0 |        2 |        0 |    100% |           |
 | app/core/settings\_override/lifecycle.py                                                                                            |      133 |        1 |       38 |        0 |     99% |       561 |
@@ -87,7 +87,7 @@
 | app/core/utils/lazy.py                                                                                                              |       31 |        0 |        4 |        0 |    100% |           |
 | app/core/utils/openapi.py                                                                                                           |      246 |        5 |      120 |        7 |     96% |141, 513, 515-\>514, 520-521, 564-\>566, 583-\>582, 600 |
 | app/core/utils/path.py                                                                                                              |       40 |        0 |       14 |        0 |    100% |           |
-| app/core/utils/pydantic.py                                                                                                          |       75 |        0 |       22 |        0 |    100% |           |
+| app/core/utils/pydantic.py                                                                                                          |      111 |        0 |       36 |        0 |    100% |           |
 | app/core/utils/serialization.py                                                                                                     |        7 |        0 |        0 |        0 |    100% |           |
 | app/core/utils/strings.py                                                                                                           |       29 |        2 |        6 |        1 |     91% |   67, 151 |
 | app/extensions/api/constants.py                                                                                                     |        2 |        0 |        0 |        0 |    100% |           |
@@ -209,7 +209,7 @@
 | app/extensions/apps/framework/form\_backfill\_inventory.py                                                                          |      141 |       10 |       52 |       12 |     89% |71, 76-\>exit, 144, 147, 151, 164-\>142, 196, 199-\>212, 216, 249, 267, 280-281, 317-\>323 |
 | app/extensions/apps/framework/form\_backfill\_registry.py                                                                           |       62 |        0 |       20 |        0 |    100% |           |
 | app/extensions/apps/framework/form\_dsl/conformance.py                                                                              |       46 |        9 |       18 |        3 |     75% |65, 69, 85-93 |
-| app/extensions/apps/framework/form\_dsl/derivation.py                                                                               |      375 |       22 |      194 |       23 |     91% |258, 275, 492, 513, 520, 526-\>522, 535, 545-\>551, 548-550, 564-\>566, 569, 571-\>566, 573, 590, 596, 623, 633, 641, 647-648, 650, 691, 697, 883 |
+| app/extensions/apps/framework/form\_dsl/derivation.py                                                                               |      349 |       22 |      184 |       23 |     91% |262, 279, 405, 426, 433, 439-\>435, 448, 458-\>464, 461-463, 477-\>479, 482, 484-\>479, 486, 503, 509, 536, 546, 554, 560-561, 563, 604, 610, 796 |
 | app/extensions/apps/framework/form\_dsl/markers.py                                                                                  |      138 |        1 |       20 |        1 |     99% |       256 |
 | app/extensions/apps/framework/form\_dsl/model.py                                                                                    |       19 |        1 |        2 |        1 |     90% |        86 |
 | app/extensions/apps/framework/form\_dsl/pt\_toolkit.py                                                                              |       56 |        0 |       26 |        0 |    100% |           |
@@ -279,7 +279,7 @@
 | app/extensions/apps/om\_inventory/app.py                                                                                            |       12 |        0 |        2 |        0 |    100% |           |
 | app/extensions/apps/om\_inventory/app\_owned\_settings.py                                                                           |        3 |        0 |        0 |        0 |    100% |           |
 | app/extensions/apps/om\_inventory/celery.py                                                                                         |       11 |        2 |        0 |        0 |     82% |     56-63 |
-| app/extensions/apps/om\_inventory/config.py                                                                                         |       33 |        0 |        0 |        0 |    100% |           |
+| app/extensions/apps/om\_inventory/config.py                                                                                         |       41 |        0 |        4 |        0 |    100% |           |
 | app/extensions/apps/om\_inventory/crud.py                                                                                           |      172 |        0 |       48 |        0 |    100% |           |
 | app/extensions/apps/om\_inventory/dispatch.py                                                                                       |      215 |        9 |       56 |        7 |     94% |237, 239, 409-410, 412, 417-\>403, 443, 585, 656-661 |
 | app/extensions/apps/om\_inventory/enumeration.py                                                                                    |       50 |        0 |       16 |        1 |     98% | 142-\>146 |
@@ -389,7 +389,7 @@
 | app/extensions/sync/exceptions.py                                                                                                   |       36 |        0 |        0 |        0 |    100% |           |
 | app/extensions/sync/fields.py                                                                                                       |       21 |        0 |        0 |        0 |    100% |           |
 | app/extensions/sync/health.py                                                                                                       |       86 |        0 |       22 |        2 |     98% |234-\>238, 235-\>234 |
-| app/extensions/sync/models.py                                                                                                       |      402 |       30 |      104 |       16 |     90% |122-124, 128, 130, 146, 165, 259-\>276, 399-\>393, 846-\>exit, 864, 878, 898-899, 985, 999, 1058-\>exit, 1109, 1122, 1146-1148, 1181-\>exit, 1226, 1239, 1296-\>exit, 1341, 1479-1481, 1591-1593, 1598-1604, 1608 |
+| app/extensions/sync/models.py                                                                                                       |      402 |       30 |      104 |       16 |     90% |122-124, 129-130, 146, 165, 259-\>276, 399-\>393, 846-\>exit, 864, 878, 898-899, 985, 999, 1058-\>exit, 1109, 1122, 1146-1148, 1181-\>exit, 1226, 1239, 1296-\>exit, 1341, 1479-1481, 1591-1593, 1598-1604, 1608 |
 | app/extensions/sync/syncers/mysql/payload.py                                                                                        |      176 |       47 |       54 |        5 |     70% |158-\>166, 242-246, 251-256, 269-275, 279-302, 356-\>372, 375, 396-404, 423 |
 | app/extensions/sync/syncers/mysql/syncer.py                                                                                         |      241 |        3 |       94 |        5 |     98% |111, 605, 716, 819-\>823, 821-\>820 |
 | app/extensions/sync/syncers/pmm.py                                                                                                  |      186 |        1 |       50 |        2 |     99% |118-\>122, 162 |
@@ -554,7 +554,7 @@
 | app/tasks/run\_result.py                                                                                                            |       73 |        0 |       18 |        0 |    100% |           |
 | app/tasks/settings/routes.py                                                                                                        |       13 |        0 |        0 |        0 |    100% |           |
 | app/tasks/task\_status.py                                                                                                           |       25 |        0 |        0 |        0 |    100% |           |
-| **TOTAL**                                                                                                                           | **35695** | **1481** | **8634** |  **667** | **95%** |           |
+| **TOTAL**                                                                                                                           | **35798** | **1483** | **8670** |  **669** | **95%** |           |
 
 
 ## Setup coverage badge
