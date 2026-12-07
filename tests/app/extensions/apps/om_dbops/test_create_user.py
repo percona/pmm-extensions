@@ -13,12 +13,13 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Test the ``createUser`` step's script rendering and outcome parsing."""
+"""Test the DB-ops step scripts' rendering and outcome parsing."""
 
 import pytest
 
 from app.extensions.apps.om_dbops.create_user import (
     build_create_user_script,
+    build_drop_user_script,
     DbopsOutcome,
     new_dispatch_nonce,
     OUTCOME_MARKER,
@@ -45,6 +46,19 @@ def _script() -> str:
         automation_username="pmm_automation",
         automation_password=_AUTO_PWD,
         roles=_ROLES,
+    )
+
+
+def _drop_script() -> str:
+    """Render a representative ``dropUser`` script with an awkward-charactered password.
+
+    :return: The rendered script.
+    """
+    return build_drop_user_script(
+        nonce="n0nce",
+        port=27017,
+        automation_username="pmm_automation",
+        automation_password=_AUTO_PWD,
     )
 
 
@@ -106,15 +120,39 @@ def test_a_nonce_makes_each_rendered_script_unique() -> None:
     assert one != two
 
 
+def test_drop_script_shares_the_self_deleting_direct_wrapper() -> None:
+    """Render the drop script through the same self-deleting directConnection wrapper."""
+    script = _drop_script()
+    lines = script.splitlines()
+    assert lines[0] == "#!/bin/sh"
+    assert lines.index('rm -f -- "$0"') < lines.index("set -eu")
+    assert "mongodb://127.0.0.1:27017/?directConnection=true" in script
+    assert "replicaSet=" not in script
+    exec_line = next(line for line in lines if line.startswith("exec mongosh"))
+    assert _AUTO_PWD not in exec_line
+    assert "--file" in exec_line
+
+
+def test_drop_script_checks_primary_before_authenticating() -> None:
+    """Check ``isWritablePrimary`` before ``auth`` so an arbiter needs no credential."""
+    script = _drop_script()
+    primary_check = script.index("isWritablePrimary")
+    authenticate = script.index("admin.auth(")
+    assert primary_check < authenticate
+    assert "admin.dropUser(" in script
+
+
 @pytest.mark.parametrize(
     ("outcome", "kind"),
     [
         (DbopsOutcome.CREATED, StepResultKind.OK),
         (DbopsOutcome.UPDATED, StepResultKind.OK),
+        (DbopsOutcome.DROPPED, StepResultKind.OK),
+        (DbopsOutcome.NOT_FOUND, StepResultKind.OK),
         (DbopsOutcome.NOT_PRIMARY, StepResultKind.TIMED_OUT),
         (DbopsOutcome.UNAUTHORIZED, StepResultKind.BLOCKED),
     ],
-    ids=["created", "updated", "not_primary", "unauthorized"],
+    ids=["created", "updated", "dropped", "not_found", "not_primary", "unauthorized"],
 )
 def test_outcome_maps_to_its_step_result_kind(
     outcome: DbopsOutcome, kind: StepResultKind

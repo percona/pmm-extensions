@@ -13,18 +13,19 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Render the credentialed ``createUser`` step and read back its typed outcome.
+"""Render the credentialed DB-ops step scripts and read back their typed outcome.
 
-The step provisions one automation user on an already-running replica set, run
-once against the member the dispatch targets. It connects ``directConnection`` to
-that member's local mongod rather than through a replica-set URI: ``createUser``
-carries the new user's password in clear inside the command (SCRAM protects only
-the login handshake), so a routed connection would send it across the network,
-while a local connection on the primary's own host keeps it off the wire. The
-member the dispatch targets is resolved fresh by pmm-managed each dispatch, so the
-step checks ``hello().isWritablePrimary`` first and reports :attr:`DbopsOutcome.
-NOT_PRIMARY` without acting when it ran against a member an election has since
-demoted.
+Two steps share this module: ``createUser`` provisions PMM's automation user on an
+already-running replica set, and ``dropUser`` removes it again when the cluster is
+released. Each runs once against the member the dispatch targets and connects
+``directConnection`` to that member's local mongod rather than through a replica-set
+URI: ``createUser`` carries the new user's password in clear inside the command
+(SCRAM protects only the login handshake), so a routed connection would send it
+across the network, while a local connection on the primary's own host keeps it off
+the wire. The member the dispatch targets is resolved fresh by pmm-managed each
+dispatch, so each step checks ``hello().isWritablePrimary`` first and reports
+:attr:`DbopsOutcome.NOT_PRIMARY` without acting when it ran against a member an
+election has since demoted.
 
 The outcome never rides the exit code: ``exec-artifact`` launches the script
 through GNU ``xargs``, which collapses every status from 1 to 125 to 123, so a
@@ -35,13 +36,12 @@ the outcome; :func:`parse_outcome` reads it back from the task's output and
 before printing a marker exits non-zero, the task fails, and the step reports
 :attr:`~app.extensions.apps.shared.om.step_contract.StepResultKind.FAILED`.
 
-The operator's administrator credential authenticates the connection inside the
-script body, never on ``mongosh``'s argv, and the script carries no secret on any
-process's command line: the JS is written to a ``0600`` ``mktemp`` file under
-``umask 077`` and read with ``--file``. The script deletes itself as its first
-action so the credential-bearing body does not outlive the run on the node, and a
-per-dispatch nonce keeps its content unique so its digest cannot be used to
-brute-force a human-chosen administrator password offline.
+The connection authenticates inside the script body, never on ``mongosh``'s argv,
+and the script carries no secret on any process's command line: the JS is written
+to a ``0600`` ``mktemp`` file under ``umask 077`` and read with ``--file``. The
+script deletes itself as its first action so the credential-bearing body does not
+outlive the run on the node, and a per-dispatch nonce keeps its content unique so
+its digest cannot be used to brute-force a human-chosen password offline.
 """
 
 import json
@@ -56,6 +56,7 @@ __all__ = [
     "OUTCOME_RESULT_KIND",
     "DbopsOutcome",
     "build_create_user_script",
+    "build_drop_user_script",
     "new_dispatch_nonce",
     "outcome_result",
     "parse_outcome",
@@ -73,31 +74,38 @@ CONNECT_TIMEOUT_MS = 10000
 
 
 class DbopsOutcome(StrEnum):
-    """Name the typed outcome one ``createUser`` dispatch reports.
+    """Name the typed outcome one DB-ops dispatch reports.
 
-    :cvar CREATED: The automation user did not exist and was created.
-    :cvar UPDATED: The automation user already existed and its password and roles
-        were re-asserted, so a retry after a dropped reply converges.
+    Document the value space the two step scripts share: ``createUser`` reports
+    created, updated, not-primary or unauthorized; ``dropUser`` reports dropped,
+    not-found, not-primary or unauthorized. A member's own name tells the rest.
+
+    :cvar NOT_FOUND: The automation user was already absent, so a drop converges on
+        a retry after a dropped reply.
     :cvar NOT_PRIMARY: The targeted member is not the writable primary, so nothing
         was written; pmm-managed re-resolves the primary and dispatches again.
-    :cvar UNAUTHORIZED: The administrator credential lacks the privilege to manage
+    :cvar UNAUTHORIZED: The connecting credential lacks the privilege to manage
         users, so the step is blocked until the credential is granted it.
     """
 
     CREATED = "created"
     UPDATED = "updated"
+    DROPPED = "dropped"
+    NOT_FOUND = "not_found"
     NOT_PRIMARY = "not_primary"
     UNAUTHORIZED = "unauthorized"
 
 
 #: Map each outcome to the typed step result pmm-managed copies onto its step. A
-#: created or updated user is proven present; a non-primary target is inconclusive
-#: and retried, never a block that would fail the operation on an election; an
-#: unauthorized administrator credential blocks the step so a Resume under a
-#: granted credential still completes it.
+#: created, updated or dropped user and an already-absent one are all proven states;
+#: a non-primary target is inconclusive and retried, never a block that would fail
+#: the operation on an election; an unauthorized credential blocks the step so a
+#: Resume under a granted credential still completes it.
 OUTCOME_RESULT_KIND: Mapping[DbopsOutcome, StepResultKind] = {
     DbopsOutcome.CREATED: StepResultKind.OK,
     DbopsOutcome.UPDATED: StepResultKind.OK,
+    DbopsOutcome.DROPPED: StepResultKind.OK,
+    DbopsOutcome.NOT_FOUND: StepResultKind.OK,
     DbopsOutcome.NOT_PRIMARY: StepResultKind.TIMED_OUT,
     DbopsOutcome.UNAUTHORIZED: StepResultKind.BLOCKED,
 }
@@ -155,6 +163,62 @@ def build_create_user_script(
         not_primary=DbopsOutcome.NOT_PRIMARY.value,
         unauthorized=DbopsOutcome.UNAUTHORIZED.value,
     )
+    return _wrap_script(nonce=nonce, port=port, js=js)
+
+
+def build_drop_user_script(
+    *,
+    nonce: str,
+    port: int,
+    automation_username: str,
+    automation_password: str,
+) -> str:
+    """Render the ``dropUser`` step as a self-deleting POSIX shell script.
+
+    The script connects ``directConnection`` to the local mongod on ``port`` and
+    checks ``hello().isWritablePrimary`` before anything else, so an arbiter or a
+    demoted member reports :attr:`DbopsOutcome.NOT_PRIMARY` without an authentication
+    attempt. On the primary it authenticates as the automation user -- which holds
+    ``userAdminAnyDatabase`` -- and drops it, printing one :data:`OUTCOME_MARKER`
+    line keyed by ``nonce``. A failed authentication reads as the user already being
+    absent, so a retry after a dropped reply converges. The credential is embedded
+    through :func:`json.dumps`, so it is a JS string literal that reaches no
+    process's argv.
+
+    :param nonce: The per-dispatch nonce stamped on the outcome marker and, as a
+        comment, on the script so its digest is unique.
+    :param port: The port the member's mongod listens on.
+    :param automation_username: The automation user to drop, authenticated as itself.
+    :param automation_password: The automation user's password, used to authenticate.
+    :return: The script's full text, including the shebang.
+    """
+    marker = f"{OUTCOME_MARKER}:{nonce}"
+    js = _DROP_USER_JS.format(
+        marker=json.dumps(marker),
+        auto_user=json.dumps(automation_username),
+        auto_pwd=json.dumps(automation_password),
+        dropped=DbopsOutcome.DROPPED.value,
+        not_found=DbopsOutcome.NOT_FOUND.value,
+        not_primary=DbopsOutcome.NOT_PRIMARY.value,
+        unauthorized=DbopsOutcome.UNAUTHORIZED.value,
+    )
+    return _wrap_script(nonce=nonce, port=port, js=js)
+
+
+def _wrap_script(*, nonce: str, port: int, js: str) -> str:
+    """Wrap a step's JS body in the self-deleting shell script that runs it.
+
+    The wrapper deletes itself first so a credential-bearing body does not outlive
+    the run, writes the JS to a ``0600`` ``mktemp`` file under ``umask 077`` read via
+    ``--file`` so no secret reaches an argv, and connects ``directConnection`` to the
+    local mongod on ``port`` rather than through a replica-set URI.
+
+    :param nonce: The per-dispatch nonce stamped on the script as a comment so its
+        digest is unique.
+    :param port: The port the member's mongod listens on.
+    :param js: The step's JS body, run through ``mongosh --file``.
+    :return: The script's full text, including the shebang.
+    """
     uri = (
         f"mongodb://127.0.0.1:{port}/?directConnection=true"
         f"&connectTimeoutMS={CONNECT_TIMEOUT_MS}"
@@ -208,6 +272,42 @@ try {{
   if (e.code === 11000) {{
     admin.updateUser({auto_user}, {{pwd: {auto_pwd}, roles: {roles}}});
     print(marker + ":{updated}");
+    quit(0);
+  }}
+  throw e;
+}}"""
+
+
+#: The JS the ``dropUser`` script runs through ``mongosh --file``. Checks the member
+#: is the writable primary before authenticating, so an arbiter short-circuits
+#: without an auth attempt; authenticates as the automation user and drops it,
+#: reading a failed authentication as the user already being absent. An authorization
+#: failure (code 13) reads as blocked and a ``UserNotFound`` as already absent; it
+#: always quits 0 so the outcome travels in the output, not the exit code.
+_DROP_USER_JS = """\
+var marker = {marker};
+var admin = db.getSiblingDB("admin");
+if (!admin.hello().isWritablePrimary) {{
+  print(marker + ":{not_primary}");
+  quit(0);
+}}
+try {{
+  admin.auth({auto_user}, {auto_pwd});
+}} catch (e) {{
+  print(marker + ":{not_found}");
+  quit(0);
+}}
+try {{
+  admin.dropUser({auto_user});
+  print(marker + ":{dropped}");
+  quit(0);
+}} catch (e) {{
+  if (e.code === 13) {{
+    print(marker + ":{unauthorized}");
+    quit(0);
+  }}
+  if (e.codeName === "UserNotFound") {{
+    print(marker + ":{not_found}");
     quit(0);
   }}
   throw e;

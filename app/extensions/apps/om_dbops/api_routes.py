@@ -30,6 +30,8 @@ The credentials reach the dispatched script and are never persisted: the trigger
 unwraps them only to render the script, at the last point before dispatch.
 """
 
+from collections.abc import Callable
+
 from fastapi import APIRouter, Request
 from fastapi import status as http_status
 
@@ -40,6 +42,7 @@ from app.core.utils.date_time import utc_now
 from app.extensions.apps.framework.api import schema_endpoint
 from app.extensions.apps.om_dbops.create_user import (
     build_create_user_script,
+    build_drop_user_script,
     new_dispatch_nonce,
 )
 from app.extensions.apps.om_dbops.crud import DbopsRunManager
@@ -48,9 +51,11 @@ from app.extensions.apps.om_dbops.dispatch import dispatch_create_user
 from app.extensions.apps.om_dbops.executor import observe_create_user
 from app.extensions.apps.om_dbops.models import (
     DbopsRun,
+    DbopsRunBase,
     DbopsRunResponse,
     DbopsRunStatus,
     DbopsRunWrite,
+    DropUserWrite,
 )
 from app.extensions.apps.om_dbops.schema import om_dbops_schema
 from app.extensions.deps import SessionDep, TasksClient
@@ -80,28 +85,28 @@ router = APIRouter()
 schema_endpoint(router=router, plugin_schema=om_dbops_schema)
 
 
-@router.post("/runs", status_code=http_status.HTTP_201_CREATED)
-@require_minimum_role(UserRole.ADMIN)
-@admit_service_principal
-async def trigger_create_user(
+async def _ensure_dispatched(
     session: SessionDep,
-    body: DbopsRunWrite,
+    body: DbopsRunBase,
     request: Request,
     tasks_client: TasksClient,
-) -> DbopsRunResponse:
-    """Create a run and dispatch its ``createUser`` step, idempotent on the key.
+    build_script: Callable[[str, int], str],
+) -> DbopsRun:
+    """Create a run for ``body`` and dispatch its step once, idempotent on the key.
 
     A body whose ``idempotency_key`` already has a run returns that run rather than
     dispatching again. A run created by an earlier attempt that failed before
     dispatch (no submission recorded) is dispatched now, so a retried trigger makes
-    progress rather than stalling. The credentials are unwrapped only here, to
-    render the script, and never persisted.
+    progress rather than stalling. ``build_script`` renders the step's script from
+    the run's nonce and port and is the only place the credentials are unwrapped,
+    at the last point before dispatch; they are never persisted.
 
     :param session: The database session.
-    :param body: The requested run and its transient credentials.
+    :param body: The requested run's shared inputs.
     :param request: The current request, whose host builds the artifact download URL.
     :param tasks_client: The Tasks API client, authenticated here with PMM
         Extensions' internal token rather than the caller's.
+    :param build_script: Render the step's script from the run's nonce and port.
     :return: The run, dispatched.
     :raises RuntimeError: When the Tasks API accepts the dispatch but returns no
         history id.
@@ -119,15 +124,7 @@ async def trigger_create_user(
             ),
         )
     if run.submission_id is None:
-        script = build_create_user_script(
-            nonce=run.nonce,
-            port=run.port,
-            admin_username=body.admin_username,
-            admin_password=body.admin_password.get_secret_value(),
-            automation_username=body.automation_username,
-            automation_password=body.automation_password.get_secret_value(),
-            roles=[role.model_dump() for role in body.roles],
-        )
+        script = build_script(run.nonce, run.port)
         with tasks_client.auth(get_internal_token()):
             task_history_id = await dispatch_create_user(
                 tasks_client,
@@ -138,6 +135,79 @@ async def trigger_create_user(
             )
         run.submission_id = str(task_history_id)
         run = await DbopsRunManager.save(session, run)
+    return run
+
+
+@router.post("/runs", status_code=http_status.HTTP_201_CREATED)
+@require_minimum_role(UserRole.ADMIN)
+@admit_service_principal
+async def trigger_create_user(
+    session: SessionDep,
+    body: DbopsRunWrite,
+    request: Request,
+    tasks_client: TasksClient,
+) -> DbopsRunResponse:
+    """Create a run and dispatch its ``createUser`` step, idempotent on the key.
+
+    :param session: The database session.
+    :param body: The requested run and its transient credentials.
+    :param request: The current request, whose host builds the artifact download URL.
+    :param tasks_client: The Tasks API client, authenticated here with PMM
+        Extensions' internal token rather than the caller's.
+    :return: The run, dispatched.
+    :raises RuntimeError: When the Tasks API accepts the dispatch but returns no
+        history id.
+    """
+    run = await _ensure_dispatched(
+        session,
+        body,
+        request,
+        tasks_client,
+        lambda nonce, port: build_create_user_script(
+            nonce=nonce,
+            port=port,
+            admin_username=body.admin_username,
+            admin_password=body.admin_password.get_secret_value(),
+            automation_username=body.automation_username,
+            automation_password=body.automation_password.get_secret_value(),
+            roles=[role.model_dump() for role in body.roles],
+        ),
+    )
+    return _run_response(run)
+
+
+@router.post("/drop-runs", status_code=http_status.HTTP_201_CREATED)
+@require_minimum_role(UserRole.ADMIN)
+@admit_service_principal
+async def trigger_drop_user(
+    session: SessionDep,
+    body: DropUserWrite,
+    request: Request,
+    tasks_client: TasksClient,
+) -> DbopsRunResponse:
+    """Create a run and dispatch its ``dropUser`` step, idempotent on the key.
+
+    :param session: The database session.
+    :param body: The requested run and the automation credential it drops with.
+    :param request: The current request, whose host builds the artifact download URL.
+    :param tasks_client: The Tasks API client, authenticated here with PMM
+        Extensions' internal token rather than the caller's.
+    :return: The run, dispatched.
+    :raises RuntimeError: When the Tasks API accepts the dispatch but returns no
+        history id.
+    """
+    run = await _ensure_dispatched(
+        session,
+        body,
+        request,
+        tasks_client,
+        lambda nonce, port: build_drop_user_script(
+            nonce=nonce,
+            port=port,
+            automation_username=body.automation_username,
+            automation_password=body.automation_password.get_secret_value(),
+        ),
+    )
     return _run_response(run)
 
 
