@@ -15,12 +15,14 @@
 
 """Define routes for downloading artifacts via signed URLs."""
 
+import secrets
 from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 from itsdangerous import BadSignature, SignatureExpired
+from starlette.background import BackgroundTask
 
 from app.core.exceptions import HTTPBadRequestException, HTTPNotFoundException
 from app.core.security import crypto_timestamp_serializer
@@ -58,12 +60,50 @@ def collect_base_dirs() -> dict[str, Callable[[], Path]]:
     return base_dirs
 
 
+def collect_single_use_types() -> frozenset[str]:
+    """Collect every registered app's ``single_use_artifact_types`` into one set.
+
+    :return: The artifact types whose file the first download claims and deletes.
+    """
+    return frozenset(
+        artifact_type
+        for app in get_app_registry()
+        for artifact_type in app.single_use_artifact_types
+    )
+
+
 _BASE_DIRS = collect_base_dirs()
+_SINGLE_USE_TYPES = collect_single_use_types()
+
+
+def _claim_single_use_artifact(resolved: Path) -> Path:
+    """Rename a single-use artifact to a name only this request knows, and return it.
+
+    The rename is atomic, so of several requests racing for one file exactly one
+    claims it. The new name keeps the original stem as a prefix and its suffix, so
+    a sweep matching the original name's pattern still finds a claimed file whose
+    response never finished.
+
+    :param resolved: The artifact file the token resolved to.
+    :return: The claimed file's path, in the same directory.
+    :raises HTTPNotFoundException: If another request claimed the file first.
+    """
+    claimed = resolved.with_stem(f"{resolved.stem}.claimed-{secrets.token_hex(8)}")
+    try:
+        resolved.rename(claimed)
+    except FileNotFoundError as exc:
+        raise HTTPNotFoundException from exc
+    return claimed
 
 
 @router.get("/download/{token}")
 async def download_artifact(token: str) -> FileResponse:
     """Serve an artifact file identified by a signed, time-limited token.
+
+    The first request for a file of a type an app declares in
+    ``single_use_artifact_types`` claims it, and the file is deleted once that
+    response ends, so every other request for it answers 404. The route answers
+    ``GET`` only, so a ``HEAD`` cannot consume the file.
 
     :param token: A signed token encoding the artifact type, filename, and MD5 digest.
     :type token: str
@@ -71,7 +111,8 @@ async def download_artifact(token: str) -> FileResponse:
     :rtype: FileResponse
     :raises HTTPBadRequestException: If the token is expired, tampered, or references
         an invalid artifact type or a path outside the permitted base directory.
-    :raises HTTPNotFoundException: If the resolved file does not exist.
+    :raises HTTPNotFoundException: If the resolved file does not exist, or another
+        request already claimed a single-use file.
     """
     try:
         payload = crypto_timestamp_serializer.loads(
@@ -97,4 +138,11 @@ async def download_artifact(token: str) -> FileResponse:
     if not resolved.is_file():
         raise HTTPNotFoundException
 
-    return FileResponse(resolved, filename=filename)
+    if artifact_type not in _SINGLE_USE_TYPES:
+        return FileResponse(resolved, filename=filename)
+    claimed = _claim_single_use_artifact(resolved)
+    return FileResponse(
+        claimed,
+        filename=filename,
+        background=BackgroundTask(claimed.unlink, missing_ok=True),
+    )
