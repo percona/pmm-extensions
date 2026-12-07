@@ -57,6 +57,7 @@ from app.extensions.apps.om_bootstrap.releases import (
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
     CREATE_ADMIN_USER_STEP,
+    CREATE_PMM_AUTOMATION_USER_STEP,
     HostBootstrapState,
     MemberConfig,
     OperatingSystem,
@@ -196,6 +197,10 @@ PMM_MONITORING_USER_ROLES = [
 #: Roles granted to the customer's own administrator, which ``create_admin_user``
 #: creates when the run asks for one.
 ADMIN_USER_ROLES = [{"role": "root", "db": "admin"}]
+
+#: Roles PMM grants its durable automation user, which ``create_pmm_automation_user``
+#: creates on every install — the same ``root`` PMM's import flow grants ``pmm_automation``.
+PMM_AUTOMATION_USER_ROLES = [{"role": "root", "db": "admin"}]
 
 #: How long ``create_pmm_monitoring_user``'s driver waits for a primary to exist
 #: before giving up, in milliseconds.
@@ -1182,6 +1187,7 @@ class PackagesInstallStrategy:
         if spec.create_admin_user:
             steps.append(CREATE_ADMIN_USER_STEP)
         steps.append("create_pmm_monitoring_user")
+        steps.append(CREATE_PMM_AUTOMATION_USER_STEP)
         return steps
 
     def build_run_step(
@@ -1199,8 +1205,8 @@ class PackagesInstallStrategy:
             own docstring for why index 0 is where this action actually runs.
         :param spec: The run's bootstrap spec.
         :param params: ``{"username": ..., "password": ...}`` for
-            ``create_admin_user`` and ``create_pmm_monitoring_user``; ignored by
-            ``rs_initiate``.
+            ``create_admin_user``, ``create_pmm_monitoring_user`` and
+            ``create_pmm_automation_user``; ignored by ``rs_initiate``.
         :return: What the execution layer needs to run this step.
         :raises ValueError: If ``step_name`` is not one of :meth:`plan_run_steps`'
             names, or a user-creating step is built without both ``params`` entries.
@@ -1212,6 +1218,10 @@ class PackagesInstallStrategy:
         if step_name == "create_pmm_monitoring_user":
             return self._create_user(
                 step_name, hosts, spec, params, PMM_MONITORING_USER_ROLES
+            )
+        if step_name == CREATE_PMM_AUTOMATION_USER_STEP:
+            return self._create_user(
+                step_name, hosts, spec, params, PMM_AUTOMATION_USER_ROLES
             )
         raise ValueError(
             f"{step_name!r} is not a PackagesInstallStrategy run step; "
@@ -1266,7 +1276,7 @@ class PackagesInstallStrategy:
         params: dict[str, str] | None,
         roles: list[dict[str, str]],
     ) -> StepAction:
-        """Create one MongoDB user in ``admin``: the customer's administrator or PMM's monitoring user.
+        """Create one MongoDB user in ``admin`` — the administrator, PMM's monitoring user, or PMM's automation user.
 
         Created once for the whole set — MongoDB replicates ``admin.system.users``
         to every other member automatically, so this never needs to run per host.

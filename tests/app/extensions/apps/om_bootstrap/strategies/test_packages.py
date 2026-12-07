@@ -962,11 +962,12 @@ class TestPlanRunSteps:
     """Assert the run-level step list is fixed and OS-independent."""
 
     def test_returns_the_fixed_run_step_names(self) -> None:
-        """Plan rs_initiate, then create_pmm_monitoring_user."""
+        """Plan rs_initiate, then the monitoring and automation users."""
         spec = _spec(OperatingSystem.UBUNTU)
         assert PackagesInstallStrategy().plan_run_steps(spec) == [
             "rs_initiate",
             "create_pmm_monitoring_user",
+            "create_pmm_automation_user",
         ]
 
     def test_plans_the_admin_user_before_the_monitoring_user(self) -> None:
@@ -978,6 +979,7 @@ class TestPlanRunSteps:
             "rs_initiate",
             "create_admin_user",
             "create_pmm_monitoring_user",
+            "create_pmm_automation_user",
         ]
 
 
@@ -1058,7 +1060,12 @@ class TestBuildRunStep:
         assert "AlreadyInitialized" in command
 
     @pytest.mark.parametrize(
-        "step_name", ["create_admin_user", "create_pmm_monitoring_user"]
+        "step_name",
+        [
+            "create_admin_user",
+            "create_pmm_monitoring_user",
+            "create_pmm_automation_user",
+        ],
     )
     def test_user_steps_require_params(self, step_name: str) -> None:
         """Reject a missing username/password as a programming error, naming the step."""
@@ -1080,6 +1087,20 @@ class TestBuildRunStep:
         assert "pmm_monitor" in command
         assert "generated-secret" in command
         assert "clusterMonitor" in command
+
+    def test_create_pmm_automation_user_grants_root(self) -> None:
+        """Create the durable automation user with the root role, like import grants."""
+        action = PackagesInstallStrategy().build_run_step(
+            "create_pmm_automation_user",
+            ["node00"],
+            _spec(OperatingSystem.UBUNTU),
+            params={"username": "pmm_automation", "password": "generated-secret"},
+        )
+
+        command = " ".join(action.command)
+        assert "pmm_automation" in command
+        assert "generated-secret" in command
+        assert '"role": "root"' in command
 
     def test_create_pmm_monitoring_user_keeps_the_password_out_of_argv(self) -> None:
         """Read the JS from a private temp file, never through --eval."""

@@ -257,10 +257,22 @@ class TestTriggerRun:
     @pytest.mark.parametrize(
         ("extra", "expected"),
         [
-            ({}, ["rs_initiate", "create_pmm_monitoring_user"]),
+            (
+                {},
+                [
+                    "rs_initiate",
+                    "create_pmm_monitoring_user",
+                    "create_pmm_automation_user",
+                ],
+            ),
             (
                 {"create_admin_user": True},
-                ["rs_initiate", "create_admin_user", "create_pmm_monitoring_user"],
+                [
+                    "rs_initiate",
+                    "create_admin_user",
+                    "create_pmm_monitoring_user",
+                    "create_pmm_automation_user",
+                ],
             ),
         ],
     )
