@@ -456,6 +456,16 @@ def test_all_services_resolve_the_same_database_connection():
 
 
 @pytest.mark.usefixtures("embedded_profile_cwd")
+@pytest.mark.parametrize("settings_cls", [InventorySettings, TasksSettings])
+def test_internal_services_listen_on_loopback_only(settings_cls):
+    """Assert the inventory and tasks APIs bind loopback, not every interface.
+
+    :param settings_cls: The internal service's settings class.
+    """
+    assert settings_cls().UVICORN_HOST == "127.0.0.1"
+
+
+@pytest.mark.usefixtures("embedded_profile_cwd")
 def test_every_service_resolves_the_same_pool_sizing():
     """Assert all three services resolve one pool sizing, whatever supplies it.
 
