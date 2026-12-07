@@ -13,11 +13,37 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Define reusable exceptions."""
+"""Define reusable exceptions and the request-validation handler every app shares."""
 
 from typing import Any
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+
+async def request_validation_exception_handler(
+    request: Request,  # noqa: ARG001
+    exc: RequestValidationError,
+) -> JSONResponse:
+    """Return the validator failures as a JSON 422, without the values that failed.
+
+    An error's ``input`` is the submitted value itself, which can be a
+    credential, so it never reaches the response body.
+
+    :param request: The incoming request.
+    :param exc: The request-validation error to handle.
+    :return: A JSON response carrying the encoded error list.
+    """
+    errors = [
+        {key: value for key, value in error.items() if key != "input"}
+        for error in exc.errors()
+    ]
+    return JSONResponse(
+        {"detail": jsonable_encoder(errors)},
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+    )
 
 
 class HTTPNotFoundException(HTTPException):

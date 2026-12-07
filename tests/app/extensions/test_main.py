@@ -1030,7 +1030,7 @@ class TestJsonExceptionHandlers:
         }
 
     def test_request_validation_error_returns_json(self) -> None:
-        """Return the encoded validator failures, not a flash-and-redirect."""
+        """Return the encoded validator failures without their values, not a redirect."""
         app = FastAPI(exception_handlers=extensions_app.exception_handlers)
 
         @app.post("/validate")
@@ -1047,3 +1047,5 @@ class TestJsonExceptionHandlers:
         detail = response.json()["detail"]
         assert isinstance(detail, list)
         assert {"loc", "msg"} <= set(detail[0])
+        assert "input" not in detail[0]
+        assert "not-an-int" not in response.text
