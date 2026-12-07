@@ -47,6 +47,7 @@ import base64
 import json
 import posixpath
 import shlex
+from dataclasses import dataclass
 
 from app.extensions.apps.om_bootstrap.releases import (
     major_minor,
@@ -56,6 +57,7 @@ from app.extensions.apps.om_bootstrap.releases import (
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
     CREATE_ADMIN_USER_STEP,
+    CREATE_PMM_AUTOMATION_USER_STEP,
     HostBootstrapState,
     MemberConfig,
     OperatingSystem,
@@ -85,7 +87,15 @@ CONFIG_PATH = "/etc/mongod.conf"
 #: deletes it.
 OWNERSHIP_MARKER_PATH = "/etc/mongod.om-bootstrap"
 
-#: The packages ``percona-server-mongodb`` pulls in, as an awk regex over package
+#: The metapackage ``install_package`` installs and ``purge_package`` removes, and
+#: the single name :func:`install_manifest` reports as this run's package.
+PSMDB_PACKAGE = "percona-server-mongodb"
+
+#: The systemd unit the packaged install creates, which ``start_service`` enables
+#: and restarts and :func:`install_manifest` reports as this run's control unit.
+MONGOD_UNIT = "mongod"
+
+#: The packages :data:`PSMDB_PACKAGE` pulls in, as an awk regex over package
 #: names. apt's unused list can hold anything orphaned on the host, so rollback
 #: purges only the PSMDB packages in it.
 _PSMDB_PACKAGES_ERE = "^percona-(server-mongodb-|mongodb-mongosh$|telemetry-agent$)"
@@ -188,6 +198,10 @@ PMM_MONITORING_USER_ROLES = [
 #: creates when the run asks for one.
 ADMIN_USER_ROLES = [{"role": "root", "db": "admin"}]
 
+#: Roles PMM grants its durable automation user, which ``create_pmm_automation_user``
+#: creates on every install — the same ``root`` PMM's import flow grants ``pmm_automation``.
+PMM_AUTOMATION_USER_ROLES = [{"role": "root", "db": "admin"}]
+
 #: How long ``create_pmm_monitoring_user``'s driver waits for a primary to exist
 #: before giving up, in milliseconds.
 #:
@@ -229,6 +243,34 @@ def _psmdb_channel(mongodb_version: str) -> str:
     :return: The channel name ``percona-release setup`` expects.
     """
     return f"psmdb-{major_minor(mongodb_version).replace('.', '')}"
+
+
+@dataclass(frozen=True, slots=True)
+class InstallManifest:
+    """Carry what a packages install leaves on a host, for a later uninstall.
+
+    :param repo: The PSMDB release channel ``configure_repository`` enables, e.g.
+        ``"psmdb-80"``.
+    :param packages: The packages ``install_package`` installs.
+    :param control_unit: The systemd unit controlling mongod.
+    """
+
+    repo: str
+    packages: list[str]
+    control_unit: str
+
+
+def install_manifest(mongodb_version: str) -> InstallManifest:
+    """Return the repo, packages and control unit a packages install leaves behind.
+
+    :param mongodb_version: The version the run installs, which selects the channel.
+    :return: The manifest a later uninstall removes the install by.
+    """
+    return InstallManifest(
+        repo=_psmdb_channel(mongodb_version),
+        packages=[PSMDB_PACKAGE],
+        control_unit=MONGOD_UNIT,
+    )
 
 
 def _shell_step(body: str, *, timeout_s: int = 30) -> StepAction:
@@ -497,7 +539,7 @@ def _mongod_diagnostics(spec: BootstrapSpec) -> str:
             '  echo "mongod did not come up; its journal and log say:" >&2',
             "  if command -v journalctl >/dev/null 2>&1; then",
             (
-                "    journalctl -u mongod --no-pager -o cat"
+                f"    journalctl -u {MONGOD_UNIT} --no-pager -o cat"
                 f" -n {JOURNAL_TAIL_LINES} >&2 || true"
             ),
             "  fi",
@@ -1094,8 +1136,8 @@ class PackagesInstallStrategy:
         """
         return _shell_step(
             f"{_mongod_diagnostics(spec)}\n"
-            "systemctl enable mongod\n"
-            f"{_run_or_explain('systemctl restart mongod')}\n",
+            f"systemctl enable {MONGOD_UNIT}\n"
+            f"{_run_or_explain(f'systemctl restart {MONGOD_UNIT}')}\n",
             timeout_s=60,
         )
 
@@ -1145,6 +1187,7 @@ class PackagesInstallStrategy:
         if spec.create_admin_user:
             steps.append(CREATE_ADMIN_USER_STEP)
         steps.append("create_pmm_monitoring_user")
+        steps.append(CREATE_PMM_AUTOMATION_USER_STEP)
         return steps
 
     def build_run_step(
@@ -1162,8 +1205,8 @@ class PackagesInstallStrategy:
             own docstring for why index 0 is where this action actually runs.
         :param spec: The run's bootstrap spec.
         :param params: ``{"username": ..., "password": ...}`` for
-            ``create_admin_user`` and ``create_pmm_monitoring_user``; ignored by
-            ``rs_initiate``.
+            ``create_admin_user``, ``create_pmm_monitoring_user`` and
+            ``create_pmm_automation_user``; ignored by ``rs_initiate``.
         :return: What the execution layer needs to run this step.
         :raises ValueError: If ``step_name`` is not one of :meth:`plan_run_steps`'
             names, or a user-creating step is built without both ``params`` entries.
@@ -1175,6 +1218,10 @@ class PackagesInstallStrategy:
         if step_name == "create_pmm_monitoring_user":
             return self._create_user(
                 step_name, hosts, spec, params, PMM_MONITORING_USER_ROLES
+            )
+        if step_name == CREATE_PMM_AUTOMATION_USER_STEP:
+            return self._create_user(
+                step_name, hosts, spec, params, PMM_AUTOMATION_USER_ROLES
             )
         raise ValueError(
             f"{step_name!r} is not a PackagesInstallStrategy run step; "
@@ -1229,7 +1276,7 @@ class PackagesInstallStrategy:
         params: dict[str, str] | None,
         roles: list[dict[str, str]],
     ) -> StepAction:
-        """Create one MongoDB user in ``admin``: the customer's administrator or PMM's monitoring user.
+        """Create one MongoDB user in ``admin`` — the administrator, PMM's monitoring user, or PMM's automation user.
 
         Created once for the whole set — MongoDB replicates ``admin.system.users``
         to every other member automatically, so this never needs to run per host.
@@ -1359,7 +1406,7 @@ class PackagesInstallStrategy:
         """
         config = _mongod_config(spec, host, with_auth=True)
         command = (
-            f"cat > {CONFIG_PATH} <<'MONGOD_CONF' && systemctl restart mongod "
+            f"cat > {CONFIG_PATH} <<'MONGOD_CONF' && systemctl restart {MONGOD_UNIT} "
             f"&& {_wait_for_mongod_command(spec.port)}\n{config}MONGOD_CONF\n"
         )
         return _shell_step(
@@ -1468,7 +1515,7 @@ class PackagesInstallStrategy:
         :return: The step action.
         """
         return _owned_step(
-            "systemctl disable --now mongod || true", run_id, timeout_s=60
+            f"systemctl disable --now {MONGOD_UNIT} || true", run_id, timeout_s=60
         )
 
     def _rollback_remove_config(self, spec: BootstrapSpec, run_id: str) -> StepAction:  # noqa: ARG002
@@ -1516,7 +1563,7 @@ class PackagesInstallStrategy:
                 [
                     # First, so a purge stuck past its timeout cannot keep it.
                     f"rm -rf {APT_DOWNLOAD_PATH}",
-                    "apt-get remove -y --purge percona-server-mongodb || true",
+                    f"apt-get remove -y --purge {PSMDB_PACKAGE} || true",
                     (
                         "unused=$(apt-get -s autoremove 2>/dev/null"
                         f" | awk -v re={shlex.quote(_PSMDB_PACKAGES_ERE)}"
@@ -1528,7 +1575,7 @@ class PackagesInstallStrategy:
         else:
             remove = (
                 "dnf remove -y --setopt=clean_requirements_on_remove=True "
-                "percona-server-mongodb || true"
+                f"{PSMDB_PACKAGE} || true"
             )
         return _owned_step(remove, run_id, timeout_s=120)
 
