@@ -42,6 +42,7 @@ from app.extensions.apps.om_inventory.service import (
     STARTUP_RETRIES,
     sweep,
 )
+from app.extensions.apps.shared.om.step_contract import AgentElevation
 from app.extensions.config import extensions_settings
 from tests.app.extensions.apps.om_inventory.conftest import (
     ERROR_DETAIL_CAP,
@@ -562,6 +563,79 @@ async def test_the_host_document_carries_the_installed_binary(
     # Install-readiness facts, collected for a host with nothing on it yet.
     assert document["package_manager"] == "apt"
     assert document["data_dir_free_bytes"] == FREE_BYTES
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_requests_the_agent_capability_probe() -> None:
+    """Collect the agent capability on the estate sweep, so every host's elevation lands.
+
+    The nodes view reads the estate document, not an operation's check facts, so the
+    sweep is the scan that has to carry elevation for a host no operation has touched.
+    """
+    client = MagicMock(spec=RemoteAPI)
+    client.auth.return_value = nullcontext()
+    base = "app.extensions.apps.om_inventory.service"
+    probe_all = AsyncMock(return_value={})
+    with (
+        patch.object(Settings, "get_remote_api", new=AsyncMock(return_value=client)),
+        patch(f"{base}.get_internal_token", return_value="token"),
+        patch(f"{base}.enumerate_estate", AsyncMock(return_value=([], [], {}))),
+        patch(f"{base}.map_services", return_value=[]),
+        patch(f"{base}.build_hosts", return_value=[]),
+        patch(f"{base}.probe_all", probe_all),
+    ):
+        await sweep(OBSERVED_AT)
+
+    await_args = probe_all.await_args
+    assert await_args is not None
+    assert await_args.kwargs["collect_capability"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_host_document_carries_the_agent_elevation(
+    run_sweep: RunSweep,
+) -> None:
+    """Carry the agent's measured elevation and username on the host document.
+
+    The elevation rides the estate document, flattened under the same ``agent.*`` keys
+    the observation scans use, so a consumer reads it the one way everywhere.
+    """
+    outcome = await run_sweep(
+        [],
+        {
+            "node00": HostProbeResult(
+                executor_host="node00",
+                host_record={
+                    "system": RECORD["system"],
+                    "capability_report": (
+                        "nnp=0\neuid=1000\nsudo_any=1\nsudo_all=1\nuser=pmm-agent\n"
+                    ),
+                },
+            )
+        },
+    )
+
+    document = outcome.host_documents["node00"]
+    assert document["agent.elevation"] == AgentElevation.SUDO_ALL.value
+    assert document["agent.user"] == "pmm-agent"
+
+
+@pytest.mark.asyncio
+async def test_a_host_document_without_a_capability_report_omits_the_elevation(
+    run_sweep: RunSweep,
+) -> None:
+    """Omit the agent facts when the host probe collected no capability report."""
+    outcome = await run_sweep(
+        [],
+        {
+            "node00": HostProbeResult(
+                executor_host="node00",
+                host_record={"system": RECORD["system"]},
+            )
+        },
+    )
+
+    assert "agent.elevation" not in outcome.host_documents["node00"]
 
 
 @pytest.mark.asyncio
