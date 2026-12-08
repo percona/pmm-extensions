@@ -23,7 +23,7 @@ wipes it on the next sweep, and the test that catches that has to exist before t
 field does, not after.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -35,12 +35,15 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.core.db.crud import BaseSQLModelManager
 from app.core.utils.date_time import make_datetime_utc, utc_now
 from app.extensions.apps.om_inventory.models import (
+    ObservationSubjectKind,
     ObservedEntity,
     OmHost,
+    OmObservation,
     OmService,
     ProbeRun,
     ProbeRunStatus,
     ScanFailure,
+    ScanProfile,
 )
 
 RUN_LEASE = timedelta(minutes=2)
@@ -195,6 +198,15 @@ class OmServiceManager(BaseSQLModelManager):
     """
 
     Model = OmService
+
+
+class OmObservationManager(BaseSQLModelManager):
+    """Manage :class:`OmObservation` CRUD operations.
+
+    :cvar Model: The SQLModel class this manager is responsible for.
+    """
+
+    Model = OmObservation
 
 
 def has_service_clause() -> Any:
@@ -447,6 +459,40 @@ async def get_service(session: AsyncSession, service_id: str) -> OmService | Non
     return await OmServiceManager.first(session, service_id=service_id)
 
 
+async def get_observation(
+    session: AsyncSession,
+    subject_kind: ObservationSubjectKind,
+    subject_key: str,
+    profile: ScanProfile,
+) -> OmObservation | None:
+    """Return the current observation for a subject under a profile.
+
+    :param session: The database session.
+    :param subject_kind: What ``subject_key`` names.
+    :param subject_key: The opaque key pmm-managed sent with the scan request.
+    :param profile: The scan profile the facts were collected under.
+    :return: The observation, or ``None`` when no scan has reported the subject.
+    """
+    return await OmObservationManager.first(
+        session,
+        subject_kind=subject_kind,
+        subject_key=subject_key,
+        profile=profile,
+    )
+
+
+async def run_by_idempotency_key(
+    session: AsyncSession, idempotency_key: str
+) -> ProbeRun | None:
+    """Return the scan run already recorded under an idempotency key.
+
+    :param session: The database session.
+    :param idempotency_key: The key a scan request carried.
+    :return: The run fulfilling the key, or ``None`` when none has.
+    """
+    return await ProbeRunManager.first(session, idempotency_key=idempotency_key)
+
+
 async def delete_host(session: AsyncSession, host: OmHost) -> None:
     """Delete one host row and the services on it.
 
@@ -478,6 +524,37 @@ async def delete_service(session: AsyncSession, service: OmService) -> None:
     :param service: The row to delete.
     """
     await OmServiceManager.delete(session, service)
+
+
+async def prune_services(
+    session: AsyncSession,
+    node_ids: Collection[str],
+    keep_service_ids: Collection[str],
+) -> int:
+    """Stage deletion of the swept hosts' service rows that the sweep no longer enumerated.
+
+    A sweep enumerates services from the inventory PMM still holds, so a service PMM has
+    retired drops out; its ``om_service`` row would otherwise linger forever, since a
+    sweep only ever upserts what it sees. Restricted to ``node_ids`` so a sweep of one
+    host never drops another's rows, and staged like :func:`delete_host` so the caller's
+    sweep stays one transaction.
+
+    :param session: The database session.
+    :param node_ids: The hosts the sweep enumerated.
+    :param keep_service_ids: The service ids the sweep enumerated on those hosts.
+    :return: How many rows were staged for deletion.
+    """
+    if not node_ids:
+        return 0
+    keep = set(keep_service_ids)
+    candidates = await OmServiceManager.list(
+        session, col(OmService.node_id).in_(node_ids)
+    )
+    stale = [service for service in candidates if service.service_id not in keep]
+    for service in stale:
+        # Staged, not OmServiceManager.delete(): see the matching comment in delete_host.
+        await session.delete(service)
+    return len(stale)
 
 
 async def list_hosts(session: AsyncSession) -> list[OmHost]:
@@ -574,6 +651,12 @@ async def prune_runs(session: AsyncSession, keep: int) -> int:
     which then raises in ``finalise`` on a run that no longer exists. A row nothing
     has finished writing is not history yet.
 
+    A run still named by a current observation is kept too: ``OmObservation.scan_id``
+    cascades on delete, so pruning the run that last wrote a member's observation
+    would delete the observation with it, leaving the member with no facts and no
+    replacement. A later scan rewrites the observation under its own run, which frees
+    the old one to be pruned.
+
     :param session: The database session.
     :param keep: How many runs to keep.
     :return: The number deleted.
@@ -581,10 +664,12 @@ async def prune_runs(session: AsyncSession, keep: int) -> int:
     survivors = (
         select(ProbeRun.id).order_by(col(ProbeRun.started_at).desc()).limit(keep)
     )
+    referenced = select(OmObservation.scan_id)
     result = await session.exec(
         delete(ProbeRun).where(  # type: ignore[call-overload]
             col(ProbeRun.id).not_in(survivors),
             col(ProbeRun.status) != ProbeRunStatus.RUNNING,
+            col(ProbeRun.id).not_in(referenced),
         )
     )
     await session.commit()
@@ -658,15 +743,19 @@ async def conflicting_run(
     session: AsyncSession,
     node_ids: list[str] | None,
     *,
+    profile: ScanProfile = ScanProfile.MONITORED,
     exclude: UUID | None = None,
     stale_after: timedelta,
 ) -> ProbeRun | None:
-    """Return the in-flight run that already holds these hosts, if any.
+    """Return the in-flight run of this profile that already holds these hosts, if any.
 
-    Single-flight is judged **per host**, not globally: with a ten-minute schedule a
-    global refusal would reject a one-host refresh exactly when someone wants one. A
-    run with no scope covers everything, so it overlaps whatever is asked — including
-    another full refresh.
+    Single-flight is judged **per host and per profile**, not globally: with a
+    ten-minute schedule a global refusal would reject a one-host refresh exactly when
+    someone wants one. A run with no scope covers every host, so it overlaps whatever
+    is asked — including another full refresh. Only a run of the same profile
+    conflicts: a monitored sweep and a managed scan send different payloads to a host,
+    so they never collide on the Tasks layer and must not block each other, or a
+    cluster scanned on its cadence would starve the estate sweep that feeds it.
 
     Lives here rather than in the API handler because **both** paths need it. The
     handler is the obvious caller, but the scheduled sweep enters through Celery and
@@ -700,6 +789,8 @@ async def conflicting_run(
 
     :param session: The database session.
     :param node_ids: The hosts being asked for, or ``None`` / empty for the estate.
+    :param profile: The asking run's profile; only in-flight runs of the same profile
+        can conflict, and it defaults to the monitored sweep that owns this guard.
     :param exclude: A run to ignore — the caller's own, when it has already been
         created. Without it a task would find its own row and refuse itself.
     :param stale_after: How old an in-flight run may be before it is presumed dead.
@@ -709,6 +800,8 @@ async def conflicting_run(
     own = await session.get(ProbeRun, exclude) if exclude is not None else None
     now = utc_now()
     for in_flight in await running_runs(session):
+        if in_flight.profile != profile:
+            continue
         if exclude is not None and in_flight.id == exclude:
             continue
         if await fail_lost_run(session, in_flight, now):
