@@ -721,6 +721,13 @@ class Settings(BaseYamlSettings):
         ``SECRET_KEY`` resolves the identical token. Generate an explicit value
         with ``openssl rand -hex 32`` to rotate it independently of
         ``SECRET_KEY``.
+    :param EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED: Whether
+        ``EXTENSIONS_INTERNAL_TOKEN`` authenticates a request that carries
+        ``X-Forwarded-For``. Defaults to ``False``: the services call each other
+        directly, while a reverse proxy, such as PMM's nginx on ``/extensions/``,
+        sets that header on every request it forwards, so the token is refused there.
+        Set it only where a caller holding the token reaches PMM Extensions through
+        a reverse proxy.
     :param ENCRYPTION_KEY: The Fernet key :mod:`app.core.encryption` uses to
         encrypt values PMM Extensions stores in its own databases. It has no default and is
         never derived from ``SECRET_KEY``: ciphertext outlives the process that
@@ -753,6 +760,7 @@ class Settings(BaseYamlSettings):
     EXTENSIONS_INTERNAL_TOKEN_INPUT: SecretStr | None = Field(
         default=None, validation_alias="EXTENSIONS_INTERNAL_TOKEN", exclude=True
     )
+    EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED: bool = False
     ENCRYPTION_KEY: SecretStr
     LOGGING: LogLevel = hot_field(LogLevel.WARNING)
     LOGGING_CONFIG: dict[str, Any] = {}

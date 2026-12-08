@@ -110,7 +110,7 @@ A file cannot supply `CELERY__BROKER_URL` or `CELERY__RESULT_BACKEND`: the entry
 | `EXTENSIONS_GRAFANA_TOKEN` | No | Requested from Grafana at startup | `AUTH__PROVIDER__GRAFANA__SERVICE_ACCOUNT_TOKEN`, `PMM__API_KEY`, `TASKS__NOMAD__API_KEY` |
 | `EXTENSIONS_PMM_ENDPOINT` | No | `https://pmm-server:8443` | `PMM__ENDPOINT`, and `AUTH__PROVIDER__GRAFANA__ENDPOINT` with `/graph` added |
 | `EXTENSIONS_NOMAD_ENDPOINT` | No | `https://pmm-server:8443/nomad` | `TASKS__NOMAD__ENDPOINT` |
-| `EXTENSIONS_INTERNAL_TOKEN` | No | Derived from `SECRET_KEY` | Itself. It authenticates calls between the services. |
+| `EXTENSIONS_INTERNAL_TOKEN` | No | Derived from `SECRET_KEY` | Itself. It authenticates calls between the services, which reach each other directly. A request carrying `X-Forwarded-For`, as every request through PMM's nginx does, cannot use it. |
 | `BASE_URL` | When tasks download scripts | None | Itself. The sidecar's address as a task host reaches it, with the `/extensions` prefix. |
 
 `SECRET_KEY` must be the same in every process and must not change between restarts. It signs sessions.
