@@ -76,12 +76,60 @@ def _build_service_principal(secret: str) -> BaseUser:
     Pydantic v2's ``model_copy(update=...)`` silently drops non-field keys, so
     the value must be assigned via the property setter after the copy.
 
-    :param secret: The unwrapped ``EXTENSIONS_INTERNAL_TOKEN`` value.
+    :param secret: The ``EXTENSIONS_INTERNAL_TOKEN`` value the caller presented.
     :return: A fresh copy of the singleton with ``access_token`` populated.
     """
     user = SERVICE_PRINCIPAL.model_copy()
     user.access_token = secret
     return user
+
+
+def _is_internal_token(token: str) -> bool:
+    """Return whether ``token`` is ``EXTENSIONS_INTERNAL_TOKEN``, compared in constant time.
+
+    :param token: The presented Bearer token.
+    :return: ``True`` when the internal token is non-empty and ``token`` equals it.
+    """
+    secret = settings.EXTENSIONS_INTERNAL_TOKEN.get_secret_value()
+    return bool(secret) and secrets.compare_digest(token, secret)
+
+
+#: The detail of the 403 a forwarded request presenting ``EXTENSIONS_INTERNAL_TOKEN``
+#: receives, naming the two ways a legitimate caller gets past it.
+PROXIED_SERVICE_PRINCIPAL_DETAIL: Final = (
+    "PMM Extensions does not accept its internal token on a request that came through "
+    "a proxy. Call PMM Extensions directly, or set "
+    "EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED."
+)
+
+
+def _refuse_forwarded_internal_token(request: Request, token: str) -> None:
+    """Refuse ``EXTENSIONS_INTERNAL_TOKEN`` on a request that came through a reverse proxy.
+
+    A request carrying ``X-Forwarded-For`` was forwarded by a proxy, as everything
+    PMM's nginx serves on ``/extensions/`` is, while the token's own callers reach
+    the services directly. ``EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED`` turns the
+    refusal off.
+
+    :param request: The incoming HTTP request.
+    :param token: The presented Bearer token.
+    :raises HTTPForbiddenException: If ``token`` is ``EXTENSIONS_INTERNAL_TOKEN``, the
+        request carries ``X-Forwarded-For``, and
+        ``EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED`` is off.
+    """
+    if (
+        "x-forwarded-for" in request.headers
+        and not settings.EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED
+        and _is_internal_token(token)
+    ):
+        logger.warning(
+            "Refused EXTENSIONS_INTERNAL_TOKEN on %s %s, which carries X-Forwarded-For. "
+            "Set EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED if a caller holding the token "
+            "reaches PMM Extensions through a proxy.",
+            request.method,
+            request.url.path,
+        )
+        raise HTTPForbiddenException(detail=PROXIED_SERVICE_PRINCIPAL_DETAIL)
 
 
 async def authenticate_bearer_token(token: str) -> BaseUser:
@@ -107,10 +155,9 @@ async def authenticate_bearer_token(token: str) -> BaseUser:
     :raises BaseAuthProviderException: If the auth provider errors while
         validating the credential.
     """
-    secret = settings.EXTENSIONS_INTERNAL_TOKEN.get_secret_value()
-    if secret and secrets.compare_digest(token, secret):
+    if _is_internal_token(token):
         set_log_context(user=SERVICE_PRINCIPAL.username)
-        return _build_service_principal(secret)
+        return _build_service_principal(token)
     try:
         user = await User.from_bearer(token)
     except ValidationError as exc:
@@ -145,15 +192,22 @@ async def get_current_user(request: Request, token: AuthToken) -> BaseUser:
     set, since that identity is a context variable the last resolution wrote
     rather than something the returned user carries.
 
+    ``EXTENSIONS_INTERNAL_TOKEN`` is refused on a request carrying
+    ``X-Forwarded-For`` before the cache is consulted, unless
+    ``EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED`` is on.
+
     :param request: The incoming HTTP request, whose scope holds the cache.
     :param token: The OAuth2 token to authenticate the user.
     :return: The authenticated user, resolved here or on an earlier call.
     :raises HTTPUnauthorizedException: If the token is invalid and authentication fails.
+    :raises HTTPForbiddenException: If the token is ``EXTENSIONS_INTERNAL_TOKEN`` on a
+        request carrying ``X-Forwarded-For``.
     :raises InactiveUserException: If authentication succeeds but the user is not
         active.
     :raises BaseAuthProviderException: If the auth provider errors while
         validating the credential.
     """
+    _refuse_forwarded_internal_token(request, token)
     resolved: dict[bytes, BaseUser] = request.scope.setdefault(_RESOLVED_USERS_KEY, {})
     key = sha256(token.encode()).digest()
     if (user := resolved.get(key)) is not None:
@@ -421,7 +475,8 @@ async def require_minimum_role_for_unsafe_methods(request: Request) -> None:
     :raises HTTPUnauthorizedException: When the method is unsafe and the request
         carries no Bearer credential, or the credential does not validate.
     :raises HTTPForbiddenException: When the resolved user ranks below the
-        route's minimum, or is inactive.
+        route's minimum, or is inactive, or the credential is
+        ``EXTENSIONS_INTERNAL_TOKEN`` on a request carrying ``X-Forwarded-For``.
     :raises BaseAuthProviderException: When the auth provider errors while
         validating the credential.
     """

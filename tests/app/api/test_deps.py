@@ -37,6 +37,7 @@ from app.api.deps import (
     get_service_principal_exempt_caller,
     IsAuthenticatedDep,
     IsServicePrincipalDep,
+    PROXIED_SERVICE_PRINCIPAL_DETAIL,
     require_minimum_role_for_unsafe_methods,
     requires_service_principal,
     SERVICE_PRINCIPAL_ID,
@@ -657,6 +658,124 @@ class TestGetCurrentUserRequestCache:
         assert second.access_token == SERVICE_TOKEN
         assert second.role is UserRole.VIEWER
         casdoor_mock.introspect_token.assert_not_awaited()
+
+
+#: The ``X-Forwarded-For`` values a request through a reverse proxy may carry.
+FORWARDED_FOR_VALUES: Final = ("203.0.113.7", "203.0.113.7, 172.18.0.2", "")
+
+
+class TestForwardedInternalToken:
+    """Cover the refusal of ``EXTENSIONS_INTERNAL_TOKEN`` on a request a proxy forwarded."""
+
+    @pytest.fixture(autouse=True)
+    def internal_token(self, mocker: MockerFixture) -> None:
+        """Configure the internal token every test here presents."""
+        mocker.patch.object(
+            settings, "EXTENSIONS_INTERNAL_TOKEN", SecretStr(SERVICE_TOKEN)
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("forwarded_for", FORWARDED_FOR_VALUES)
+    async def test_the_internal_token_is_refused_on_a_forwarded_request(
+        self, casdoor_mock, caplog: pytest.LogCaptureFixture, forwarded_for: str
+    ):
+        """Refuse the token with a 403 naming the remedy, and log the refusal.
+
+        :param forwarded_for: The header's value, any of which marks the request.
+        """
+        request = make_request(
+            "GET", authorization=f"Bearer {SERVICE_TOKEN}", forwarded_for=forwarded_for
+        )
+
+        with (
+            caplog.at_level(logging.WARNING, logger="app.api.deps"),
+            pytest.raises(HTTPForbiddenException) as exc_info,
+        ):
+            await get_current_user(request, SERVICE_TOKEN)
+
+        assert exc_info.value.detail == PROXIED_SERVICE_PRINCIPAL_DETAIL
+        assert "EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED" in caplog.text
+        assert SERVICE_TOKEN not in caplog.text
+        casdoor_mock.introspect_token.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_internal_token_is_admitted_on_a_direct_request(
+        self, casdoor_mock
+    ):
+        """Serve the service principal when no proxy forwarded the request."""
+        request = make_request("GET", authorization=f"Bearer {SERVICE_TOKEN}")
+
+        user = await get_current_user(request, SERVICE_TOKEN)
+
+        assert user.id == SERVICE_PRINCIPAL_ID
+
+    @pytest.mark.asyncio
+    async def test_a_human_token_is_resolved_on_a_forwarded_request(
+        self, casdoor_mock, valid_username
+    ):
+        """Resolve a human credential through a proxy as before."""
+        request = make_request(
+            "GET", authorization="Bearer valid_token", forwarded_for="203.0.113.7"
+        )
+
+        user = await get_current_user(request, "valid_token")
+
+        assert user.username == valid_username
+
+    @pytest.mark.asyncio
+    async def test_the_setting_admits_the_internal_token_through_a_proxy(
+        self, casdoor_mock, mocker: MockerFixture
+    ):
+        """Serve the service principal through a proxy once the setting allows it."""
+        mocker.patch.object(
+            settings,
+            "EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED",
+            not settings.EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED,
+        )
+        request = make_request(
+            "GET", authorization=f"Bearer {SERVICE_TOKEN}", forwarded_for="203.0.113.7"
+        )
+
+        user = await get_current_user(request, SERVICE_TOKEN)
+
+        assert user.id == SERVICE_PRINCIPAL_ID
+
+    @pytest.mark.asyncio
+    async def test_the_role_gate_refuses_a_forwarded_internal_token(self):
+        """Refuse the token at the unsafe-method gate on a route admitting it."""
+        request = make_request(
+            "POST",
+            authorization=f"Bearer {SERVICE_TOKEN}",
+            endpoint=execute_task_name,
+            forwarded_for="203.0.113.7",
+        )
+
+        with pytest.raises(HTTPForbiddenException) as exc_info:
+            await require_minimum_role_for_unsafe_methods(request)
+
+        assert exc_info.value.detail == PROXIED_SERVICE_PRINCIPAL_DETAIL
+
+    def test_a_route_answers_403_to_a_forwarded_internal_token(self):
+        """Answer 403 through a real route, and 200 to the same token sent directly."""
+        router = APIRouter()
+
+        @router.get("/read", dependencies=[IsAuthenticatedDep])
+        async def read() -> dict[str, str]:
+            return {"ok": "read"}
+
+        app = FastAPI()
+        app.include_router(router)
+        client = TestClient(app, raise_server_exceptions=False)
+        bearer = {"Authorization": f"Bearer {SERVICE_TOKEN}"}
+
+        forwarded = client.get(
+            "/read", headers={**bearer, "X-Forwarded-For": "1.2.3.4"}
+        )
+        direct = client.get("/read", headers=bearer)
+
+        assert forwarded.status_code == status.HTTP_403_FORBIDDEN
+        assert forwarded.json() == {"detail": PROXIED_SERVICE_PRINCIPAL_DETAIL}
+        assert direct.status_code == status.HTTP_200_OK
 
 
 class TestRequireMinimumRoleForUnsafeMethods:
