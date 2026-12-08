@@ -792,6 +792,7 @@ async def sweep(
                 executor_hosts=_probeable_hosts_per_executor(hosts),
                 on_host_done=progress.host_done,
                 run_id=run_id,
+                collect_capability=True,
             )
 
     outcome = SweepOutcome(total=len(mapped), hosts=hosts, dispatched=set(host_results))
@@ -799,9 +800,11 @@ async def sweep(
     # from whichever of its services happened to report.
     for executor_host, result in host_results.items():
         if result.host_record is not None:
-            outcome.host_documents[executor_host] = build_document(
-                result.host_record, HOST_FIELDS, observed_at
-            )
+            # The agent's elevation rides the estate document so the nodes view reads it
+            # like os/kernel, keyed the same way the observation scans flatten it.
+            document = build_document(result.host_record, HOST_FIELDS, observed_at)
+            document.update(_flatten_record(_agent_facts(result.host_record)))
+            outcome.host_documents[executor_host] = document
 
     # ...and one error per host that did not, keyed by node id because that is what
     # both the estate row and the receipt are keyed by. The dispatch already knows why
