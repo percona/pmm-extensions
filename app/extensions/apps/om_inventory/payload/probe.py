@@ -1300,11 +1300,14 @@ def main():
         host_record["systemd_units"] = systemd_units
         host_record["pbm_status"] = run_command(["pbm", "status", "--out", "json"])
 
-    # An uninstall-readiness scan reports what a teardown would own and remove. The
-    # packages and the agent's elevation are host properties; the marker and sizes are
-    # per member, below.
+    # An uninstall-readiness scan reports what a teardown would own and remove: the
+    # owned packages here, the marker and sizes per member below.
     if config.get("collect_removal"):
         host_record["owned_packages"] = collect_owned_packages()
+
+    # The agent capability probe is a host property an import, managed or uninstall scan
+    # all read, so it runs whenever the config carried the script, not only on removal.
+    if config.get("capability_probe"):
         host_record["capability_report"] = collect_capability_report(
             config.get("capability_probe")
         )
