@@ -45,6 +45,14 @@ class TestBuildCapabilityScript:
         assert "'/etc/m.conf; rm -rf /'" in script
         assert "'/k f'" in script
 
+    def test_reads_the_username_and_pins_the_sudo_locale(self) -> None:
+        """Emit the agent username and pin ``LANG=C`` so the sudo parse is stable."""
+        script = build_capability_script(
+            config_path="/etc/mongod.conf", keyfile_path="/etc/mongo/keyfile"
+        )
+        assert "id -un" in script
+        assert "LANG=C sudo -n -l" in script
+
 
 class TestParseCapabilityReport:
     """Read the probe's key-value output."""
@@ -61,16 +69,30 @@ class TestElevation:
     @pytest.mark.parametrize(
         ("output", "expected"),
         [
-            ("nnp=1\neuid=0\nsudo_all=1\n", AgentElevation.BLOCKED_NO_NEW_PRIVILEGES),
+            ("nnp=1\neuid=0\nsudo_all=1\n", AgentElevation.ROOT),
             ("nnp=0\neuid=0\n", AgentElevation.ROOT),
+            (
+                "nnp=1\neuid=1000\nsudo_all=1\n",
+                AgentElevation.BLOCKED_NO_NEW_PRIVILEGES,
+            ),
             ("nnp=0\neuid=1000\nsudo_all=1\nsudo_any=1\n", AgentElevation.SUDO_ALL),
             ("nnp=0\neuid=1000\nsudo_all=0\nsudo_any=1\n", AgentElevation.SUDO_LIMITED),
             ("nnp=0\neuid=1000\nsudo_all=0\nsudo_any=0\n", AgentElevation.NONE),
         ],
-        ids=["nnp-beats-root", "root", "sudo-all", "sudo-limited", "none"],
+        ids=[
+            "root-beats-nnp",
+            "root",
+            "nnp-blocks-non-root",
+            "sudo-all",
+            "sudo-limited",
+            "none",
+        ],
     )
     def test_elevation_states(self, output: str, expected: AgentElevation) -> None:
-        """Map the probe signals to the measured elevation, ``NoNewPrivileges`` first.
+        """Map the probe signals to the measured elevation, euid first.
+
+        A root agent (euid 0) is ``ROOT`` even under ``NoNewPrivileges``; the live flag
+        blocks only a non-root agent.
 
         :param output: The probe stdout.
         :param expected: The elevation it measures.
@@ -107,6 +129,32 @@ class TestDerivedCapabilities:
         )
         assert facts["host.config_writable"] == "direct"
         assert facts["member.keyfile_readable"] == "no"
+
+
+class TestAgentUser:
+    """Project the agent username only when it is a single sudoers token."""
+
+    def test_carries_a_valid_username(self) -> None:
+        """Carry ``agent.user`` when the probe reported one sudoers token."""
+        facts = capability_facts("nnp=0\neuid=1000\nuser=pmm-agent\n")
+        assert facts["agent.user"] == "pmm-agent"
+
+    def test_omits_an_absent_username(self) -> None:
+        """Omit ``agent.user`` when the probe reported none."""
+        assert "agent.user" not in capability_facts("nnp=0\neuid=0\n")
+
+    @pytest.mark.parametrize(
+        "user",
+        ["pmm agent", "root ALL=(ALL)", "a!b", "", "-pmm"],
+        ids=["space", "sudoers-rule", "bang", "empty", "leading-dash"],
+    )
+    def test_drops_a_non_token_username(self, user: str) -> None:
+        """Drop a username that is not one sudoers token so it cannot be injected.
+
+        :param user: The malformed username the probe reported on one line.
+        """
+        report = f"nnp=0\neuid=1000\nuser={user}\n"
+        assert "agent.user" not in capability_facts(report)
 
 
 class TestElevationRunsAnything:
