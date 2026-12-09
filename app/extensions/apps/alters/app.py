@@ -51,6 +51,7 @@ app = TaskExecutionApp(
     display_name="Schema Change",
     uri_path="/alters",
     css_class="alters",
+    custom_ui=True,
     nav_order=6,
     nav_icon=NavIcon.TABLE_CHART,
     owner=OWNER,

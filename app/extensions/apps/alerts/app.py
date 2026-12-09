@@ -32,6 +32,7 @@ app = BaseApp(
     display_name="Alert Templates",
     uri_path="/alerts",
     css_class="alerts",
+    custom_ui=True,
     group="alerts",
     nav_order=4,
     react_route="/alerts/templates",

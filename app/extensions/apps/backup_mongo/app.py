@@ -60,6 +60,7 @@ app = TaskExecutionApp(
     display_name="MongoDB Backups",
     uri_path="/backup_mongo",
     css_class="backup_mongo",
+    custom_ui=True,
     group="backups",
     nav_order=9,
     react_route="/backups/mongodb",

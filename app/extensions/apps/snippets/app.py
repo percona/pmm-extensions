@@ -73,6 +73,7 @@ app = TaskExecutionApp(
     display_name="Snippet Manager",
     uri_path="/snippets",
     css_class="snippets",
+    custom_ui=True,
     nav_order=2,
     react_route="/snippets",
     nav_icon=NavIcon.CODE,
