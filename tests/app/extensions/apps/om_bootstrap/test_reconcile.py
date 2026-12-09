@@ -47,6 +47,8 @@ from app.extensions.apps.shared.om.task_failure import MAX_ERROR_DETAIL
 from tests.app.extensions.apps.om_bootstrap.factories import BootstrapRunFactory
 
 TASK_HISTORY_ID = 99
+#: A step's second dispatch, so its script name differs from the first attempt's.
+RETRIED_ATTEMPT = 2
 
 #: The reason the executor writes for ``run-script`` exiting 123, word for word;
 #: the executor's own tests pin that it writes this sentence.
@@ -494,6 +496,7 @@ class TestReconcileRun:
                     name="install_package",
                     status=StepStatus.RUNNING,
                     task_history_id=TASK_HISTORY_ID,
+                    attempt_count=RETRIED_ATTEMPT,
                 )
             ]
         )
@@ -504,7 +507,9 @@ class TestReconcileRun:
         ) as cleanup:
             await reconcile.reconcile_run(_tasks_api("success"), run)
 
-        cleanup.assert_called_once_with(str(run.id), "node00", "install_package")
+        cleanup.assert_called_once_with(
+            str(run.id), "node00", "install_package", attempt=RETRIED_ATTEMPT
+        )
 
     @pytest.mark.asyncio
     async def test_does_not_clean_up_a_step_still_in_flight(self) -> None:
@@ -555,6 +560,7 @@ class TestReconcileRun:
                     name="rs_initiate",
                     status=StepStatus.RUNNING,
                     task_history_id=TASK_HISTORY_ID,
+                    attempt_count=RETRIED_ATTEMPT,
                 )
             ],
         )
@@ -565,7 +571,9 @@ class TestReconcileRun:
         ) as cleanup:
             await reconcile.reconcile_run(_tasks_api("success"), run)
 
-        cleanup.assert_called_once_with(str(run.id), "node00", "rs_initiate")
+        cleanup.assert_called_once_with(
+            str(run.id), "node00", "rs_initiate", attempt=RETRIED_ATTEMPT
+        )
 
     @pytest.mark.asyncio
     async def test_reconciles_rollback_steps_too(self) -> None:

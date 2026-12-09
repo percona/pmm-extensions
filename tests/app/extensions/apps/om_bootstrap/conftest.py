@@ -13,8 +13,15 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Share the scaffolding every om_bootstrap API test module needs."""
+"""Share the scaffolding the om_bootstrap test modules need: an API client and step scripts."""
 
+import os
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -22,6 +29,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.core.auth.providers.casdoor.models import CasdoorUser
 from app.core.requests import RemoteAPI
 from app.extensions.apps.om_bootstrap.app import app as om_bootstrap_app
+from app.extensions.apps.om_bootstrap.dispatch import step_scripts_dir
+from app.extensions.config import extensions_settings
 from app.extensions.deps import (
     get_current_user,
     get_session,
@@ -31,6 +40,8 @@ from app.extensions.deps import (
 
 #: The app's mount point, which every route in these tests hangs off.
 BASE = "/api/apps/om_bootstrap"
+#: What coreutils ``timeout`` exits with when it had to stop a step's script.
+TIMED_OUT_EXIT = 124
 
 
 def api_client(
@@ -61,3 +72,17 @@ def api_client(
     if tasks_client is not None:
         fastapi_app.dependency_overrides[get_tasks_client] = lambda: tasks_client
     return TestClient(fastapi_app, raise_server_exceptions=False)
+
+
+@pytest.fixture
+def expired_step_script() -> Iterator[Path]:
+    """Yield a step script in the scratch directory, older than the download TTL.
+
+    :return: The script's path, removed again after the test if still there.
+    """
+    path = step_scripts_dir() / f"{uuid4()}_node00_verify_1.sh"
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    written_at = time.time() - extensions_settings.ARTIFACT_DOWNLOAD_TTL - 60
+    os.utime(path, (written_at, written_at))
+    yield path
+    path.unlink(missing_ok=True)
