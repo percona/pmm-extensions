@@ -126,10 +126,16 @@ SCAN_SYSTEMD_UNITS: tuple[str, ...] = ("mongod", "pbm-agent")
 """The systemd units a scan reads with ``systemctl show`` on each member's host."""
 
 CAPABILITY_SCAN_PROFILES: frozenset[ScanProfile] = frozenset(
-    {ScanProfile.IMPORT_CHECK, ScanProfile.MANAGED, ScanProfile.UNINSTALL_CHECK}
+    {
+        ScanProfile.IMPORT_CHECK,
+        ScanProfile.INSTALL_CHECK,
+        ScanProfile.MANAGED,
+        ScanProfile.UNINSTALL_CHECK,
+    }
 )
-"""The scan profiles that run the agent capability probe: the import gate reads it, the
-managed sweep surfaces it in the nodes view, and uninstall readiness gates on it."""
+"""The scan profiles that run the agent capability probe: the import and install gates
+read it, the managed sweep surfaces it in the nodes view, and uninstall readiness gates
+on it."""
 
 HEARTBEAT_INTERVAL = RUN_LEASE / 4
 """How often a sweep writes its run to show it is alive."""
@@ -1631,9 +1637,11 @@ def _install_readiness_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
     package-manager, free-space and process facts the payload collects for every host,
     not a service record's replica-set and database facts. Two booleans are derived so
     the consumer gates on a ready-or-not fact rather than reconstructing the polarity:
-    ``package_manager_present`` and ``no_mongod``.
+    ``package_manager_present`` and ``no_mongod``. The agent's measured elevation is
+    folded in under ``agent`` so the install gate reads whether each node's agent can
+    become root to install and manage mongod.
 
-    :param host_record: The host's own parsed probe record.
+    :param host_record: The host's own parsed probe record, carrying the capability report.
     :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
     """
     install_readiness = dict(host_record.get("install_readiness") or {})
@@ -1647,6 +1655,7 @@ def _install_readiness_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
         "repo": host_record.get("repo") or {},
         "install_readiness": install_readiness,
         "process": process,
+        **_agent_facts(host_record),
     }
     return _probe_facts_from_record(readiness)
 

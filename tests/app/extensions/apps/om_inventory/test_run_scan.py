@@ -527,6 +527,45 @@ class TestRunScan:
         assert kept["import.is_arbiter"] is True
 
     @pytest.mark.asyncio
+    async def test_folds_in_the_agent_elevation_for_an_install_node(
+        self, session: AsyncSession
+    ) -> None:
+        """Carry the install node agent's elevation and username so the install gate reads them.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.INSTALL_CHECK,
+                subjects=[_install_node_subject("node-a", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={
+                "system": {"os_id": "ubuntu", "os_version_id": "22.04"},
+                "repo": {"reachable": True, "error": None},
+                "install_readiness": {
+                    "package_manager": "apt",
+                    "data_dir_free_bytes": 50 * 1024**3,
+                },
+                "process": {"running": False},
+                "capability_report": "nnp=0\neuid=1000\nsudo_any=1\nsudo_all=1\n"
+                "user=pmm-agent\n",
+            },
+            records={},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["agent.elevation"] == AgentElevation.SUDO_ALL.value
+        assert kept["agent.user"] == "pmm-agent"
+
+    @pytest.mark.asyncio
     async def test_folds_in_removal_facts_for_an_uninstall_check(
         self, session: AsyncSession
     ) -> None:
