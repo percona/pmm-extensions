@@ -2019,6 +2019,12 @@ async def run_scan(run_id: UUID) -> UUID:
                         scan_units=list(SCAN_SYSTEMD_UNITS),
                         collect_removal=profile == ScanProfile.UNINSTALL_CHECK,
                         collect_capability=profile in CAPABILITY_SCAN_PROFILES,
+                        collect_pbm=True,
+                        pbm_read_hosts=frozenset(
+                            subject.host
+                            for subject in subjects
+                            if subject.subject_kind is ObservationSubjectKind.CLUSTER
+                        ),
                     )
             async with session_maker() as session:
                 observed, answered_services = await _ingest_subjects(
