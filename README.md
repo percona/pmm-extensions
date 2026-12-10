@@ -55,7 +55,7 @@
 | app/core/pmm.py                                                                                                                     |       55 |        1 |       12 |        1 |     97% |        53 |
 | app/core/requests/connectivity.py                                                                                                   |       33 |        0 |        8 |        0 |    100% |           |
 | app/core/requests/registry.py                                                                                                       |       63 |        2 |       16 |        2 |     95% |  105, 116 |
-| app/core/requests/remote\_api.py                                                                                                    |      527 |        4 |      120 |        6 |     98% |435, 782, 860-\>865, 868-\>exit, 1030-\>exit, 1539-\>1538, 1652, 1664 |
+| app/core/requests/remote\_api.py                                                                                                    |      527 |        4 |      120 |        5 |     99% |435, 782, 860-\>865, 868-\>exit, 1539-\>1538, 1652, 1664 |
 | app/core/security.py                                                                                                                |       13 |        0 |        0 |        0 |    100% |           |
 | app/core/settings\_override/alembic\_ops.py                                                                                         |      153 |       15 |       56 |       14 |     86% |93, 96, 99, 101-\>103, 122, 124, 160, 162, 176, 178, 219, 263, 308, 337, 363-364 |
 | app/core/settings\_override/api/export.py                                                                                           |        9 |        0 |        0 |        0 |    100% |           |
@@ -99,7 +99,7 @@
 | app/extensions/api/router.py                                                                                                        |       41 |        0 |        4 |        0 |    100% |           |
 | app/extensions/api/routes/app\_info.py                                                                                              |        9 |        0 |        0 |        0 |    100% |           |
 | app/extensions/api/routes/app\_state.py                                                                                             |       44 |        0 |       10 |        0 |    100% |           |
-| app/extensions/api/routes/apps.py                                                                                                   |       22 |        1 |        2 |        1 |     92% |        87 |
+| app/extensions/api/routes/apps.py                                                                                                   |       22 |        1 |        2 |        1 |     92% |        88 |
 | app/extensions/api/routes/connectivity\_check.py                                                                                    |       75 |        0 |       24 |        0 |    100% |           |
 | app/extensions/api/routes/dashboard.py                                                                                              |       35 |        0 |        6 |        0 |    100% |           |
 | app/extensions/api/routes/delivery\_connection.py                                                                                   |       36 |        0 |        4 |        0 |    100% |           |
@@ -198,7 +198,7 @@
 | app/extensions/apps/field\_names.py                                                                                                 |        6 |        0 |        0 |        0 |    100% |           |
 | app/extensions/apps/framework/api.py                                                                                                |      334 |       10 |      130 |        8 |     96% |148-\>146, 203-208, 749, 756, 884, 890, 895, 901, 916, 1325 |
 | app/extensions/apps/framework/apps.py                                                                                               |      362 |        7 |      148 |        7 |     97% |588, 781, 797, 814, 874, 888, 895 |
-| app/extensions/apps/framework/base.py                                                                                               |       45 |        2 |        6 |        2 |     92% |  166, 173 |
+| app/extensions/apps/framework/base.py                                                                                               |       45 |        2 |        6 |        2 |     92% |  167, 174 |
 | app/extensions/apps/framework/cascade.py                                                                                            |      197 |        0 |       64 |        2 |     99% |133-\>135, 149-\>151 |
 | app/extensions/apps/framework/conformance.py                                                                                        |      117 |        6 |       56 |        7 |     92% |72, 216, 245-\>247, 358, 371, 375, 423 |
 | app/extensions/apps/framework/connectivity.py                                                                                       |       24 |        0 |        6 |        0 |    100% |           |
@@ -554,7 +554,7 @@
 | app/tasks/run\_result.py                                                                                                            |       73 |        0 |       18 |        0 |    100% |           |
 | app/tasks/settings/routes.py                                                                                                        |       13 |        0 |        0 |        0 |    100% |           |
 | app/tasks/task\_status.py                                                                                                           |       25 |        0 |        0 |        0 |    100% |           |
-| **TOTAL**                                                                                                                           | **35798** | **1483** | **8670** |  **669** | **95%** |           |
+| **TOTAL**                                                                                                                           | **35798** | **1483** | **8670** |  **668** | **95%** |           |
 
 
 ## Setup coverage badge
