@@ -27,23 +27,45 @@ unit state of a mongod or a PBM agent. The replica-set, version and install-read
 facts a scan also needs are already collected by that payload and are composed in when
 the scan dispatch runs them; see :func:`collect_scan_facts`.
 
-Every fact here is public: a unit's state names what is running, never a credential.
+The module also turns the payload's credential-free PBM records into facts:
+:func:`pbm_host_facts` for a member and :func:`pbm_cluster_facts` for the cluster
+observation. Those carry a few admin-only facts -- the connection file path and the
+storage location name internal infrastructure -- while the rest stay public; no
+credential ever reaches this layer.
 """
 
 from collections.abc import Mapping
 from typing import Any
 
 from app.extensions.apps.shared.om.classification import FactClass
+from app.extensions.apps.shared.om.pbm import (
+    parse_status,
+    PbmError,
+    PbmErrorKind,
+    read_pbm_json,
+)
 
 __all__ = [
     "SYSTEMD_PROPERTIES",
+    "classify_cluster_read",
     "collect_scan_facts",
     "parse_systemd_show",
+    "pbm_cluster_facts",
+    "pbm_host_facts",
     "systemd_unit_facts",
 ]
 
 #: The ``systemctl show`` properties a scan reads for a unit, in one query.
 SYSTEMD_PROPERTIES = ("ActiveState", "SubState", "UnitFileState", "LoadState")
+
+#: The cluster-read states a scan records. ``read`` is a configured cluster read, and
+#: ``not_configured`` a cluster with no PBM config; ``unreadable`` pairs with a reason.
+CLUSTER_READ = "read"
+CLUSTER_NOT_CONFIGURED = "not_configured"
+CLUSTER_UNREADABLE = "unreadable"
+#: The ``pbm_host`` fields that name internal infrastructure and so are admin-only; every
+#: other host fact is public (the user name and the path flag included, per design 8.1).
+_PBM_HOST_SENSITIVE = frozenset({"uri_path"})
 
 
 def parse_systemd_show(output: str) -> dict[str, str]:
@@ -84,6 +106,187 @@ def systemd_unit_facts(unit: str, output: str) -> dict[str, Any]:
         f"{prefix}.unit_file_state": properties.get("UnitFileState"),
         f"{prefix}.load_state": properties.get("LoadState"),
     }
+
+
+def pbm_host_facts(
+    pbm_host: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, FactClass]]:
+    """Return a member's ``pbm.host.*`` facts and classes from its probe record.
+
+    Every host fact the payload produced is credential-free. The connection file's path
+    names internal infrastructure and so is admin-only; every other fact, the user name
+    and the path flag included, is public.
+
+    :param pbm_host: The member's ``pbm_host`` probe record.
+    :return: The ``pbm.host.<field>`` facts and the class of each.
+    """
+    facts: dict[str, Any] = {}
+    classes: dict[str, FactClass] = {}
+    for field, value in pbm_host.items():
+        key = f"pbm.host.{field}"
+        facts[key] = value
+        classes[key] = (
+            FactClass.SENSITIVE if field in _PBM_HOST_SENSITIVE else FactClass.PUBLIC
+        )
+    return facts, classes
+
+
+def classify_cluster_read(pbm_cluster: Mapping[str, Any]) -> tuple[str, str | None]:
+    """Return the ``(state, reason)`` a cluster read records from its section results.
+
+    The cluster section decides the state: a parseable configured read is
+    :data:`CLUSTER_READ`, a cluster with no PBM config is
+    :data:`CLUSTER_NOT_CONFIGURED`, and a failure is :data:`CLUSTER_UNREADABLE` with a
+    reason (``timeout``, ``auth_failed``, ``bad_output`` or ``pbm_error``).
+
+    :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
+    :return: The cluster state and, when it is unreadable, the reason; otherwise ``None``.
+    """
+    section = (pbm_cluster.get("sections") or {}).get("cluster") or {}
+    lowered = (section.get("stderr") or "").lower()
+    if "timeout" in lowered:
+        return CLUSTER_UNREADABLE, "timeout"
+    if "auth" in lowered or "unauthorized" in lowered:
+        return CLUSTER_UNREADABLE, "auth_failed"
+    result = read_pbm_json(
+        section.get("exit"), section.get("stdout"), section.get("stderr")
+    )
+    if isinstance(result, PbmError):
+        reason = "bad_output" if result.kind is PbmErrorKind.BAD_OUTPUT else "pbm_error"
+        return CLUSTER_UNREADABLE, reason
+    status = parse_status(result)
+    if not status.configured and not status.agents:
+        return CLUSTER_NOT_CONFIGURED, None
+    return CLUSTER_READ, None
+
+
+def _merged_status(pbm_cluster: Mapping[str, Any]) -> Any:
+    """Return one :class:`PbmStatus` parsed from every section that read cleanly.
+
+    The sections are read one per call, so their documents are merged into one before
+    parsing; a section that failed contributes nothing.
+
+    :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
+    :return: The parsed status over the merged sections.
+    """
+    merged: dict[str, Any] = {}
+    for section in (pbm_cluster.get("sections") or {}).values():
+        document = read_pbm_json(
+            section.get("exit"), section.get("stdout"), section.get("stderr")
+        )
+        if isinstance(document, dict):
+            merged.update(document)
+    return parse_status(merged)
+
+
+def _storage_location(config: Mapping[str, Any] | None, fallback: str | None) -> Any:
+    """Return the storage location as endpoint, bucket and prefix, or a path.
+
+    Drawn from the reduced config when it read, falling back to the status storage path.
+    No user info is kept: the reducer already stripped it from every URL.
+
+    :param config: The reduced ``pbm config``, or ``None`` when the config did not read.
+    :param fallback: The status's storage path, used when the config is absent.
+    :return: A mapping of the location's non-secret parts, or the fallback string.
+    """
+    storage = (config or {}).get("storage") or {}
+    fields = storage.get("fields") or {}
+    located = {
+        key: fields[source]
+        for key, source in (
+            ("endpoint", "endpointUrl"),
+            ("bucket", "bucket"),
+            ("prefix", "prefix"),
+            ("path", "path"),
+        )
+        if fields.get(source) is not None
+    }
+    return located or fallback
+
+
+def _agent_fact(agent: Any) -> dict[str, Any]:
+    """Return one PBM agent's non-secret facts for the cluster observation.
+
+    :param agent: A parsed :class:`PbmAgent`.
+    :return: The agent's host, version, role, health and error text.
+    """
+    return {
+        "host": agent.host,
+        "version": agent.version,
+        "role": agent.role,
+        "ok": agent.ok,
+        "errors": list(agent.errors),
+        "storage_error": agent.storage_error,
+    }
+
+
+def pbm_cluster_facts(
+    pbm_cluster: Mapping[str, Any],
+    *,
+    attempted_at: str,
+    reader: str,
+) -> tuple[dict[str, Any], dict[str, FactClass]]:
+    """Return a cluster's ``pbm.cluster.*`` facts and classes from the reader's record.
+
+    Every attempt records ``attempted_at``, ``reader``, ``state`` and ``reason``; a
+    successful read adds the storage, agents, running operation, PITR, backups and the
+    reduced config. The storage location names internal infrastructure and is admin-only;
+    every other fact is public, and no credential reaches this layer.
+
+    :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
+    :param attempted_at: When the read was attempted, recorded on every attempt.
+    :param reader: The member that ran the read.
+    :return: The ``pbm.cluster.*`` facts and the class of each.
+    """
+    state, reason = classify_cluster_read(pbm_cluster)
+    facts: dict[str, Any] = {
+        "pbm.cluster.attempted_at": attempted_at,
+        "pbm.cluster.reader": reader,
+        "pbm.cluster.state": state,
+        "pbm.cluster.reason": reason,
+    }
+    if state != CLUSTER_READ:
+        return facts, dict.fromkeys(facts, FactClass.PUBLIC)
+
+    status = _merged_status(pbm_cluster)
+    config = pbm_cluster.get("config")
+    backups = (pbm_cluster.get("sections") or {}).get("backups") or {}
+    running = (
+        {"type": status.running.op_type, "status": status.running.status}
+        if status.running is not None
+        else None
+    )
+    last_backup = (
+        {
+            "name": status.last_backup.name,
+            "type": status.last_backup.backup_type,
+            "status": status.last_backup.status,
+        }
+        if status.last_backup is not None
+        else None
+    )
+    facts.update(
+        {
+            "pbm.cluster.read_at": attempted_at,
+            "pbm.cluster.storage_type": status.storage_type,
+            "pbm.cluster.storage_location": _storage_location(
+                config, status.storage_path
+            ),
+            "pbm.cluster.agents": [_agent_fact(agent) for agent in status.agents],
+            "pbm.cluster.running": running,
+            "pbm.cluster.pitr": {
+                "conf": status.pitr_configured,
+                "run": status.pitr_running,
+            },
+            "pbm.cluster.last_backup": last_backup,
+            "pbm.cluster.backup_count": status.backup_count,
+            "pbm.cluster.backups_truncated": bool(backups.get("truncated")),
+            "pbm.cluster.config": config,
+        }
+    )
+    classes = dict.fromkeys(facts, FactClass.PUBLIC)
+    classes["pbm.cluster.storage_location"] = FactClass.SENSITIVE
+    return facts, classes
 
 
 def collect_scan_facts(
