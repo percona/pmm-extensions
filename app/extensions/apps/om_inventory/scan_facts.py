@@ -207,15 +207,18 @@ def _storage_location(config: Mapping[str, Any] | None, fallback: str | None) ->
 def _agent_fact(agent: Any) -> dict[str, Any]:
     """Return one PBM agent's non-secret facts for the cluster observation.
 
+    The raw ``pbm status`` error text is withheld: a storage-check failure can quote
+    the endpoint or bucket, which is the admin-only storage location. ``storage_error``
+    carries that an error named a storage-check failure, without its text.
+
     :param agent: A parsed :class:`PbmAgent`.
-    :return: The agent's host, version, role, health and error text.
+    :return: The agent's host, version, role, health and storage-error flag.
     """
     return {
         "host": agent.host,
         "version": agent.version,
         "role": agent.role,
         "ok": agent.ok,
-        "errors": list(agent.errors),
         "storage_error": agent.storage_error,
     }
 
