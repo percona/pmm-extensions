@@ -71,6 +71,7 @@ from app.extensions.apps.om_bootstrap.persistence import (
     dump_host_states,
     dump_run_steps,
     parse_host_states,
+    parse_member_configs,
     parse_run_steps,
     to_models_install_method,
     to_models_os,
@@ -87,7 +88,7 @@ from app.extensions.apps.om_bootstrap.schema import om_bootstrap_schema
 from app.extensions.apps.om_bootstrap.strategies import strategy_for
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
-    CREATE_ADMIN_USER_STEP,
+    choose_seed_host,
     HostBootstrapState,
     InstallMethod,
     InstallStrategy,
@@ -156,18 +157,20 @@ class TriggerRunRequest(BaseModel):
     :param port: The port mongod listens on, on every host. Same default
         story as ``data_path``.
     :param bind_ip: The interface(s) mongod listens on, on every host.
-        Defaults to ``127.0.0.1``, keeping mongod's pre-auth window local to
-        the host unless the caller passes a wider address. mongod also listens
-        on ``127.0.0.1`` unless the value already reaches it.
+        Defaults to ``127.0.0.1``, reachable from the host alone unless the
+        caller passes a wider address. mongod also listens on ``127.0.0.1``
+        unless the value already reaches it.
     :param member_configs: Per-host replica-set member settings (election
         settings and bind address), keyed by entries of ``hosts``. A host
         missing from this mapping — including every host, when this is left
         empty — gets
         :class:`~app.extensions.apps.om_bootstrap.strategy.MemberConfig`'s own
         defaults.
-    :param create_admin_user: Whether to plan a ``create_admin_user`` run step,
-        creating the customer's own administrator with the ``root`` role. Its
-        credentials arrive with that step's dispatch, like every other secret.
+    :param create_admin_user: Whether the administrator the run creates, with
+        the ``root`` role, is the customer's own and kept once the run ends.
+        Without it the run creates a temporary administrator and drops it once
+        the replica set is formed. Either one's credentials arrive with the run
+        step's dispatch, like every other secret.
     """
 
     hosts: list[HostName]
@@ -246,6 +249,8 @@ class RunResponse(BaseModel):
         see :func:`cancel_run`. PMM's stepper treats this the same as a step
         exhausting its retries (force every host's rollback), never something
         ``om_bootstrap`` itself acts on.
+    :param create_admin_user: Whether the administrator this run creates is the
+        customer's own; see :class:`TriggerRunRequest`'s own docstring.
     """
 
     id: UUID
@@ -265,6 +270,7 @@ class RunResponse(BaseModel):
     run_steps: list[StepRecord]
     error: str | None
     cancel_requested: bool
+    create_admin_user: bool
 
 
 def _run_response(
@@ -294,15 +300,14 @@ def _run_response(
         log_path=run.log_path,
         port=run.port,
         bind_ip=run.bind_ip,
-        member_configs={
-            host: MemberConfig(**config) for host, config in run.member_configs.items()
-        },
+        member_configs=parse_member_configs(run),
         started_at=run.started_at,
         finished_at=run.finished_at,
         hosts=hosts if hosts is not None else parse_host_states(run),
         run_steps=run_steps if run_steps is not None else parse_run_steps(run),
         error=run.error,
         cancel_requested=run.cancel_requested,
+        create_admin_user=run.create_admin_user,
     )
 
 
@@ -477,9 +482,8 @@ async def trigger_run(session: SessionDep, request: TriggerRunRequest) -> RunRes
         same host twice, has neither one nor three hosts, names an install
         method with no registered strategy, asks for a MongoDB version no
         release of ``request.os`` is supported for, ``member_configs`` names a
-        host outside ``hosts``, or ``member_configs`` leaves no host that both
-        votes and has a nonzero priority, since ``rs.initiate`` rejects a
-        config with no electable member.
+        host outside ``hosts``, gives a delayed member a vote, or leaves no host
+        that can be elected primary, which the replica set is initiated on.
     :return: The created run, every host's steps ``pending``.
     """
     if not request.hosts:
@@ -496,14 +500,23 @@ async def trigger_run(session: SessionDep, request: TriggerRunRequest) -> RunRes
         raise HTTPBadRequestException(
             detail=f"member_configs names hosts not in hosts: {sorted(unknown_members)}"
         )
-    effective_configs = [
-        request.member_configs.get(host, MemberConfig()) for host in request.hosts
-    ]
-    if not any(config.votes and config.priority > 0 for config in effective_configs):
+    # Members join one at a time; a delayed voter can stall the majority each join waits for.
+    delayed_voters = sorted(
+        host
+        for host, config in request.member_configs.items()
+        if config.delay_secs and config.votes
+    )
+    if delayed_voters:
+        raise HTTPBadRequestException(
+            detail=f"a delayed member (delay_secs>0) must have votes off: {delayed_voters}"
+        )
+    try:
+        choose_seed_host(request.hosts, request.member_configs)
+    except ValueError as exc:
         raise HTTPBadRequestException(
             detail="member_configs must leave at least one host that votes "
             "with a nonzero priority"
-        )
+        ) from exc
 
     spec = BootstrapSpec(
         install_method=request.install_method,
@@ -557,6 +570,7 @@ async def trigger_run(session: SessionDep, request: TriggerRunRequest) -> RunRes
                 host: config.model_dump()
                 for host, config in request.member_configs.items()
             },
+            create_admin_user=request.create_admin_user,
             hosts=dump_host_states(host_states),
             run_steps=dump_run_steps(run_steps),
         ),
@@ -690,12 +704,8 @@ def _spec_for(run: BootstrapRun) -> tuple[InstallStrategy, BootstrapSpec]:
         log_path=run.log_path,
         port=run.port,
         bind_ip=run.bind_ip,
-        member_configs={
-            host: MemberConfig(**config) for host, config in run.member_configs.items()
-        },
-        create_admin_user=any(
-            step.name == CREATE_ADMIN_USER_STEP for step in parse_run_steps(run)
-        ),
+        member_configs=parse_member_configs(run),
+        create_admin_user=run.create_admin_user,
         hosts=[state.host for state in parse_host_states(run)],
     )
     return _strategy_for(install_method), spec
@@ -782,9 +792,7 @@ async def dispatch_finalize_step(
     :class:`~app.extensions.apps.om_bootstrap.strategy.HostBootstrapState` this reads
     and writes. This route does not check that every run-level step has
     succeeded first — deciding *when* it is safe to call this is PMM's
-    stepper's job, not this route's (see the module docstring, and
-    :meth:`~app.extensions.apps.om_bootstrap.strategy.InstallStrategy.plan_finalize_steps`'s
-    own docstring for why that ordering matters at all).
+    stepper's job, not this route's (see the module docstring).
 
     :param run: The path's run, read under its row lock.
     :param host: The host to dispatch the step on.
@@ -835,9 +843,9 @@ async def dispatch_run_run_step(
     """Dispatch one run-level step now, targeting the run's seed host.
 
     Same fire-and-forget shape as :func:`dispatch_run_step` — see its own
-    docstring. "Seed host" is ``run``'s first host, index 0, matching
-    :meth:`~app.extensions.apps.om_bootstrap.strategy.InstallStrategy.build_run_step`'s
-    own convention for where a run-level step actually executes.
+    docstring. The seed host is
+    :attr:`~app.extensions.apps.om_bootstrap.strategy.BootstrapSpec.seed_host`,
+    where every run-level step executes.
 
     This route does not check that every per-host step succeeded first —
     deciding *when* it is safe to call this is PMM's stepper's job, not this
@@ -859,7 +867,6 @@ async def dispatch_run_run_step(
     states = parse_host_states(run)
     if not states:
         raise HTTPNotFoundException(detail=f"Run {run.id} has no hosts to target")
-    seed_host = states[0].host
 
     run_steps = parse_run_steps(run)
     what = f"run {run.id}"
@@ -867,6 +874,7 @@ async def dispatch_run_run_step(
     step = run_steps[step_index]
 
     strategy, spec = _spec_for(run)
+    seed_host = spec.seed_host
     params = _body_params(body)
     action = _build_step_action(
         lambda: strategy.build_run_step(step_name, spec.hosts, spec, params)

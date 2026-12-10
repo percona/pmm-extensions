@@ -54,3 +54,4 @@ class BootstrapRunFactory(SQLAlchemyFactory[BootstrapRun]):
     bind_ip = "127.0.0.1"
     member_configs = Use(dict)
     cancel_requested = False
+    create_admin_user = False

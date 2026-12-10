@@ -38,6 +38,7 @@ lets the UI render a real, run-specific progress list rather than a fixed one fo
 strategies would each have to fit themselves into.
 """
 
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
 from uuid import UUID
@@ -56,6 +57,7 @@ __all__ = [
     "StepAction",
     "StepRecord",
     "StepStatus",
+    "choose_seed_host",
 ]
 
 
@@ -111,8 +113,8 @@ class MemberConfig(BaseModel):
     :param hidden: Whether this member is hidden from client read preference
         and ``db.hello()``'s own output.
     :param delay_secs: Seconds this member's data intentionally lags the
-        primary (``secondaryDelaySecs``). MongoDB requires ``priority`` 0 and
-        ``votes`` off whenever this is nonzero.
+        primary (``secondaryDelaySecs``). Nonzero only with ``priority`` 0; a
+        new run also needs ``votes`` off.
     :param bind_ip: The interface(s) this member's ``mongod`` listens on,
         overriding the run-level ``bind_ip`` for this host alone. ``None`` keeps
         the run's value. mongod also listens on ``127.0.0.1`` unless the value
@@ -120,10 +122,9 @@ class MemberConfig(BaseModel):
         address and a three-member set has three different ones, so a single
         run-level value can only be ``0.0.0.0`` or wrong for two of the three.
     :raises ValueError: If ``priority``/``delay_secs`` are out of range, or a
-        non-voting, hidden, or delayed member names a nonzero ``priority`` —
-        each combination ``rs.initiate`` itself rejects, checked here so a bad
-        request fails at create time (422) rather than several steps into a
-        run.
+        non-voting, hidden, or delayed member names a nonzero ``priority``,
+        checked here so a bad request fails at create time (422) rather than
+        several steps into a run.
     """
 
     priority: int = Field(default=1, ge=0, le=1000)
@@ -136,10 +137,8 @@ class MemberConfig(BaseModel):
     def _priority_matches_role(self) -> MemberConfig:
         """Reject a priority MongoDB would refuse for this member's role.
 
-        ``rs.initiate`` rejects a non-voting, hidden, or delayed member unless
-        its ``priority`` is exactly 0; each such combination would otherwise
-        plan a run that fails at ``rs_initiate``, several steps after every host
-        was already provisioned.
+        A replica set config rejects a non-voting, hidden, or delayed member
+        unless its ``priority`` is exactly 0.
 
         :raises ValueError: If a non-voting, hidden, or delayed member names a
             nonzero ``priority``.
@@ -155,9 +154,35 @@ class MemberConfig(BaseModel):
             raise ValueError("a delayed member (delay_secs>0) must have priority 0")
         return self
 
+    @property
+    def can_be_primary(self) -> bool:
+        """Return whether this member can be elected primary.
 
-#: The run step a spec with ``create_admin_user`` plans; PMM checks the planned run steps for it.
-CREATE_ADMIN_USER_STEP = "create_admin_user"
+        :return: Whether ``priority`` is nonzero, which :meth:`_priority_matches_role`
+            allows only on a voting, visible, undelayed member.
+        """
+        return self.priority > 0
+
+
+def choose_seed_host(
+    hosts: Sequence[str], member_configs: Mapping[str, MemberConfig]
+) -> str:
+    """Return the host a run initiates its replica set on.
+
+    The electable member with the highest priority, the first in ``hosts`` among
+    equals, so no member added later takes the primary over from it.
+
+    :param hosts: Every host in the run, in run order.
+    :param member_configs: Per-host member settings; a host missing from it gets
+        :class:`MemberConfig`'s defaults.
+    :return: The seed's host name.
+    :raises ValueError: If no host can be elected primary.
+    """
+    configs = {host: member_configs.get(host, MemberConfig()) for host in hosts}
+    electable = [host for host in hosts if configs[host].can_be_primary]
+    if not electable:
+        raise ValueError("no host can be elected primary")
+    return max(electable, key=lambda host: configs[host].priority)
 
 
 class BootstrapSpec(BaseModel):
@@ -190,10 +215,11 @@ class BootstrapSpec(BaseModel):
         A host missing from this mapping — including every host, for a run
         that never sets it at all — gets :class:`MemberConfig`'s own
         defaults.
-    :param create_admin_user: Whether the run also creates the customer's own
-        administrator, alongside PMM's monitoring user.
-    :param hosts: Every host in the run, in run order: the names ``rs.initiate``
-        gives the members, which ``pre_check`` checks each host can resolve.
+    :param create_admin_user: Whether the administrator the run creates is the
+        customer's own, kept once the run ends. Without one the run creates a
+        temporary administrator and drops it once the replica set is formed.
+    :param hosts: Every host in the run, in run order: the names the replica set
+        gives its members, which ``pre_check`` checks each host can resolve.
     """
 
     install_method: InstallMethod
@@ -208,6 +234,23 @@ class BootstrapSpec(BaseModel):
     member_configs: dict[str, MemberConfig] = {}
     create_admin_user: bool = False
     hosts: list[str]
+
+    @property
+    def seed_host(self) -> str:
+        """Return the host the replica set is initiated on, where run-level steps run.
+
+        :return: :func:`choose_seed_host` over :attr:`hosts`.
+        :raises ValueError: If no host can be elected primary.
+        """
+        return choose_seed_host(self.hosts, self.member_configs)
+
+    def member_config(self, host: str) -> MemberConfig:
+        """Return ``host``'s member settings, MongoDB's defaults when the run names none.
+
+        :param host: One of :attr:`hosts`.
+        :return: The host's :class:`MemberConfig`.
+        """
+        return self.member_configs.get(host, MemberConfig())
 
 
 class StepAction(BaseModel):
@@ -234,7 +277,7 @@ class StepRecord(BaseModel):
 
     The same shape serves both :attr:`HostBootstrapState.steps` (per-host) and
     :attr:`~app.extensions.apps.om_bootstrap.models.BootstrapRun.run_steps` (run-level,
-    e.g. ``rs_initiate`` — see :meth:`InstallStrategy.plan_run_steps`): neither
+    e.g. forming the replica set; see :meth:`InstallStrategy.plan_run_steps`): neither
     context needs a field the other doesn't, so one type covers both rather than
     two near-duplicates.
 
@@ -292,9 +335,7 @@ class HostBootstrapState(BaseModel):
         :meth:`InstallStrategy.plan_finalize_steps` returned them — planned up
         front alongside ``steps``, but not dispatched until every run-level step
         has succeeded (PMM's stepper's call, mirroring how it gates run-level
-        steps on every host's ``steps`` first — see
-        :meth:`InstallStrategy.plan_finalize_steps`'s own docstring for why this
-        ordering exists at all).
+        steps on every host's ``steps`` first).
     """
 
     host: str
@@ -348,27 +389,17 @@ class InstallStrategy(Protocol):
     - **Per-host** (:meth:`plan_steps`/:meth:`build_step`): everything a single
       host's own install needs, run independently per host.
     - **Run-level** (:meth:`plan_run_steps`/:meth:`build_run_step`): coordination
-      that only makes sense once, for the whole run — ``rs.initiate`` and
-      creating PMM's monitoring user both need every member up first, and both
-      only need to run *once* (MongoDB replicates a created user to every member
-      automatically), not once per host. The stepper dispatches these to one
-      designated host from ``hosts`` (index 0 by convention — see
-      :meth:`build_run_step`'s ``hosts`` parameter) once every per-host step has
-      succeeded.
+      that only makes sense once, for the whole run. Forming the replica set and
+      creating its users need every member up first, and only need to run *once*
+      (MongoDB replicates a created user to every member automatically), not
+      once per host. The stepper dispatches these to
+      :attr:`BootstrapSpec.seed_host` once every per-host step has succeeded.
     - **Finalize** (:meth:`plan_finalize_steps`/:meth:`build_finalize_step`):
       per-host work that has to happen *after* run-level coordination has
-      already succeeded, not before — enabling MongoDB authorization is the
-      motivating case: creating the first user reliably requires authorization
-      to still be *off* everywhere at the time, because MongoDB's localhost
-      exception is unreliable once a replica set already has more than one
-      member (confirmed against a real multi-member run, not a theoretical
-      concern — once any privileged op on it fails once, the exception closes
-      permanently for that mongod's whole lifetime, not just for one
-      connection). So ``configure_mongod`` never enables authorization, and each
-      host only turns it on for itself once ``create_pmm_monitoring_user`` has
-      actually succeeded. The stepper dispatches these once every run-level step
-      has succeeded — the same per-host shape as :meth:`plan_steps`, just
-      running after run-level steps instead of before them.
+      already succeeded, not before. The stepper dispatches these once every
+      run-level step has succeeded: the same per-host shape as
+      :meth:`plan_steps`, just running after run-level steps instead of before
+      them.
     - **Rollback** (:meth:`plan_rollback_steps`/:meth:`build_rollback_step`):
       one host's teardown, planned up front alongside its forward steps so a
       fresh run already shows what rolling back would do (the decided
@@ -437,10 +468,8 @@ class InstallStrategy(Protocol):
         :param step_name: One of the names this strategy's own
             :meth:`plan_run_steps` returned for ``spec``.
         :param hosts: Every host in this run, in the order the run was created
-            with. Index 0 is the designated target this action runs *on* (e.g.
-            ``rs.initiate``'s seed member) — the same host every run-level step
-            targets, so a strategy needing to name every member (``rs.initiate``)
-            still has the full list to do so.
+            with, so a step naming every member has the full list. The action
+            runs on :attr:`BootstrapSpec.seed_host`.
         :param spec: The run's bootstrap spec.
         :param params: See :meth:`build_step`.
         :return: What the execution layer needs to run this step.
