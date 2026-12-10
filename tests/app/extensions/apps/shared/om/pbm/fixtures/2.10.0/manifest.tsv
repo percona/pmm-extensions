@@ -1,0 +1,26 @@
+file	exit	bytes	command
+01-version.json	0	188	pbm version -o json
+02-idle-status.json	0	676	pbm status -o json
+03-idle-config.json	0	377	pbm config -o json
+04-idle-list.json	0	334	pbm list -o json
+05-profile-list.json	0	16	pbm profile list -o json
+06-backup-start.json	0	87	pbm backup --type=logical -o json
+07-backup-running-status.json	0	949	pbm status -o json
+08-backup-running-describe.json	0	672	pbm describe-backup 2026-12-08T23:05:15Z -o json
+09-backup-done-describe.json	0	696	pbm describe-backup 2026-12-08T23:05:15Z -o json
+10-backup-done-list.json	0	477	pbm list -o json
+11-backup-done-status.json	0	835	pbm status -o json
+12-cancel-start.json	0	87	pbm backup --type=logical -o json
+13-cancel-backup.json	0	42	pbm cancel-backup -o json
+14-cancel-describe.json	1	0	pbm describe-backup 2026-12-08T23:05:22Z -o json
+15-restore-start.json	0	76	pbm restore 2026-12-08T23:05:15Z -o json
+16-restore-starting-describe.json	1	0	pbm describe-restore 2026-12-08T23:08:46.821017054Z -o json
+17-restore-running-describe.json	0	250	pbm describe-restore 2026-12-08T23:08:46.821017054Z -o json
+18-restore-running-status.json	0	1145	pbm status -o json
+19-restore-done-describe.json	0	418	pbm describe-restore 2026-12-08T23:08:46.821017054Z -o json
+20-delete-backup.json	0	477	pbm delete-backup --yes 2026-12-08T23:05:15Z -o json
+21-resync.json	0	33	pbm config --force-resync -o json
+22-resync-list.json	0	334	pbm list -o json
+23-logs.json	0	25477	pbm logs -t 100 -o json
+24-broken-status.json	0	673	pbm status -o json
+25-broken-backup.json	1	0	pbm backup --type=logical -o json
