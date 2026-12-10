@@ -92,6 +92,7 @@ from app.extensions.apps.om_inventory.mapping import (
 )
 from app.extensions.apps.om_inventory.models import (
     NodeResolution,
+    ObservationSubjectKind,
     OmService,
     ProbeRun,
     ProbeRunStatus,
@@ -103,6 +104,10 @@ from app.extensions.apps.om_inventory.observations import ingest_collected
 from app.extensions.apps.om_inventory.payload.probe import (
     CLUSTER_ROLE_CONFIGSVR,
     STATUS_FAILED,
+)
+from app.extensions.apps.om_inventory.scan_facts import (
+    pbm_cluster_facts,
+    pbm_host_facts,
 )
 from app.extensions.apps.shared.om.capability import (
     capability_facts,
@@ -1788,6 +1793,64 @@ def _managed_facts(
     return _probe_facts_from_record(merged) if merged else None
 
 
+def _with_pbm_host(
+    probe_facts: dict[str, Any] | None, host_record: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Fold a member's ``pbm.host.*`` facts into its observation's facts and classes.
+
+    PBM host facts are collected on every scan profile, so they are merged into whatever
+    the profile's own builder produced. A host record carrying none leaves the facts
+    unchanged.
+
+    :param probe_facts: The profile builder's ``facts`` and ``classes`` mapping, or
+        ``None`` when it produced none.
+    :param host_record: The member's host probe record, carrying its ``pbm_host`` facts.
+    :return: The merged mapping, or the input unchanged when no PBM host facts were
+        collected.
+    """
+    pbm_host = host_record.get("pbm_host")
+    if not pbm_host:
+        return probe_facts
+    facts, classes = pbm_host_facts(pbm_host)
+    base = probe_facts or {"facts": {}, "classes": {}}
+    merged_facts = {**(base.get("facts") or {}), **facts}
+    merged_classes = {**(base.get("classes") or {}), **classes}
+    return {"facts": merged_facts, "classes": merged_classes}
+
+
+def _pbm_cluster_probe_facts(
+    host_record: Mapping[str, Any], subject: ScanSubject, collected_at: datetime
+) -> dict[str, Any]:
+    """Classify a cluster read into the facts the cluster observation stores.
+
+    The reader's host record carries the ``pbm_cluster`` read; a cluster subject whose
+    host answered with none records an unreadable attempt with the host's own read reason,
+    so the observation still reflects that a read was tried.
+
+    :param host_record: The reader's host probe record, carrying ``pbm_cluster``.
+    :param subject: The cluster subject, whose host named the reader.
+    :param collected_at: When the scan began, recorded as the attempt time.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
+    """
+    attempted_at = collected_at.isoformat()
+    pbm_cluster = host_record.get("pbm_cluster")
+    if not pbm_cluster:
+        reason = (host_record.get("pbm_host") or {}).get("read_reason") or (
+            "no_connection_string"
+        )
+        facts: dict[str, Any] = {
+            "pbm.cluster.attempted_at": attempted_at,
+            "pbm.cluster.reader": subject.host,
+            "pbm.cluster.state": "unreadable",
+            "pbm.cluster.reason": reason,
+        }
+        return {"facts": facts, "classes": dict.fromkeys(facts, FactClass.PUBLIC)}
+    facts, classes = pbm_cluster_facts(
+        pbm_cluster, attempted_at=attempted_at, reader=subject.host
+    )
+    return {"facts": facts, "classes": classes}
+
+
 async def _ingest_subjects(
     session: AsyncSession,
     subjects: list[ScanSubject],
@@ -1838,23 +1901,30 @@ async def _ingest_subjects(
             if subject.service_id is not None
             else None
         )
-        if profile is ScanProfile.INSTALL_CHECK:
-            probe_facts = _install_readiness_facts(host_record)
-        elif profile is ScanProfile.UNINSTALL_CHECK:
-            probe_facts = _uninstall_check_facts(record, host_record)
-        elif profile is ScanProfile.IMPORT_CHECK:
-            probe_facts = _import_check_facts(record, host_record)
+        if subject.subject_kind is ObservationSubjectKind.CLUSTER:
+            # The cluster observation: the reader's host record carries the PBM cluster
+            # read, under the managed cluster's own subject rather than a member's.
+            probe_facts = _pbm_cluster_probe_facts(host_record, subject, collected_at)
         else:
-            if subject.service_id is not None and not _answered(record):
-                logger.info(
-                    "OM inventory: scan %s subject %s service %s returned no usable "
-                    "record; keeping any prior observation",
-                    scan_id,
-                    subject.subject_key,
-                    subject.service_id,
-                )
-                continue
-            probe_facts = _managed_facts(record, host_record)
+            if profile is ScanProfile.INSTALL_CHECK:
+                probe_facts = _install_readiness_facts(host_record)
+            elif profile is ScanProfile.UNINSTALL_CHECK:
+                probe_facts = _uninstall_check_facts(record, host_record)
+            elif profile is ScanProfile.IMPORT_CHECK:
+                probe_facts = _import_check_facts(record, host_record)
+            else:
+                if subject.service_id is not None and not _answered(record):
+                    logger.info(
+                        "OM inventory: scan %s subject %s service %s returned no usable "
+                        "record; keeping any prior observation",
+                        scan_id,
+                        subject.subject_key,
+                        subject.service_id,
+                    )
+                    continue
+                probe_facts = _managed_facts(record, host_record)
+            # PBM host facts ride every member observation, whatever the profile.
+            probe_facts = _with_pbm_host(probe_facts, host_record)
         await ingest_collected(
             session,
             subject_kind=subject.subject_kind,

@@ -20,12 +20,40 @@ host: the systemd output a scan would collect, and the classes every fact is giv
 before ingestion.
 """
 
+import pytest
+
 from app.extensions.apps.om_inventory.scan_facts import (
+    classify_cluster_read,
+    CLUSTER_NOT_CONFIGURED,
+    CLUSTER_READ,
+    CLUSTER_UNREADABLE,
     collect_scan_facts,
     parse_systemd_show,
+    pbm_cluster_facts,
+    pbm_host_facts,
     systemd_unit_facts,
 )
 from app.extensions.apps.shared.om.classification import FactClass
+
+#: A live-shaped cluster section with one data-bearing agent.
+_CLUSTER_STDOUT = (
+    '{"cluster":[{"rs":"rs0","nodes":[{"host":"h:27017","agent":"v2.17.0",'
+    '"role":"P","ok":true}]}]}'
+)
+#: A live-shaped backups section naming the storage and no snapshots.
+_BACKUPS_STDOUT = (
+    '{"backups":{"type":"S3","path":"http://s3:9000/pbm/rs0","snapshot":null}}'
+)
+
+
+def _section(stdout: str, *, stderr: str = "", exit_code: int | None = 0) -> dict:
+    """Return one ``pbm status`` section result in the shape the payload records."""
+    return {"stdout": stdout, "stderr": stderr, "exit": exit_code, "truncated": False}
+
+
+def _cluster_record(cluster: dict, *, config: dict | None = None) -> dict:
+    """Return a ``pbm_cluster`` record built from the given section results."""
+    return {"cli_version": "2.17.0", "sections": cluster, "config": config}
 
 
 def test_parse_systemd_show_reads_key_value_lines() -> None:
@@ -85,3 +113,103 @@ def test_collect_scan_facts_folds_probe_facts_and_classes() -> None:
     )
     assert facts["installed_version"] == "7.0.14"
     assert classes["password"] is FactClass.SECRET
+
+
+class TestPbmHostFacts:
+    """Map a member's PBM host record to facts, the connection path admin-only."""
+
+    def test_keys_the_facts_under_pbm_host(self) -> None:
+        """Key every host field under ``pbm.host`` and carry its value."""
+        facts, classes = pbm_host_facts(
+            {"cli_version": "2.17.0", "uri_user": "pbm", "read_reason": None}
+        )
+
+        assert facts["pbm.host.cli_version"] == "2.17.0"
+        assert facts["pbm.host.uri_user"] == "pbm"
+        assert classes["pbm.host.cli_version"] is FactClass.PUBLIC
+
+    def test_connection_path_is_sensitive_the_rest_public(self) -> None:
+        """Classify the connection file path admin-only and the user name public."""
+        _, classes = pbm_host_facts({"uri_path": "/etc/pbm.conf", "uri_user": "pbm"})
+
+        assert classes["pbm.host.uri_path"] is FactClass.SENSITIVE
+        assert classes["pbm.host.uri_user"] is FactClass.PUBLIC
+
+
+class TestClassifyClusterRead:
+    """Classify a cluster read's state and reason from its section results."""
+
+    def test_configured_read(self) -> None:
+        """Classify a parseable configured cluster as read."""
+        record = _cluster_record({"cluster": _section(_CLUSTER_STDOUT)})
+
+        assert classify_cluster_read(record) == (CLUSTER_READ, None)
+
+    def test_not_configured(self) -> None:
+        """Classify a cluster with no agents and no config as not configured."""
+        record = _cluster_record({"cluster": _section('{"cluster":[]}')})
+
+        assert classify_cluster_read(record) == (CLUSTER_NOT_CONFIGURED, None)
+
+    @pytest.mark.parametrize(
+        ("section", "reason"),
+        [
+            (_section("", stderr="timeout", exit_code=None), "timeout"),
+            (_section("", stderr="Error: auth failed", exit_code=1), "auth_failed"),
+            (_section("not json", exit_code=0), "bad_output"),
+            (_section("", stderr="Error: storage down", exit_code=1), "pbm_error"),
+        ],
+    )
+    def test_unreadable_reasons(self, section: dict, reason: str) -> None:
+        """Classify each failure channel as unreadable with its own reason."""
+        state, got = classify_cluster_read(_cluster_record({"cluster": section}))
+
+        assert state == CLUSTER_UNREADABLE
+        assert got == reason
+
+
+class TestPbmClusterFacts:
+    """Build a cluster observation's facts, the storage location admin-only."""
+
+    def test_successful_read_builds_every_fact(self) -> None:
+        """Build the storage, agents, backups and config facts of a read."""
+        config = {"storage": {"type": "s3", "fields": {"bucket": "b", "prefix": "p"}}}
+        record = _cluster_record(
+            {
+                "cluster": _section(_CLUSTER_STDOUT),
+                "backups": _section(_BACKUPS_STDOUT),
+            },
+            config=config,
+        )
+
+        facts, classes = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.state"] == CLUSTER_READ
+        assert facts["pbm.cluster.reader"] == "h:27017"
+        assert facts["pbm.cluster.read_at"] == "t0"
+        assert facts["pbm.cluster.storage_type"] == "s3"
+        assert facts["pbm.cluster.storage_location"]["bucket"] == "b"
+        assert facts["pbm.cluster.agents"][0]["host"] == "h:27017"
+        assert facts["pbm.cluster.config"] == config
+        assert classes["pbm.cluster.storage_location"] is FactClass.SENSITIVE
+        assert classes["pbm.cluster.storage_type"] is FactClass.PUBLIC
+
+    def test_unreadable_read_records_only_the_attempt(self) -> None:
+        """Record the attempt without storage facts when the read failed."""
+        record = _cluster_record(
+            {"cluster": _section("", stderr="Error: storage down", exit_code=1)}
+        )
+
+        facts, _ = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.state"] == CLUSTER_UNREADABLE
+        assert facts["pbm.cluster.reason"] == "pbm_error"
+        assert "pbm.cluster.storage_type" not in facts
+
+    def test_bad_output_does_not_raise(self) -> None:
+        """Return an unreadable record for garbage output rather than raising."""
+        record = _cluster_record({"cluster": _section("}{not json")})
+
+        facts, _ = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.state"] == CLUSTER_UNREADABLE

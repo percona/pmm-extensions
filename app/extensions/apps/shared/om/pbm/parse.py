@@ -272,7 +272,7 @@ def is_supported_release(version: str | None) -> bool:
 
 
 def read_pbm_json(
-    exit_code: int, stdout: str | None, stderr: str | None
+    exit_code: int | None, stdout: str | None, stderr: str | None
 ) -> Any | PbmError:
     """Return a ``pbm ... -o json`` command's parsed document, or its error.
 
@@ -284,7 +284,8 @@ def read_pbm_json(
     carries one, otherwise the stderr line. It never raises; output that is not the
     promised JSON yields a :attr:`PbmErrorKind.BAD_OUTPUT` error.
 
-    :param exit_code: The command's exit status; zero means success.
+    :param exit_code: The command's exit status; zero means success, and ``None`` a call
+        that never returned one, such as a timeout, which reads as a failure.
     :param stdout: The command's captured standard output, or ``None``.
     :param stderr: The command's captured standard error, or ``None``.
     :return: The parsed JSON document on success, or a :class:`PbmError` otherwise.
