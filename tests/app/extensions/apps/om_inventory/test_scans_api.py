@@ -76,7 +76,7 @@ async def _seed_observation(
         profile=profile,
         scan_id=uuid4(),
         collected_at=utc_now(),
-        facts=facts or {"pbm.storage_type": "s3"},
+        facts=facts or {"unit.mongod.service.active_state": "active"},
         digest="seed-digest",
     )
     session.add(observation)
@@ -298,7 +298,9 @@ class TestReadObservation:
         :param session: The database session the route shares.
         """
         stored = await _seed_observation(
-            session, subject_key="m-1", facts={"pbm.configured": True}
+            session,
+            subject_key="m-1",
+            facts={"unit.mongod.service.active_state": "active"},
         )
 
         response = await api.get(
@@ -308,7 +310,7 @@ class TestReadObservation:
 
         assert response.status_code == status.HTTP_200_OK
         payload = response.json()
-        assert payload["facts"] == {"pbm.configured": True}
+        assert payload["facts"] == {"unit.mongod.service.active_state": "active"}
         assert payload["collected_at"].startswith(stored.collected_at.isoformat()[:19])
 
     @pytest.mark.asyncio

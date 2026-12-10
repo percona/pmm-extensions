@@ -101,16 +101,15 @@ async def ingest_collected(
     scan_id: UUID,
     collected_at: datetime,
     systemd_units: Mapping[str, str],
-    pbm_status: str | None,
     probe_facts: Mapping[str, Any] | None = None,
 ) -> bool:
     """Parse a scan's captured host output and store it as an observation.
 
-    The seam the scan dispatch calls once it has a subject's captured output: it
-    parses the systemd and PBM output and folds in the estate payload's facts with
-    :func:`~app.extensions.apps.om_inventory.scan_facts.collect_scan_facts`, then
-    records the result through :func:`ingest_observation`, which drops anything secret
-    on the way in. The caller commits the session.
+    The seam the scan dispatch calls once it has a subject's captured output: it parses
+    the systemd output and folds in the estate payload's facts with
+    :func:`~app.extensions.apps.om_inventory.scan_facts.collect_scan_facts`, then records
+    the result through :func:`ingest_observation`, which drops anything secret on the way
+    in. The caller commits the session.
 
     :param session: The session to record through; the caller commits it.
     :param subject_kind: What ``subject_key`` names.
@@ -120,16 +119,14 @@ async def ingest_collected(
     :param scan_id: The run that produced the facts; its profile must match.
     :param collected_at: When the host collected the facts.
     :param systemd_units: Each unit's captured ``systemctl show`` output, by unit name.
-    :param pbm_status: The captured ``pbm status --out json`` output, or ``None``.
     :param probe_facts: The estate payload's facts and classes, or ``None``.
     :return: Whether the observation was applied, which is ``False`` when a newer
         result for the subject already exists.
-    :raises json.JSONDecodeError: When ``pbm_status`` is not valid JSON.
     :raises sqlalchemy.exc.DBAPIError: When the composite foreign key or a
         constraint refuses the row.
     """
     facts, classes = collect_scan_facts(
-        systemd_units=systemd_units, pbm_status=pbm_status, probe_facts=probe_facts
+        systemd_units=systemd_units, probe_facts=probe_facts
     )
     return await ingest_observation(
         session,

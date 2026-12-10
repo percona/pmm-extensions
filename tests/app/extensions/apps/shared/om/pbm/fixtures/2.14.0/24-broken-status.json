@@ -1,0 +1,1 @@
+{"backups":{"type":"S3","path":"http://psmdb-s3:9/pbm/replicaset-single","region":"us-east-1","snapshot":null,"pitrChunks":{"size":0}},"cluster":[{"rs":"replicaset-single","nodes":[{"host":"replicaset-single-node00:27017","agent":"v2.14.0","role":"P","prio_pitr":"","prio_backup":"","ok":true}]}],"pitr":{"conf":false,"run":false,"nodes":null},"running":{}}

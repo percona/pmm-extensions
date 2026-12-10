@@ -216,7 +216,7 @@ async def test_the_composite_fk_refuses_a_cross_profile_run(
 async def test_ingest_collected_parses_and_stores_scan_output(
     observation_session: AsyncSession,
 ) -> None:
-    """Parse captured systemd, PBM and payload output and store it as one document."""
+    """Parse captured systemd and payload output and store it as one document."""
     run = await _seed_run(observation_session, ScanProfile.MANAGED)
     applied = await ingest_collected(
         observation_session,
@@ -226,9 +226,6 @@ async def test_ingest_collected_parses_and_stores_scan_output(
         scan_id=run.id,
         collected_at=utc_now(),
         systemd_units={"mongod.service": "ActiveState=active\nSubState=running"},
-        pbm_status=json.dumps(
-            {"backups": {"storage": {"type": "s3"}}, "nodes": [{"h": "a"}]}
-        ),
         probe_facts={
             "facts": {"installed_version": "7.0.14"},
             "classes": {"installed_version": FactClass.PUBLIC},
@@ -239,5 +236,4 @@ async def test_ingest_collected_parses_and_stores_scan_output(
 
     stored = await _stored(observation_session, "m1")
     assert stored.facts["unit.mongod.service.active_state"] == "active"
-    assert stored.facts["pbm.storage_type"] == "s3"
     assert stored.facts["installed_version"] == "7.0.14"
