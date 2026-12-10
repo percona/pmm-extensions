@@ -190,6 +190,10 @@ class TestPbmClusterFacts:
         assert facts["pbm.cluster.storage_type"] == "s3"
         assert facts["pbm.cluster.storage_location"]["bucket"] == "b"
         assert facts["pbm.cluster.agents"][0]["host"] == "h:27017"
+        # The raw pbm status error text can quote the storage location, so the public
+        # agent fact carries only the storage-error flag, never the error strings.
+        assert "errors" not in facts["pbm.cluster.agents"][0]
+        assert facts["pbm.cluster.agents"][0]["storage_error"] is False
         assert facts["pbm.cluster.config"] == config
         assert classes["pbm.cluster.storage_location"] is FactClass.SENSITIVE
         # The config repeats the storage location for every backend, so it is admin-only too.
