@@ -1863,7 +1863,6 @@ async def _ingest_subjects(
             scan_id=scan_id,
             collected_at=collected_at,
             systemd_units=host_record.get("systemd_units") or {},
-            pbm_status=host_record.get("pbm_status"),
             probe_facts=probe_facts,
         )
         observed += 1

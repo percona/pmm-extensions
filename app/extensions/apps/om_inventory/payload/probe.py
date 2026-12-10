@@ -113,6 +113,10 @@ DEFAULT_DATA_PATH = "/var/lib/mongo"
 MAX_COMMAND_OUTPUT = 8192
 #: Bound on how long any one shell probe may take.
 COMMAND_TIMEOUT_SEC = 15
+#: The unit properties a scan reads. Restricting the read keeps a unit's ExecStart and
+#: Environment, which can carry a connection string, out of the captured output and the
+#: task log. The server's reader (scan_facts.SYSTEMD_PROPERTIES) keeps a subset of these.
+SYSTEMD_SHOW_PROPERTIES = "ActiveState,SubState,UnitFileState,LoadState"
 STATUS_OK = "ok"
 STATUS_FAILED = "failed"
 #: The ``sharding.clusterRole`` values :func:`parse_cluster_role` reports.
@@ -1288,17 +1292,18 @@ def main():
         processes, targets, matched_process_pids(processes, targets)
     )
 
-    # A scan request also carries the systemd units and PBM status it reads; the
-    # monitored sweep sends no scan_units, so this is skipped and its record unchanged.
+    # A scan request also carries the systemd units it reads; the monitored sweep sends
+    # no scan_units, so this is skipped and its record unchanged. Only the properties the
+    # server reads are requested, so a unit's ExecStart or Environment never reaches the
+    # record or the log.
     scan_units = config.get("scan_units")
     if scan_units:
         systemd_units = {}
         for unit in scan_units:
-            output = run_command(["systemctl", "show", unit])
+            output = run_command(["systemctl", "show", "-p", SYSTEMD_SHOW_PROPERTIES, unit])
             if output is not None:
                 systemd_units[unit] = output
         host_record["systemd_units"] = systemd_units
-        host_record["pbm_status"] = run_command(["pbm", "status", "--out", "json"])
 
     # An uninstall-readiness scan reports what a teardown would own and remove: the
     # owned packages here, the marker and sizes per member below.
