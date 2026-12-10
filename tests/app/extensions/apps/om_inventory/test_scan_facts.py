@@ -16,30 +16,16 @@
 """Parse scan host output into classified facts over sample command output.
 
 The parsers are pure, so they are exercised from captured text rather than a live
-host: the systemd and PBM output a scan would collect, and the classes every fact is
-given before ingestion.
+host: the systemd output a scan would collect, and the classes every fact is given
+before ingestion.
 """
-
-import json
-
-import pytest
 
 from app.extensions.apps.om_inventory.scan_facts import (
     collect_scan_facts,
     parse_systemd_show,
-    pbm_facts,
     systemd_unit_facts,
 )
 from app.extensions.apps.shared.om.classification import FactClass
-
-#: A ``pbm status --out json`` document for a configured, idle, two-agent cluster.
-_PBM_CONFIGURED = json.dumps(
-    {
-        "backups": {"storage": {"type": "s3"}},
-        "nodes": [{"host": "rs0/a:27017"}, {"host": "rs0/b:27017"}],
-        "running": {},
-    }
-)
 
 
 def test_parse_systemd_show_reads_key_value_lines() -> None:
@@ -75,66 +61,20 @@ def test_systemd_unit_facts_absent_property_is_none() -> None:
     assert facts["unit.pbm-agent.service.sub_state"] is None
 
 
-def test_pbm_facts_read_state_without_credentials() -> None:
-    """Read storage kind and counts, never the storage connection details."""
-    assert pbm_facts(_PBM_CONFIGURED) == {
-        "pbm.configured": True,
-        "pbm.storage_type": "s3",
-        "pbm.agent_count": 2,
-        "pbm.backup_running": False,
-    }
-
-
-def test_pbm_facts_unconfigured() -> None:
-    """Report an unconfigured PBM as not configured, with no storage type."""
-    facts = pbm_facts(json.dumps({"backups": {}, "nodes": []}))
-    assert facts["pbm.configured"] is False
-    assert facts["pbm.storage_type"] is None
-    assert facts["pbm.agent_count"] == 0
-
-
-def test_pbm_facts_backup_running() -> None:
-    """Read a backup in progress as running."""
-    output = json.dumps(
-        {
-            "backups": {"storage": {"type": "filesystem"}},
-            "running": {"status": "running"},
-        }
-    )
-    assert pbm_facts(output)["pbm.backup_running"] is True
-
-
-def test_pbm_facts_rejects_non_json() -> None:
-    """Raise on output that is not the JSON document the command promises."""
-    with pytest.raises(json.JSONDecodeError):
-        pbm_facts("pbm: not configured")
-
-
 def test_collect_scan_facts_classes_cover_every_fact() -> None:
-    """Collect systemd and PBM facts, classing each public so none is dropped."""
+    """Collect systemd facts, classing each public so none is dropped on ingest."""
     facts, classes = collect_scan_facts(
         systemd_units={"mongod.service": "ActiveState=active"},
-        pbm_status=_PBM_CONFIGURED,
     )
     assert facts["unit.mongod.service.active_state"] == "active"
-    assert facts["pbm.storage_type"] == "s3"
     assert set(classes) == set(facts)
     assert all(cls is FactClass.PUBLIC for cls in classes.values())
-
-
-def test_collect_scan_facts_without_pbm() -> None:
-    """Skip PBM facts when the scan did not read PBM."""
-    facts, _ = collect_scan_facts(
-        systemd_units={"mongod.service": "ActiveState=active"}, pbm_status=None
-    )
-    assert not any(key.startswith("pbm.") for key in facts)
 
 
 def test_collect_scan_facts_folds_probe_facts_and_classes() -> None:
     """Fold the estate payload's facts in, keeping each one's declared class."""
     facts, classes = collect_scan_facts(
         systemd_units={},
-        pbm_status=None,
         probe_facts={
             "facts": {"installed_version": "7.0.14", "password": "secret"},
             "classes": {

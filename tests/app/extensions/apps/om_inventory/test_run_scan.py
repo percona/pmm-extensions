@@ -184,7 +184,6 @@ def _host_result(host: str, records: dict[str, dict] | None = None) -> HostProbe
         executor_host=host,
         host_record={
             "systemd_units": {"mongod": "ActiveState=active"},
-            "pbm_status": '{"running": {}}',
         },
         records=records or {},
     )
@@ -278,7 +277,6 @@ class TestRunScan:
         assert first["profile"] is ScanProfile.MANAGED
         assert first["subject_kind"] is ObservationSubjectKind.MEMBER
         assert first["systemd_units"] == {"mongod": "ActiveState=active"}
-        assert first["pbm_status"] == '{"running": {}}'
         assert first["probe_facts"] is not None
         stored = await ProbeRunManager.get(session, id=run.id)
         assert stored.status == ProbeRunStatus.SUCCESS
