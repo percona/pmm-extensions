@@ -47,6 +47,8 @@ import base64
 import json
 import posixpath
 import shlex
+from dataclasses import dataclass
+from uuid import UUID
 
 from app.extensions.apps.om_bootstrap.releases import (
     major_minor,
@@ -56,11 +58,14 @@ from app.extensions.apps.om_bootstrap.releases import (
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
     CREATE_ADMIN_USER_STEP,
+    CREATE_PMM_AUTOMATION_USER_STEP,
     HostBootstrapState,
+    InstallMethod,
     MemberConfig,
     OperatingSystem,
     StepAction,
     StepStatus,
+    UninstallStepKind,
 )
 
 #: The step that only inspects the host, so a retry fails the same way.
@@ -78,6 +83,13 @@ KEY_FILE_PATH = "/etc/mongod.key"
 #: Fixed for the same reason as :data:`KEY_FILE_PATH`.
 CONFIG_PATH = "/etc/mongod.conf"
 
+#: Where the packaged mongod unit writes ``mongod.stdout`` and ``mongod.stderr``
+#: (its ``StandardOutput=file:`` / ``StandardError=file:``), wherever
+#: ``systemLog.path`` puts mongod's own log. Fixed for the same reason as
+#: :data:`KEY_FILE_PATH`; an uninstall removes both, see
+#: :func:`_remove_logs_step`.
+MONGOD_UNIT_LOG_DIR = "/var/log/mongodb"
+
 #: Written by ``install_package``, holding the run's id, once ``pre_check`` has
 #: proven the host had no MongoDB of its own. Every rollback step first checks
 #: that it holds its own run's id, so rolling back a host this run never
@@ -85,7 +97,15 @@ CONFIG_PATH = "/etc/mongod.conf"
 #: deletes it.
 OWNERSHIP_MARKER_PATH = "/etc/mongod.om-bootstrap"
 
-#: The packages ``percona-server-mongodb`` pulls in, as an awk regex over package
+#: The metapackage ``install_package`` installs and ``purge_package`` removes, and
+#: the single name :func:`install_manifest` reports as this run's package.
+PSMDB_PACKAGE = "percona-server-mongodb"
+
+#: The systemd unit the packaged install creates, which ``start_service`` enables
+#: and restarts and :func:`install_manifest` reports as this run's control unit.
+MONGOD_UNIT = "mongod"
+
+#: The packages :data:`PSMDB_PACKAGE` pulls in, as an awk regex over package
 #: names. apt's unused list can hold anything orphaned on the host, so rollback
 #: purges only the PSMDB packages in it.
 _PSMDB_PACKAGES_ERE = "^percona-(server-mongodb-|mongodb-mongosh$|telemetry-agent$)"
@@ -188,6 +208,10 @@ PMM_MONITORING_USER_ROLES = [
 #: creates when the run asks for one.
 ADMIN_USER_ROLES = [{"role": "root", "db": "admin"}]
 
+#: Roles PMM grants its durable automation user, which ``create_pmm_automation_user``
+#: creates on every install — the same ``root`` PMM's import flow grants ``pmm_automation``.
+PMM_AUTOMATION_USER_ROLES = [{"role": "root", "db": "admin"}]
+
 #: How long ``create_pmm_monitoring_user``'s driver waits for a primary to exist
 #: before giving up, in milliseconds.
 #:
@@ -229,6 +253,34 @@ def _psmdb_channel(mongodb_version: str) -> str:
     :return: The channel name ``percona-release setup`` expects.
     """
     return f"psmdb-{major_minor(mongodb_version).replace('.', '')}"
+
+
+@dataclass(frozen=True, slots=True)
+class InstallManifest:
+    """Carry what a packages install leaves on a host, for a later uninstall.
+
+    :param repo: The PSMDB release channel ``configure_repository`` enables, e.g.
+        ``"psmdb-80"``.
+    :param packages: The packages ``install_package`` installs.
+    :param control_unit: The systemd unit controlling mongod.
+    """
+
+    repo: str
+    packages: list[str]
+    control_unit: str
+
+
+def install_manifest(mongodb_version: str) -> InstallManifest:
+    """Return the repo, packages and control unit a packages install leaves behind.
+
+    :param mongodb_version: The version the run installs, which selects the channel.
+    :return: The manifest a later uninstall removes the install by.
+    """
+    return InstallManifest(
+        repo=_psmdb_channel(mongodb_version),
+        packages=[PSMDB_PACKAGE],
+        control_unit=MONGOD_UNIT,
+    )
 
 
 def _shell_step(body: str, *, timeout_s: int = 30) -> StepAction:
@@ -497,7 +549,7 @@ def _mongod_diagnostics(spec: BootstrapSpec) -> str:
             '  echo "mongod did not come up; its journal and log say:" >&2',
             "  if command -v journalctl >/dev/null 2>&1; then",
             (
-                "    journalctl -u mongod --no-pager -o cat"
+                f"    journalctl -u {MONGOD_UNIT} --no-pager -o cat"
                 f" -n {JOURNAL_TAIL_LINES} >&2 || true"
             ),
             "  fi",
@@ -1094,8 +1146,8 @@ class PackagesInstallStrategy:
         """
         return _shell_step(
             f"{_mongod_diagnostics(spec)}\n"
-            "systemctl enable mongod\n"
-            f"{_run_or_explain('systemctl restart mongod')}\n",
+            f"systemctl enable {MONGOD_UNIT}\n"
+            f"{_run_or_explain(f'systemctl restart {MONGOD_UNIT}')}\n",
             timeout_s=60,
         )
 
@@ -1145,6 +1197,7 @@ class PackagesInstallStrategy:
         if spec.create_admin_user:
             steps.append(CREATE_ADMIN_USER_STEP)
         steps.append("create_pmm_monitoring_user")
+        steps.append(CREATE_PMM_AUTOMATION_USER_STEP)
         return steps
 
     def build_run_step(
@@ -1162,8 +1215,8 @@ class PackagesInstallStrategy:
             own docstring for why index 0 is where this action actually runs.
         :param spec: The run's bootstrap spec.
         :param params: ``{"username": ..., "password": ...}`` for
-            ``create_admin_user`` and ``create_pmm_monitoring_user``; ignored by
-            ``rs_initiate``.
+            ``create_admin_user``, ``create_pmm_monitoring_user`` and
+            ``create_pmm_automation_user``; ignored by ``rs_initiate``.
         :return: What the execution layer needs to run this step.
         :raises ValueError: If ``step_name`` is not one of :meth:`plan_run_steps`'
             names, or a user-creating step is built without both ``params`` entries.
@@ -1175,6 +1228,10 @@ class PackagesInstallStrategy:
         if step_name == "create_pmm_monitoring_user":
             return self._create_user(
                 step_name, hosts, spec, params, PMM_MONITORING_USER_ROLES
+            )
+        if step_name == CREATE_PMM_AUTOMATION_USER_STEP:
+            return self._create_user(
+                step_name, hosts, spec, params, PMM_AUTOMATION_USER_ROLES
             )
         raise ValueError(
             f"{step_name!r} is not a PackagesInstallStrategy run step; "
@@ -1229,7 +1286,7 @@ class PackagesInstallStrategy:
         params: dict[str, str] | None,
         roles: list[dict[str, str]],
     ) -> StepAction:
-        """Create one MongoDB user in ``admin``: the customer's administrator or PMM's monitoring user.
+        """Create one MongoDB user in ``admin`` — the administrator, PMM's monitoring user, or PMM's automation user.
 
         Created once for the whole set — MongoDB replicates ``admin.system.users``
         to every other member automatically, so this never needs to run per host.
@@ -1359,7 +1416,7 @@ class PackagesInstallStrategy:
         """
         config = _mongod_config(spec, host, with_auth=True)
         command = (
-            f"cat > {CONFIG_PATH} <<'MONGOD_CONF' && systemctl restart mongod "
+            f"cat > {CONFIG_PATH} <<'MONGOD_CONF' && systemctl restart {MONGOD_UNIT} "
             f"&& {_wait_for_mongod_command(spec.port)}\n{config}MONGOD_CONF\n"
         )
         return _shell_step(
@@ -1468,7 +1525,7 @@ class PackagesInstallStrategy:
         :return: The step action.
         """
         return _owned_step(
-            "systemctl disable --now mongod || true", run_id, timeout_s=60
+            f"systemctl disable --now {MONGOD_UNIT} || true", run_id, timeout_s=60
         )
 
     def _rollback_remove_config(self, spec: BootstrapSpec, run_id: str) -> StepAction:  # noqa: ARG002
@@ -1516,7 +1573,7 @@ class PackagesInstallStrategy:
                 [
                     # First, so a purge stuck past its timeout cannot keep it.
                     f"rm -rf {APT_DOWNLOAD_PATH}",
-                    "apt-get remove -y --purge percona-server-mongodb || true",
+                    f"apt-get remove -y --purge {PSMDB_PACKAGE} || true",
                     (
                         "unused=$(apt-get -s autoremove 2>/dev/null"
                         f" | awk -v re={shlex.quote(_PSMDB_PACKAGES_ERE)}"
@@ -1528,16 +1585,189 @@ class PackagesInstallStrategy:
         else:
             remove = (
                 "dnf remove -y --setopt=clean_requirements_on_remove=True "
-                "percona-server-mongodb || true"
+                f"{PSMDB_PACKAGE} || true"
             )
         return _owned_step(remove, run_id, timeout_s=120)
 
     def _rollback_remove_data(self, spec: BootstrapSpec, run_id: str) -> StepAction:
-        """Remove the data directory, then the ownership marker, as the last step.
+        """Remove the data directory path-safely, then the ownership marker last.
+
+        Resolve the data path on the host and refuse a symlink, the filesystem root
+        or a mount point before removing it, so a swapped or misconfigured path
+        cannot delete an unrelated tree. The marker is removed after the data path,
+        so a retried rollback still runs.
 
         :param spec: The host's bootstrap spec; only its data path is read.
         :param run_id: The run the rollback belongs to.
         :return: The step action.
         """
-        body = f"rm -rf {shlex.quote(spec.data_path)}\nrm -f {OWNERSHIP_MARKER_PATH}"
+        data_path = shlex.quote(spec.data_path)
+        body = (
+            f"d={data_path}\n"
+            'if [ -L "$d" ]; then echo "refusing to remove symlinked data path $d" >&2; exit 1; fi\n'
+            'if [ -e "$d" ]; then\n'
+            '  real=$(realpath -- "$d") || { echo "cannot resolve data path $d" >&2; exit 1; }\n'
+            '  [ "$real" != / ] || { echo "refusing to remove the filesystem root" >&2; exit 1; }\n'
+            '  if mountpoint -q -- "$real"; then echo "refusing to remove mount point $real" >&2; exit 1; fi\n'
+            '  rm -rf -- "$real"\n'
+            "fi\n"
+            f"rm -f {OWNERSHIP_MARKER_PATH}"
+        )
         return _owned_step(body, run_id, timeout_s=60)
+
+
+#: The rollback builders ``UNINSTALL_REMOVE`` composes, in order; the data
+#: directory and the ownership marker are removed last.
+_UNINSTALL_REMOVE_STEPS = (
+    "remove_config",
+    "remove_keyfile",
+    "purge_package",
+    "remove_data",
+)
+
+
+def _teardown_spec(
+    owner_run_id: UUID, os_: OperatingSystem, data_path: str
+) -> BootstrapSpec:
+    """Build the minimal spec the rollback builders read for a teardown.
+
+    Only ``run_id`` (the install run that planted the host's ownership marker),
+    ``os`` (its package manager) and ``data_path`` are read by the rollback
+    builders; the remaining fields are install-only and carry benign placeholders.
+
+    :param owner_run_id: The install run whose ownership marker the teardown is
+        scoped to, not the uninstall operation's own run.
+    :param os_: The host's OS.
+    :param data_path: Where mongod stored its data.
+    :return: A spec the rollback builders accept.
+    """
+    return BootstrapSpec(
+        install_method=InstallMethod.PACKAGES,
+        os=os_,
+        mongodb_version="",
+        replica_set_name="",
+        run_id=owner_run_id,
+        data_path=data_path,
+        log_path="",
+        port=0,
+        bind_ip="",
+        hosts=[],
+    )
+
+
+def _shell_body(action: StepAction) -> str:
+    """Return the shell body of a ``["sh", "-c", body]`` rollback action.
+
+    :param action: A rollback builder's action, always shell-wrapped.
+    :return: Its shell body.
+    :raises ValueError: When the action is not shell-wrapped.
+    """
+    match action.command:
+        case ["sh", "-c", str(body)]:
+            return body
+        case _:
+            raise ValueError("expected a shell-wrapped rollback action")
+
+
+def _uninstall_marker_preflight(owner_run_id: str) -> str:
+    """Return the preflight an uninstall host action runs before any removal.
+
+    The reused install rollback steps skip a host whose ownership marker does not
+    hold their run's id, so a sealed removal plan dispatched against a host that now
+    holds a different install would no-op to success and let the operation tombstone
+    a cluster still running there. This preflight keeps an absent marker a resume-safe
+    success - the removal already ran, or nothing was ever installed - but turns a
+    present-but-mismatched marker into a failure, so a reused host is refused rather
+    than reported removed.
+
+    :param owner_run_id: The install run whose marker the teardown is scoped to.
+    :return: A shell snippet that exits ``0`` when the marker is absent, exits
+        non-zero when it holds another run's id, and falls through when it matches.
+    """
+    quoted = shlex.quote(owner_run_id)
+    return (
+        f"marker=$(cat {OWNERSHIP_MARKER_PATH} 2>/dev/null || true)\n"
+        '[ -n "$marker" ] || exit 0\n'
+        f'[ "$marker" = {quoted} ] || {{ echo "ownership marker holds $marker,'
+        f' not {quoted}; refusing to remove a reused host" >&2; exit 1; }}\n'
+    )
+
+
+def _remove_logs_step(log_path: str | None, run_id: str) -> StepAction:
+    """Build the step that removes mongod's log files, behind the ownership marker.
+
+    ``purge_package`` leaves them: the package manager does not own files mongod
+    wrote at run time. The step removes mongod's own log, the rotated copies mongod
+    renames beside it (``<log>.<timestamp>``), and the ``mongod.stdout`` and
+    ``mongod.stderr`` the packaged unit writes in :data:`MONGOD_UNIT_LOG_DIR`. It
+    then removes each directory it cleared if that left it empty, which is the
+    directory ``configure_mongod`` created for the log; a directory still holding
+    anything else stays.
+
+    Only named files are removed, never a directory's contents, so a ``log_path``
+    that is wrong costs at most the files named after it.
+
+    :param log_path: Where mongod wrote its log, or ``None`` when the plan does not
+        carry it; the unit's own files are removed regardless.
+    :param run_id: The install run whose ownership marker the removal is scoped to.
+    :return: The step action.
+    """
+    directories = [MONGOD_UNIT_LOG_DIR]
+    lines = []
+    if log_path:
+        quoted_log = shlex.quote(log_path)
+        lines.append(f"rm -f -- {quoted_log} {quoted_log}.*")
+        directories.append(posixpath.dirname(log_path))
+    for directory in dict.fromkeys(directories):
+        quoted_dir = shlex.quote(directory)
+        lines.append(f"rm -f -- {quoted_dir}/mongod.stdout {quoted_dir}/mongod.stderr")
+        lines.append(f"rmdir -- {quoted_dir} 2>/dev/null || true")
+    return _owned_step("\n".join(lines), run_id)
+
+
+def build_uninstall_action(
+    step_kind: UninstallStepKind,
+    *,
+    owner_run_id: UUID,
+    os_: OperatingSystem,
+    data_path: str,
+    log_path: str | None = None,
+) -> StepAction:
+    """Build one uninstall host action by reusing the install rollback builders.
+
+    ``UNINSTALL_STOP`` is the ``stop_service`` rollback step. ``UNINSTALL_REMOVE``
+    composes the config, keyFile, package, log and data removals into one action, the
+    data directory and the ownership marker removed last, so the whole teardown
+    is one dispatch under one executor token and stays idempotent because each
+    reused builder guards on the ownership marker.
+
+    Both actions open with :func:`_uninstall_marker_preflight`, which fails the step
+    on a host whose marker now holds a different install rather than skipping it to
+    success the way the reused builders do on their own.
+
+    :param step_kind: Which coarse teardown step to build.
+    :param owner_run_id: The install run whose ownership marker the teardown is
+        scoped to.
+    :param os_: The host's OS, for the package manager the removal uses.
+    :param data_path: Where mongod stored its data.
+    :param log_path: Where mongod wrote its log, or ``None`` for a plan sealed
+        without it, which still has the unit's own log files removed.
+    :return: The host action.
+    :raises ValueError: When ``os_`` is not a supported OS.
+    """
+    strategy = PackagesInstallStrategy()
+    spec = _teardown_spec(owner_run_id, os_, data_path)
+    preflight = _uninstall_marker_preflight(str(owner_run_id))
+    if step_kind is UninstallStepKind.UNINSTALL_STOP:
+        action = strategy.build_rollback_step("stop_service", "", spec)
+        return _shell_step(preflight + _shell_body(action), timeout_s=action.timeout_s)
+    actions: list[StepAction] = []
+    for name in _UNINSTALL_REMOVE_STEPS:
+        if name == "remove_data":
+            # Before the data removal, which takes the ownership marker with it.
+            actions.append(_remove_logs_step(log_path, str(owner_run_id)))
+        actions.append(strategy.build_rollback_step(name, "", spec))
+    return _shell_step(
+        preflight + "\n".join(_shell_body(action) for action in actions),
+        timeout_s=sum(action.timeout_s for action in actions),
+    )

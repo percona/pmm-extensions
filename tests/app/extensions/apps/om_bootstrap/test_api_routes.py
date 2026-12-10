@@ -28,7 +28,7 @@ mutating routes is asserted by inspection instead
 
 from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import aiohttp
 import pytest
@@ -38,26 +38,36 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.api.deps import minimum_role_for
 from app.core.auth.models import UserRole
 from app.core.auth.providers.casdoor.models import CasdoorUser
+from app.core.exceptions import HTTPGoneException, HTTPNotFoundException
 from app.extensions.apps.om_bootstrap.api_routes import (
     _spec_for,
     cancel_run,
     dispatch_finalize_step,
+    dispatch_operation_host_step,
     dispatch_rollback_step,
     dispatch_run_run_step,
     dispatch_run_step,
     finish_run,
+    HostStepStatus,
+    observe_operation_host_step,
     trigger_run,
 )
 from app.extensions.apps.om_bootstrap.crud import BootstrapRunManager
 from app.extensions.apps.om_bootstrap.models import BootstrapRun, BootstrapRunStatus
 from app.extensions.apps.om_bootstrap.persistence import dump_host_states
 from app.extensions.apps.om_bootstrap.releases import SUPPORTED_OPERATING_SYSTEMS
+from app.extensions.apps.om_bootstrap.strategies.packages import build_uninstall_action
 from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
+    OperatingSystem,
     StepRecord,
     StepStatus,
+    UninstallStepKind,
 )
+from app.extensions.apps.shared.om.dispatch import HostStepDispatch
+from app.extensions.apps.shared.om.step_contract import AgentElevation, StepResultKind
 from app.extensions.deps import get_session
+from app.tasks.task_status import TaskHistoryStatusEnum
 from tests.app.extensions.apps.om_bootstrap.conftest import api_client, BASE
 from tests.app.extensions.apps.om_bootstrap.factories import BootstrapRunFactory
 
@@ -116,6 +126,14 @@ class TestAdminGateIsRegistered:
     def test_cancel_run_requires_admin(self) -> None:
         """Gate aborting a live deployment as privileged as starting one."""
         assert minimum_role_for_endpoint(cancel_run) == UserRole.ADMIN
+
+    def test_dispatch_operation_host_step_requires_admin(self) -> None:
+        """Gate an operation host step as admin-only, since it is root execution."""
+        assert minimum_role_for_endpoint(dispatch_operation_host_step) == UserRole.ADMIN
+
+    def test_observe_operation_host_step_registers_the_admin_role(self) -> None:
+        """Register the same admin role on the read; safe methods leave it inert."""
+        assert minimum_role_for_endpoint(observe_operation_host_step) == UserRole.ADMIN
 
 
 def minimum_role_for_endpoint(endpoint: object) -> UserRole:
@@ -177,6 +195,37 @@ class TestTriggerRun:
                 if step["name"] != "pre_check"
             )
 
+    def test_reports_the_install_manifest(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Carry the repo, packages and control unit a packages install leaves behind."""
+        client = api_client(regular_user, session, _fake_tasks_api())
+        response = client.post(
+            f"{BASE}/runs",
+            json={
+                "hosts": ["node00"],
+                "install_method": "packages",
+                "os": "ubuntu",
+                "mongodb_version": "8.0",
+                "replica_set_name": "rs-test",
+                "data_path": "/var/lib/mongo",
+                "log_path": "/var/log/mongodb/mongod.log",
+                "port": 27017,
+                "bind_ip": "0.0.0.0",
+            },
+        )
+
+        assert response.status_code == status.HTTP_201_CREATED
+        body = response.json()
+        assert body["repo"] == "psmdb-80"
+        assert body["packages"] == ["percona-server-mongodb"]
+        assert body["control_unit"] == "mongod"
+
+        reread = client.get(f"{BASE}/runs/{body['id']}")
+        assert reread.json()["repo"] == "psmdb-80"
+        assert reread.json()["packages"] == ["percona-server-mongodb"]
+        assert reread.json()["control_unit"] == "mongod"
+
     def test_accepts_per_host_member_configs(
         self, regular_user: CasdoorUser, session: AsyncSession
     ) -> None:
@@ -226,10 +275,22 @@ class TestTriggerRun:
     @pytest.mark.parametrize(
         ("extra", "expected"),
         [
-            ({}, ["rs_initiate", "create_pmm_monitoring_user"]),
+            (
+                {},
+                [
+                    "rs_initiate",
+                    "create_pmm_monitoring_user",
+                    "create_pmm_automation_user",
+                ],
+            ),
             (
                 {"create_admin_user": True},
-                ["rs_initiate", "create_admin_user", "create_pmm_monitoring_user"],
+                [
+                    "rs_initiate",
+                    "create_admin_user",
+                    "create_pmm_monitoring_user",
+                    "create_pmm_automation_user",
+                ],
             ),
         ],
     )
@@ -1651,3 +1712,244 @@ class TestCancelRun:
         )
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+_OWNER_RUN_ID = UUID("22222222-2222-2222-2222-222222222222")
+
+
+def _host_step_body(
+    *,
+    step_kind: UninstallStepKind,
+    measured: AgentElevation,
+    data_path: str = "/var/lib/mongo",
+    log_path: str | None = None,
+) -> dict:
+    """Build a realistic host-step request body.
+
+    :param step_kind: The coarse teardown step to request.
+    :param measured: The host's measured elevation.
+    :param data_path: Where mongod stored its data.
+    :param log_path: Where mongod wrote its log, omitted from the plan when ``None``.
+    :return: The JSON body.
+    """
+    params = {
+        "owner_run_id": str(_OWNER_RUN_ID),
+        "os": OperatingSystem.UBUNTU.value,
+        "data_path": data_path,
+    }
+    if log_path is not None:
+        params["log_path"] = log_path
+    return {
+        "run_id": str(uuid4()),
+        "kind": "uninstall",
+        "idempotency_key": "op/run/remove/1",
+        "epoch": 3,
+        "catalogue_version": 1,
+        "node_id": "node-1",
+        "step_kind": step_kind.value,
+        "target": "node00",
+        "params": params,
+        "measured": measured.value,
+    }
+
+
+class TestDispatchOperationHostStep:
+    """Assert the host-step route gates privilege and wires the dispatch."""
+
+    def test_an_insufficient_elevation_is_refused_without_a_submission(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Refuse a root step on a host that cannot elevate, submitting nothing."""
+        response = api_client(regular_user, session, _fake_tasks_api()).post(
+            f"{BASE}/host-steps",
+            json=_host_step_body(
+                step_kind=UninstallStepKind.UNINSTALL_REMOVE,
+                measured=AgentElevation.NONE,
+            ),
+        )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        payload = response.json()
+        assert payload["submission_id"] is None
+        assert payload["refusal"]["kind"] == StepResultKind.BLOCKED.value
+
+    def test_an_accepted_step_returns_its_submission(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Return the submission the dispatch accepted when the host can elevate."""
+        dispatched = AsyncMock(
+            return_value=HostStepDispatch(submission_id="sub-9", refusal=None)
+        )
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.dispatch_host_step", dispatched
+        ):
+            response = api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/host-steps",
+                json=_host_step_body(
+                    step_kind=UninstallStepKind.UNINSTALL_STOP,
+                    measured=AgentElevation.SUDO_ALL,
+                ),
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.json()["submission_id"] == "sub-9"
+        dispatched.assert_awaited_once()
+
+    def test_the_dispatch_carries_the_reused_argv_and_destroy_intent(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Pass the rollback-built argv and a destroy-intent stop to the dispatch."""
+        dispatched = AsyncMock(
+            return_value=HostStepDispatch(submission_id="sub-9", refusal=None)
+        )
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.dispatch_host_step", dispatched
+        ):
+            api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/host-steps",
+                json=_host_step_body(
+                    step_kind=UninstallStepKind.UNINSTALL_STOP,
+                    measured=AgentElevation.ROOT,
+                ),
+            )
+
+        host_request = dispatched.await_args.args[2]
+        assert host_request.contract.destroy_intent is True
+        assert (
+            host_request.argv
+            == build_uninstall_action(
+                UninstallStepKind.UNINSTALL_STOP,
+                owner_run_id=_OWNER_RUN_ID,
+                os_=OperatingSystem.UBUNTU,
+                data_path="/var/lib/mongo",
+            ).command
+        )
+        assert dispatched.await_args.kwargs["measured"] is AgentElevation.ROOT
+        assert dispatched.await_args.kwargs["node_id"] == "node-1"
+
+    def test_the_sealed_log_path_reaches_the_removal(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Build the remove argv from the log path the operation sealed."""
+        dispatched = AsyncMock(
+            return_value=HostStepDispatch(submission_id="sub-9", refusal=None)
+        )
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.dispatch_host_step", dispatched
+        ):
+            api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/host-steps",
+                json=_host_step_body(
+                    step_kind=UninstallStepKind.UNINSTALL_REMOVE,
+                    measured=AgentElevation.ROOT,
+                    log_path="/srv/logs/mongod.log",
+                ),
+            )
+
+        host_request = dispatched.await_args.args[2]
+        assert (
+            host_request.argv
+            == build_uninstall_action(
+                UninstallStepKind.UNINSTALL_REMOVE,
+                owner_run_id=_OWNER_RUN_ID,
+                os_=OperatingSystem.UBUNTU,
+                data_path="/var/lib/mongo",
+                log_path="/srv/logs/mongod.log",
+            ).command
+        )
+        assert "/srv/logs/mongod.log" in host_request.argv[2]
+        assert host_request.params["log_path"] == "/srv/logs/mongod.log"
+
+
+def _observing_tasks_api(
+    *,
+    status: str | None = None,
+    failure_reason: str | None = None,
+    error: Exception | None = None,
+) -> MagicMock:
+    """Build a Tasks API stand-in whose history read returns a status or raises.
+
+    :param status: The history status to answer with.
+    :param failure_reason: The failure reason to answer with.
+    :param error: An exception the history read raises instead.
+    :return: The client.
+    """
+    client = _fake_tasks_api()
+    if error is not None:
+        client.get = AsyncMock(side_effect=error)
+    else:
+        client.get = AsyncMock(
+            return_value={"status": status, "failure_reason": failure_reason}
+        )
+    return client
+
+
+_OBSERVED_SUBMISSION_ID = "55"
+
+
+class TestObserveOperationHostStep:
+    """Assert the read route maps each observed outcome onto a typed status."""
+
+    def _observe(
+        self, regular_user: CasdoorUser, session: AsyncSession, tasks_api: MagicMock
+    ) -> dict:
+        """Read one submission through the route and return its JSON body."""
+        response = api_client(regular_user, session, tasks_api).get(
+            f"{BASE}/host-steps/{_OBSERVED_SUBMISSION_ID}"
+        )
+        assert response.status_code == status.HTTP_200_OK
+        return response.json()
+
+    def test_a_running_step_reads_in_flight(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Report a still-running step as in flight, with no detail."""
+        body = self._observe(
+            regular_user,
+            session,
+            _observing_tasks_api(status=TaskHistoryStatusEnum.RUNNING.value),
+        )
+
+        assert body["status"] == HostStepStatus.IN_FLIGHT.value
+        assert body["detail"] is None
+        assert body["task_history_id"] == int(_OBSERVED_SUBMISSION_ID)
+
+    def test_a_succeeded_step_reads_ok(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Report a succeeded step as ok."""
+        body = self._observe(
+            regular_user,
+            session,
+            _observing_tasks_api(status=TaskHistoryStatusEnum.SUCCESS.value),
+        )
+
+        assert body["status"] == HostStepStatus.OK.value
+
+    def test_a_failed_step_reads_failed_with_its_reason(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Report a failed step as failed, carrying the Tasks service's reason."""
+        body = self._observe(
+            regular_user,
+            session,
+            _observing_tasks_api(
+                status=TaskHistoryStatusEnum.FAILED.value,
+                failure_reason="dnf could not reach the repo",
+            ),
+        )
+
+        assert body["status"] == HostStepStatus.FAILED.value
+        assert body["detail"] == "dnf could not reach the repo"
+
+    @pytest.mark.parametrize(
+        "error", [HTTPNotFoundException(detail="x"), HTTPGoneException(detail="x")]
+    )
+    def test_a_vanished_history_reads_gone(
+        self, regular_user: CasdoorUser, session: AsyncSession, error: Exception
+    ) -> None:
+        """Report a vanished task history as gone."""
+        body = self._observe(regular_user, session, _observing_tasks_api(error=error))
+
+        assert body["status"] == HostStepStatus.GONE.value
+        assert body["detail"] is not None

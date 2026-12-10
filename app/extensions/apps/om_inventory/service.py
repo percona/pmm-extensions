@@ -33,7 +33,7 @@ live until there is a second caller to justify one.
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager, AsyncExitStack
 from dataclasses import dataclass
 from dataclasses import field as dc_field
@@ -57,8 +57,10 @@ from app.extensions.apps.om_inventory.crud import (
     conflict_detail,
     conflicting_run,
     fail_running_run,
+    get_service,
     ProbeRunManager,
     prune_runs,
+    prune_services,
     RUN_LEASE,
     skip_running_run,
     touch_run,
@@ -77,6 +79,7 @@ from app.extensions.apps.om_inventory.enumeration import (
     list_inventory_nodes,
 )
 from app.extensions.apps.om_inventory.inventory import (
+    DEFAULT_MONGODB_PORT,
     InventoryService,
     list_mongodb_services,
 )
@@ -84,18 +87,28 @@ from app.extensions.apps.om_inventory.mapping import (
     ExecutorState,
     get_executor_states,
     map_services,
+    MappedService,
     usable_executor_hosts,
 )
 from app.extensions.apps.om_inventory.models import (
     NodeResolution,
+    OmService,
     ProbeRun,
     ProbeRunStatus,
     ScanFailure,
+    ScanProfile,
+    ScanSubject,
 )
+from app.extensions.apps.om_inventory.observations import ingest_collected
 from app.extensions.apps.om_inventory.payload.probe import (
     CLUSTER_ROLE_CONFIGSVR,
     STATUS_FAILED,
 )
+from app.extensions.apps.shared.om.capability import (
+    capability_facts,
+    elevation_runs_anything,
+)
+from app.extensions.apps.shared.om.classification import FactClass
 from app.extensions.config import extensions_settings
 from app.extensions.db import get_async_session_maker
 from app.inventory.config import inventory_settings
@@ -108,6 +121,21 @@ SWITCHED_OFF_DETAIL = "Operations Inventory is switched off"
 
 AUTO_SCAN_OFF_DETAIL = "Automatic scans are off"
 """Why a scheduled sweep was skipped while ``AUTO_SCAN`` is off."""
+
+SCAN_SYSTEMD_UNITS: tuple[str, ...] = ("mongod", "pbm-agent")
+"""The systemd units a scan reads with ``systemctl show`` on each member's host."""
+
+CAPABILITY_SCAN_PROFILES: frozenset[ScanProfile] = frozenset(
+    {
+        ScanProfile.IMPORT_CHECK,
+        ScanProfile.INSTALL_CHECK,
+        ScanProfile.MANAGED,
+        ScanProfile.UNINSTALL_CHECK,
+    }
+)
+"""The scan profiles that run the agent capability probe: the import and install gates
+read it, the managed sweep surfaces it in the nodes view, and uninstall readiness gates
+on it."""
 
 HEARTBEAT_INTERVAL = RUN_LEASE / 4
 """How often a sweep writes its run to show it is alive."""
@@ -770,6 +798,7 @@ async def sweep(
                 executor_hosts=_probeable_hosts_per_executor(hosts),
                 on_host_done=progress.host_done,
                 run_id=run_id,
+                collect_capability=True,
             )
 
     outcome = SweepOutcome(total=len(mapped), hosts=hosts, dispatched=set(host_results))
@@ -777,9 +806,11 @@ async def sweep(
     # from whichever of its services happened to report.
     for executor_host, result in host_results.items():
         if result.host_record is not None:
-            outcome.host_documents[executor_host] = build_document(
-                result.host_record, HOST_FIELDS, observed_at
-            )
+            # The agent's elevation rides the estate document so the nodes view reads it
+            # like os/kernel, keyed the same way the observation scans flatten it.
+            document = build_document(result.host_record, HOST_FIELDS, observed_at)
+            document.update(_flatten_record(_agent_facts(result.host_record)))
+            outcome.host_documents[executor_host] = document
 
     # ...and one error per host that did not, keyed by node id because that is what
     # both the estate row and the receipt are keyed by. The dispatch already knows why
@@ -1103,6 +1134,10 @@ async def persist_estate(outcome: SweepOutcome, run_id: UUID) -> None:
     its failure history stays where it was — which is what keeps "unreachable for
     three days" from resetting to "unreachable since the last sweep".
 
+    A service the sweep no longer enumerates on a swept host, because PMM has retired it,
+    is removed so the estate does not keep it forever; the removal is scoped to the hosts
+    this sweep covered, so a scoped refresh never drops another host's services.
+
     :param outcome: What the sweep produced.
     :param run_id: The run being recorded.
     """
@@ -1150,6 +1185,15 @@ async def persist_estate(outcome: SweepOutcome, run_id: UUID) -> None:
                 run_id=run_id,
                 attempted=service_id in outcome.attempted,
             )
+        await prune_services(
+            session,
+            node_ids=[host.node_id for host in outcome.hosts],
+            keep_service_ids={
+                service.external_id
+                for service, _ in outcome.seen
+                if service.external_id
+            },
+        )
         await session.commit()
 
 
@@ -1418,5 +1462,532 @@ async def run_probe(
         outcome.total,
         outcome.resolved,
         outcome.answered,
+    )
+    return run_id
+
+
+async def _finish_scan(
+    session: AsyncSession,
+    run_id: UUID,
+    status: ProbeRunStatus,
+    *,
+    services_total: int = 0,
+    services_answered: int = 0,
+) -> None:
+    """Record a scan run's terminal status and service counts, unless already final.
+
+    :param session: The database session.
+    :param run_id: The run to finish.
+    :param status: The terminal status to write.
+    :param services_total: Subjects this scan asked for that carried a service id.
+    :param services_answered: ...of which returned a usable service record.
+    """
+    await ProbeRunManager.update_running(
+        session,
+        run_id,
+        {
+            "status": status,
+            "finished_at": utc_now(),
+            "services_total": services_total,
+            "services_answered": services_answered,
+        },
+    )
+
+
+def _scan_terminal_status(observed: int, total: int) -> ProbeRunStatus:
+    """Pick a scan's terminal status from how many subjects it observed.
+
+    :param observed: Subjects whose facts were collected and stored.
+    :param total: Subjects the scan was asked to collect.
+    :return: ``FAILED`` when none were observed, including a scan with no subjects,
+        ``SUCCESS`` when every subject was, and ``PARTIAL`` when some were.
+    """
+    if observed == 0:
+        return ProbeRunStatus.FAILED
+    if observed == total:
+        return ProbeRunStatus.SUCCESS
+    return ProbeRunStatus.PARTIAL
+
+
+#: The probe-record fields a scan keeps as public facts: OS and kernel identity,
+#: process liveness, the installed binary, MongoDB topology, version and state, and
+#: the config file's own non-secret facts - its path, the TLS mode and the keyFile
+#: path (the path alone, never the keyFile's secret contents). The ``uninstall_check``
+#: entries are the credential-free removal-readiness facts :func:`_uninstall_check_facts`
+#: derives, not raw record leaves - marker presence and its sealed-match run id, host
+#: reachability, the owned-package set, the config and binary fingerprints, and the
+#: agent's measured elevation (``agent.elevation``) with the ``can_elevate`` the teardown
+#: gates on. Every other field a record carries is left unclassified so
+#: ``ingestible_facts`` drops it
+#: fail-closed - a process ``argv`` (credentials), ``database.raw`` (the raw command
+#: output), the database error detail, the host name, and the repository facts.
+PROBE_FACT_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "system.os_name",
+        "system.os_id",
+        "system.os_version_id",
+        "system.kernel",
+        "system.arch",
+        "process.running",
+        "process.program",
+        "process.pid",
+        "process.uptime_sec",
+        "repo.reachable",
+        "install_readiness.package_manager",
+        "install_readiness.package_manager_present",
+        "install_readiness.data_dir_free_bytes",
+        "install_readiness.no_mongod",
+        "binary_version",
+        "database.db_version",
+        "database.git_version",
+        "database.vendor",
+        "database.storage_engine",
+        "database.is_writable_primary",
+        "database.is_arbiter",
+        "database.set_name",
+        "database.state",
+        "database.config_sha256",
+        "database.config_file",
+        "database.tls_mode",
+        "database.keyfile_path",
+        "uninstall_check.marker_present",
+        "uninstall_check.marker_run_id",
+        "uninstall_check.host_reachable",
+        "uninstall_check.owned_packages",
+        "uninstall_check.config_sha256",
+        "uninstall_check.binary_version",
+        "uninstall_check.can_elevate",
+        "import.replset_name",
+        "import.replset_config",
+        "import.is_arbiter",
+        "import.automation_verified",
+        "agent.elevation",
+        "agent.user",
+    }
+)
+
+
+def _scan_target(subject: ScanSubject, service: OmService | None) -> MappedService:
+    """Build the probe target for one subject from its host and known port.
+
+    The subject carries the identity a managed scan needs on its own — the host to
+    reach and the service id the record is keyed by — so the cached ``service`` is
+    only an enrichment, and a subject with none is still a target. The port is taken
+    from the subject first, then the cached service, then the MongoDB default, so a
+    member the monitored sweep has not yet recorded is still probed on its own port.
+    The probe is dispatched to the subject's ``host`` and connects to its
+    ``connect_host`` when it carries one, otherwise to ``host``.
+
+    :param subject: The subject to probe, carrying the dispatch host, an optional
+        connect host that overrides it for the MongoDB connection, the key its
+        observation lands under, and the port when pmm-managed sent one.
+    :param service: The cached service for the subject, or ``None`` when the monitored
+        sweep has not recorded it; it supplies a name and a port fallback only.
+    :return: The subject's service paired with its host, as the probe dispatches one.
+    """
+    cached_port = service.port if service is not None else None
+    cached_name = service.name if service is not None else None
+    inventory_service = InventoryService(
+        service_id=None,
+        external_id=subject.service_id,
+        name=cached_name or subject.subject_key,
+        port=subject.port or cached_port or DEFAULT_MONGODB_PORT,
+        node_name=None,
+        node_address=subject.connect_host or subject.host,
+    )
+    return MappedService(inventory_service, subject.host, NodeResolution.ADDRESS)
+
+
+def _flatten_record(record: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Flatten a probe record's nested facts to a flat ``dotted.name`` map.
+
+    :param record: The parsed probe record, or a sub-document of it.
+    :param prefix: The dotted path of the sub-document being flattened.
+    :return: Every leaf value keyed by its dotted path.
+    """
+    flat: dict[str, Any] = {}
+    for key, value in record.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            flat.update(_flatten_record(value, f"{name}."))
+        else:
+            flat[name] = value
+    return flat
+
+
+def _probe_facts_from_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Classify a subject's probe record into the facts and classes a scan folds in.
+
+    Every leaf is carried as a fact; only the fields in :data:`PROBE_FACT_ALLOWLIST`
+    are classified :attr:`FactClass.PUBLIC`, so every other field is dropped
+    fail-closed when the observation is ingested.
+
+    :param record: The subject's parsed probe record.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
+    """
+    facts = _flatten_record(record)
+    classes = {name: FactClass.PUBLIC for name in facts if name in PROBE_FACT_ALLOWLIST}
+    return {"facts": facts, "classes": classes}
+
+
+def _install_readiness_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
+    """Classify an install node's readiness facts from the host's own probe record.
+
+    An install node has no service, so its readiness is the host-level OS, repository,
+    package-manager, free-space and process facts the payload collects for every host,
+    not a service record's replica-set and database facts. Two booleans are derived so
+    the consumer gates on a ready-or-not fact rather than reconstructing the polarity:
+    ``package_manager_present`` and ``no_mongod``. The agent's measured elevation is
+    folded in under ``agent`` so the install gate reads whether each node's agent can
+    become root to install and manage mongod.
+
+    :param host_record: The host's own parsed probe record, carrying the capability report.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
+    """
+    install_readiness = dict(host_record.get("install_readiness") or {})
+    process = host_record.get("process") or {}
+    install_readiness["package_manager_present"] = (
+        install_readiness.get("package_manager") is not None
+    )
+    install_readiness["no_mongod"] = not process.get("running")
+    readiness = {
+        "system": host_record.get("system") or {},
+        "repo": host_record.get("repo") or {},
+        "install_readiness": install_readiness,
+        "process": process,
+        **_agent_facts(host_record),
+    }
+    return _probe_facts_from_record(readiness)
+
+
+def _agent_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
+    """Project the agent's elevation and username from the host's capability report.
+
+    The capability probe is host-wide, so the import, managed and uninstall scans all
+    read the agent's elevation (and its username, when the probe reported a valid one)
+    from the host record. A host whose probe did not run carries no report, and the
+    agent facts are omitted so elevation reads as unmeasured rather than as a value.
+
+    :param host_record: The host's own probe record, carrying the capability report.
+    :return: ``{"agent": {...}}`` with the elevation and any username, or ``{}`` when no
+        capability report was collected.
+    """
+    capability_report = host_record.get("capability_report")
+    if not capability_report:
+        return {}
+    facts = capability_facts(capability_report)
+    agent: dict[str, Any] = {"elevation": facts["agent.elevation"]}
+    user = facts.get("agent.user")
+    if user is not None:
+        agent["user"] = user
+    return {"agent": agent}
+
+
+def _uninstall_check_facts(
+    record: Mapping[str, Any] | None, host_record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Classify a member's uninstall-readiness facts for an ``uninstall_check`` scan.
+
+    Uninstall readiness is credential-free: the facts a teardown decision needs are the
+    on-host install marker (the proof the deployment is PMM's own to remove), the owned
+    package set, the installed binary and config fingerprints, and the agent's measured
+    elevation - all read without a database login, so they survive a member whose mongod
+    is stopped and whose service record reports a failed probe. The member answered the
+    dispatch to be ingested at all, so ``host_reachable`` is ``True``; an unreachable
+    member yields no observation and reads as missing rather than reachable.
+    ``marker_present`` and ``can_elevate`` are derived so the consumer gates on
+    ready-or-not facts, and the run id, owned packages, config hash, binary version and
+    elevation are carried only when the probe read them.
+
+    :param record: The member's own probe record, or ``None`` when its host answered but
+        the member returned none; the marker run id, binary version and config hash are
+        read from it.
+    :param host_record: The host's own probe record, carrying the owned-package set and
+        the capability report the agent's elevation is read from.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
+    """
+    record = record or {}
+    database = record.get("database")
+    database = database if isinstance(database, dict) else {}
+    marker_run_id = record.get("marker_run_id")
+    uninstall_check: dict[str, Any] = {
+        "host_reachable": True,
+        "marker_present": marker_run_id is not None,
+        "owned_packages": host_record.get("owned_packages") or [],
+    }
+    if marker_run_id is not None:
+        uninstall_check["marker_run_id"] = marker_run_id
+    if record.get("binary_version") is not None:
+        uninstall_check["binary_version"] = record["binary_version"]
+    if database.get("config_sha256") is not None:
+        uninstall_check["config_sha256"] = database["config_sha256"]
+    agent_facts = _agent_facts(host_record)
+    facts: dict[str, Any] = {"uninstall_check": uninstall_check, **agent_facts}
+    agent = agent_facts.get("agent")
+    if agent is not None:
+        uninstall_check["can_elevate"] = elevation_runs_anything(agent["elevation"])
+    return _probe_facts_from_record(facts)
+
+
+def _import_check_facts(
+    record: Mapping[str, Any] | None, host_record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Classify an import candidate's replica-set facts for an ``import_check`` scan.
+
+    An import candidate is scanned before PMM knows the cluster's members, so its facts
+    are the replica set's name and the member list carried under the ``import`` keys the
+    plan seals from. Each member's ``rs_member_id`` is optional, absent when a
+    credential-free pass could not read it. ``is_arbiter`` carries the candidate's own
+    arbiter role, read credential-free from its hello, so the elevation gate skips an
+    arbiter, which holds no data to manage. For the show-a-command route a credentialed
+    pass also reports whether the operator's automation user is present with its roles,
+    carried under ``automation_check``; the import stays checking until it is verified.
+    The agent's measured elevation is carried under ``agent`` so the import gate reads
+    whether each member's agent can become root.
+
+    :param record: The candidate's service probe record, carrying the database summary
+        under ``database``, or ``None`` when its service did not answer.
+    :param host_record: The candidate host's own probe record, carrying the replica-set
+        configuration under ``repl_set_config``, the capability report, and, when
+        checked, the automation user's verdict under ``automation_check``.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
+    """
+    record = record or {}
+    repl_set_config = host_record.get("repl_set_config") or {}
+    database = record.get("database")
+    database = database if isinstance(database, dict) else {}
+    import_check = {
+        "replset_name": repl_set_config.get("name"),
+        "replset_config": repl_set_config.get("members") or [],
+        "is_arbiter": bool(database.get("is_arbiter")),
+    }
+    automation_check = host_record.get("automation_check")
+    if automation_check is not None:
+        import_check["automation_verified"] = bool(automation_check.get("verified"))
+    facts = {"import": import_check, **_agent_facts(host_record)}
+    return _probe_facts_from_record(facts)
+
+
+def _managed_facts(
+    record: Mapping[str, Any] | None, host_record: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Classify a managed member's service record, folding in the agent's elevation.
+
+    A managed scan reads the member's live service record; the host-wide agent elevation
+    is folded in from the host record so the nodes view surfaces a member whose agent
+    later loses the ability to become root. A member whose service returned no record and
+    whose host ran no capability probe yields no facts.
+
+    :param record: The member's service probe record, or ``None`` when it did not answer.
+    :param host_record: The member's host probe record, carrying the capability report.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in, or
+        ``None`` when neither a service record nor a capability report was collected.
+    """
+    merged = dict(record) if record is not None else {}
+    merged.update(_agent_facts(host_record))
+    return _probe_facts_from_record(merged) if merged else None
+
+
+async def _ingest_subjects(
+    session: AsyncSession,
+    subjects: list[ScanSubject],
+    results: dict[str, HostProbeResult],
+    *,
+    profile: ScanProfile,
+    scan_id: UUID,
+    collected_at: datetime,
+) -> tuple[int, int]:
+    """Store one observation per subject that answered, counting what answered.
+
+    A subject whose host did not answer is left unstored. On a managed scan a subject
+    whose service returned no usable record is also left unstored: the store keeps the
+    newer of two results, so writing a host-only document for a member whose service
+    facts did not come back would replace a prior complete observation with a degraded
+    one. An ``uninstall_check`` scan stores regardless of the member's database answer,
+    since its removal-readiness facts are host-level and need no database login, and its
+    observations land under their own profile where they never degrade a managed one. A
+    subject with no service id is host-only by design, and its host record is its
+    answer. The counts reflect what answered rather than which write won a race, so a
+    complete answer the store superseded with a newer one still counts.
+
+    :param session: The session to record through; committed here.
+    :param subjects: The members the scan collected on.
+    :param results: The probe results, keyed by host.
+    :param profile: The scan profile the observations belong to.
+    :param scan_id: The run the observations cite, and the run the miss logs name.
+    :param collected_at: When the scan began.
+    :return: How many subjects answered and, of those, how many carried a service id
+        whose service returned a usable record.
+    :raises sqlalchemy.exc.DBAPIError: When a subject's observation write is refused.
+    """
+    observed = 0
+    answered_services = 0
+    for subject in subjects:
+        result = results.get(subject.host)
+        if result is None or result.host_record is None:
+            logger.info(
+                "OM inventory: scan %s subject %s host %s did not answer",
+                scan_id,
+                subject.subject_key,
+                subject.host,
+            )
+            continue
+        host_record = result.host_record
+        record = (
+            result.records.get(subject.service_id)
+            if subject.service_id is not None
+            else None
+        )
+        if profile is ScanProfile.INSTALL_CHECK:
+            probe_facts = _install_readiness_facts(host_record)
+        elif profile is ScanProfile.UNINSTALL_CHECK:
+            probe_facts = _uninstall_check_facts(record, host_record)
+        elif profile is ScanProfile.IMPORT_CHECK:
+            probe_facts = _import_check_facts(record, host_record)
+        else:
+            if subject.service_id is not None and not _answered(record):
+                logger.info(
+                    "OM inventory: scan %s subject %s service %s returned no usable "
+                    "record; keeping any prior observation",
+                    scan_id,
+                    subject.subject_key,
+                    subject.service_id,
+                )
+                continue
+            probe_facts = _managed_facts(record, host_record)
+        await ingest_collected(
+            session,
+            subject_kind=subject.subject_kind,
+            subject_key=subject.subject_key,
+            profile=profile,
+            scan_id=scan_id,
+            collected_at=collected_at,
+            systemd_units=host_record.get("systemd_units") or {},
+            pbm_status=host_record.get("pbm_status"),
+            probe_facts=probe_facts,
+        )
+        observed += 1
+        if subject.service_id is not None and _answered(record):
+            answered_services += 1
+    await session.commit()
+    return observed, answered_services
+
+
+async def run_scan(run_id: UUID) -> UUID:
+    """Run one requested scan and record its subjects' observations.
+
+    The run row and its subjects are created by ``POST /scans`` before the work
+    starts, so this renews the lease, reads the subjects back off the row, dispatches
+    the probe to each subject's host under :data:`SCAN_SYSTEMD_UNITS` to capture its
+    systemd and PBM output, folds in the subject's probe facts (the host's readiness
+    facts under the ``install_check`` profile, otherwise the service's replica-set,
+    version and process facts), and stores one observation per subject through
+    :func:`~app.extensions.apps.om_inventory.observations.ingest_collected`. A scan
+    handed no subjects terminates at once as ``FAILED``, having scanned nothing.
+
+    :param run_id: The scan run's id, created by the scans endpoint.
+    :return: The run's id.
+    :raises sqlalchemy.exc.DBAPIError: When a subject's observation write is refused.
+    """
+    session_maker = get_async_session_maker()
+    async with session_maker() as session:
+        if not await touch_run(session, run_id):
+            logger.info(
+                "OM inventory: scan %s not started -- it is no longer running", run_id
+            )
+            return run_id
+        run = await ProbeRunManager.get(session, id=run_id)
+        if run is None:
+            return run_id
+        subjects = [ScanSubject.model_validate(subject) for subject in run.subjects]
+        profile = run.profile
+        # Every subject carrying a service id becomes a probe target, so its replset,
+        # version and process facts come back alongside its systemd and PBM output —
+        # the cached service is an enrichment, not a precondition, so a member the
+        # monitored sweep has not yet recorded is still probed.
+        targets: list[MappedService] = []
+        for subject in subjects:
+            if subject.service_id is None:
+                logger.info(
+                    "OM inventory: scan %s subject %s carries no service id; "
+                    "collecting host facts only",
+                    run_id,
+                    subject.subject_key,
+                )
+                continue
+            service = await get_service(session, subject.service_id)
+            if service is None and subject.port is None:
+                logger.info(
+                    "OM inventory: scan %s subject %s service %s is not cached and "
+                    "the request carried no port; probing the MongoDB default port",
+                    run_id,
+                    subject.subject_key,
+                    subject.service_id,
+                )
+            targets.append(_scan_target(subject, service))
+
+    if not subjects:
+        async with session_maker() as session:
+            await _finish_scan(session, run_id, ProbeRunStatus.FAILED)
+        logger.info(
+            "OM inventory: scan %s failed -- it was asked to scan nothing", run_id
+        )
+        return run_id
+
+    collected_at = utc_now()
+    token = get_internal_token()
+    observed = 0
+    answered_services = 0
+    try:
+        async with _heartbeat(run_id):
+            async with _held_clients() as (_, tasks_api):
+                with tasks_api.auth(token):
+                    results = await probe_all(
+                        tasks_api,
+                        targets,
+                        executor_hosts={subject.host for subject in subjects},
+                        run_id=run_id,
+                        scan_units=list(SCAN_SYSTEMD_UNITS),
+                        collect_removal=profile == ScanProfile.UNINSTALL_CHECK,
+                        collect_capability=profile in CAPABILITY_SCAN_PROFILES,
+                    )
+            async with session_maker() as session:
+                observed, answered_services = await _ingest_subjects(
+                    session,
+                    subjects,
+                    results,
+                    profile=profile,
+                    scan_id=run_id,
+                    collected_at=collected_at,
+                )
+    except RunLostError:
+        logger.warning(
+            "OM inventory: scan %s stopped -- it was failed while it ran", run_id
+        )
+        return run_id
+    except Exception as exc:
+        logger.exception("OM inventory: scan %s failed", run_id)
+        await _fail_run(run_id, str(exc))
+        return run_id
+
+    status = _scan_terminal_status(observed, len(subjects))
+    services_total = sum(1 for subject in subjects if subject.service_id is not None)
+    async with session_maker() as session:
+        await _finish_scan(
+            session,
+            run_id,
+            status,
+            services_total=services_total,
+            services_answered=answered_services,
+        )
+    logger.info(
+        "OM inventory: scan %s %s -- %d of %d subject(s) observed, %d of %d "
+        "service(s) answered",
+        run_id,
+        status,
+        observed,
+        len(subjects),
+        answered_services,
+        services_total,
     )
     return run_id
