@@ -44,7 +44,8 @@ class AppKeyResponse(BaseModel):
     :param sidebar: Whether the plugin appears in the sidebar.
     :param uri_path: The plugin's mount URI path.
     :param display_name: The human-facing label for the app.
-    :param custom_ui: Whether the app ships a bespoke React UI.
+    :param custom_ui: Whether the generic schema-driven page alone cannot render
+        the app as built, including when the app passes its own props to that page.
     :param group: The nav group key this app nests under; ``None`` when the app
         renders as a top-level sidebar entry.
     :param nav_order: The app's sort position within the sidebar; ``None`` when

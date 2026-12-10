@@ -64,6 +64,7 @@ app = BaseApp(
     display_name="Inventory",
     uri_path="/inventory",
     css_class="inventory",
+    custom_ui=True,
     api_router=api_router,
     sidebar=False,
     periodic_task_schedules=[_collection_task()],
