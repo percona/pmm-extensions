@@ -339,7 +339,8 @@ export interface paths {
      *     :return: A streaming response of the file's bytes, or of a tar.gz archive
      *         when the path is a directory.
      *     :raises HTTPConflictException: When the history is not finished.
-     *     :raises HTTPBadRequestException: When the task has no ``output_files_path``.
+     *     :raises HTTPBadRequestException: When the task has no ``output_files_path``,
+     *         or ``path`` resolves outside it.
      */
     get: operations['tasks_stream_task_history_file_history__task_history_id__file__get'];
     put?: never;
@@ -1672,6 +1673,8 @@ export interface components {
      *     arguments only when none of them is a credential, or ``<withheld>`` when the
      *     run recorded arguments and no such copy. Arguments this deployment could not
      *     read stay ``null``, and an empty value is published as it stands.
+     *     ``execution_request.meta.snippet_source`` and ``meta.md5_checksum``, the URL a
+     *     run's script is downloaded from and its checksum, are never published.
      *
      *     :param execution_request: The request that triggered the task execution.
      *     :param status: The status of the task execution.

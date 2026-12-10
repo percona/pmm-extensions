@@ -456,6 +456,26 @@ def test_all_services_resolve_the_same_database_connection():
 
 
 @pytest.mark.usefixtures("embedded_profile_cwd")
+@pytest.mark.parametrize("settings_cls", [InventorySettings, TasksSettings])
+def test_internal_services_listen_on_loopback_only(settings_cls):
+    """Assert the inventory and tasks APIs bind loopback, not every interface.
+
+    :param settings_cls: The internal service's settings class.
+    """
+    assert settings_cls().UVICORN_HOST == "127.0.0.1"
+
+
+@pytest.mark.usefixtures("embedded_profile_cwd")
+def test_internal_token_is_refused_through_a_proxy():
+    """Assert the profile refuses the internal token on a forwarded request.
+
+    PMM's nginx forwards ``/extensions/`` with ``X-Forwarded-For`` set, while PMM
+    Server and the side-car's own services call the side-car directly.
+    """
+    assert Settings().EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED is False
+
+
+@pytest.mark.usefixtures("embedded_profile_cwd")
 def test_every_service_resolves_the_same_pool_sizing():
     """Assert all three services resolve one pool sizing, whatever supplies it.
 

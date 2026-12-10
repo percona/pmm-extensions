@@ -383,7 +383,9 @@ async def build_dipper_execution_meta(
     try:
         execution_args = execution_model.model_validate(clean_dipper_api_args(raw_args))
     except ValidationError as exc:
-        raise HTTPUnprocessableEntityException(detail=exc.errors()) from exc
+        raise HTTPUnprocessableEntityException(
+            detail=exc.errors(include_input=False)
+        ) from exc
 
     script_source = get_dipper_script_source(request, script)
     meta = build_dipper_meta_from_args(

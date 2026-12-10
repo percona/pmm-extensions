@@ -43,6 +43,7 @@ from urllib.parse import urlparse
 from cryptography.fernet import Fernet
 from fastapi import APIRouter, FastAPI, params
 from fastapi.applications import AppType
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
 from pydantic import (
@@ -73,6 +74,7 @@ from app import BASE_DIR
 from app.core.celery.config import CeleryOptions
 from app.core.db.config import DatabaseOptions
 from app.core.db.exception_handlers import register_db_capacity_handlers
+from app.core.exceptions import request_validation_exception_handler
 from app.core.middleware.security_headers import (
     SecurityHeadersMiddleware,
     SecurityHeadersOptions,
@@ -719,6 +721,13 @@ class Settings(BaseYamlSettings):
         ``SECRET_KEY`` resolves the identical token. Generate an explicit value
         with ``openssl rand -hex 32`` to rotate it independently of
         ``SECRET_KEY``.
+    :param EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED: Whether
+        ``EXTENSIONS_INTERNAL_TOKEN`` authenticates a request that carries
+        ``X-Forwarded-For``. Defaults to ``False``: the services call each other
+        directly, while a reverse proxy, such as PMM's nginx on ``/extensions/``,
+        sets that header on every request it forwards, so the token is refused there.
+        Set it only where a caller holding the token reaches PMM Extensions through
+        a reverse proxy.
     :param ENCRYPTION_KEY: The Fernet key :mod:`app.core.encryption` uses to
         encrypt values PMM Extensions stores in its own databases. It has no default and is
         never derived from ``SECRET_KEY``: ciphertext outlives the process that
@@ -751,6 +760,7 @@ class Settings(BaseYamlSettings):
     EXTENSIONS_INTERNAL_TOKEN_INPUT: SecretStr | None = Field(
         default=None, validation_alias="EXTENSIONS_INTERNAL_TOKEN", exclude=True
     )
+    EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED: bool = False
     ENCRYPTION_KEY: SecretStr
     LOGGING: LogLevel = hot_field(LogLevel.WARNING)
     LOGGING_CONFIG: dict[str, Any] = {}
@@ -1153,7 +1163,8 @@ def create_app(
         it. Defaults to ``""``, which is inert: FastAPI writes the ASGI scope key
         only for a non-empty value, so the unprefixed app is untouched.
     :return: An instance of the FastAPI application, carrying the database
-        capacity handlers every sub-application inherits from here.
+        capacity handlers and the request-validation handler every
+        sub-application inherits from here.
     """
     openapi_kwargs: dict[str, Any] = {}
     if title is not None:
@@ -1176,6 +1187,7 @@ def create_app(
         **openapi_kwargs,
     )
     register_db_capacity_handlers(app)
+    app.exception_handler(RequestValidationError)(request_validation_exception_handler)
     if backend_cors_origins is not None:
         app.add_middleware(
             CORSMiddleware,

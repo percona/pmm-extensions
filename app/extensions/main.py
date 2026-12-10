@@ -21,8 +21,6 @@ from contextlib import asynccontextmanager
 from typing import Any, cast, Literal
 
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.encoders import jsonable_encoder
-from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app import __summary__, __version__
@@ -578,23 +576,6 @@ async def default_exception_handler(
         {"detail": exc.detail},
         status_code=exc.status_code,
         headers=exc.headers,
-    )
-
-
-@extensions_app.exception_handler(RequestValidationError)
-async def request_validation_exception_handler(
-    request: Request,  # noqa: ARG001
-    exc: RequestValidationError,
-) -> JSONResponse:
-    """Return the serialized validator failures as a JSON 422.
-
-    :param request: The incoming request.
-    :param exc: The request-validation error to handle.
-    :return: A JSON response carrying the encoded error list.
-    """
-    return JSONResponse(
-        {"detail": jsonable_encoder(exc.errors())},
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
     )
 
 

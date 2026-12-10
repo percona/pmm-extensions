@@ -110,7 +110,7 @@ A file cannot supply `CELERY__BROKER_URL` or `CELERY__RESULT_BACKEND`: the entry
 | `EXTENSIONS_GRAFANA_TOKEN` | No | Requested from Grafana at startup | `AUTH__PROVIDER__GRAFANA__SERVICE_ACCOUNT_TOKEN`, `PMM__API_KEY`, `TASKS__NOMAD__API_KEY` |
 | `EXTENSIONS_PMM_ENDPOINT` | No | `https://pmm-server:8443` | `PMM__ENDPOINT`, and `AUTH__PROVIDER__GRAFANA__ENDPOINT` with `/graph` added |
 | `EXTENSIONS_NOMAD_ENDPOINT` | No | `https://pmm-server:8443/nomad` | `TASKS__NOMAD__ENDPOINT` |
-| `EXTENSIONS_INTERNAL_TOKEN` | No | Derived from `SECRET_KEY` | Itself. It authenticates calls between the services. |
+| `EXTENSIONS_INTERNAL_TOKEN` | No | Derived from `SECRET_KEY` | Itself. It authenticates calls between the services, which reach each other directly. A request carrying `X-Forwarded-For`, as every request through PMM's nginx does, cannot use it. |
 | `BASE_URL` | When tasks download scripts | None | Itself. The sidecar's address as a task host reaches it, with the `/extensions` prefix. |
 
 `SECRET_KEY` must be the same in every process and must not change between restarts. It signs sessions.
@@ -237,8 +237,8 @@ To rerun one schema step in a running container, see [Rerun a schema step in a r
 | Port | Service | Reached by |
 |---|---|---|
 | 9000 | The `extensions` service | PMM's nginx, which forwards `/extensions/` to `pmm-extensions:9000`. `PMM_EXTENSIONS_ADDRESS` on PMM Server changes that address. |
-| 9001 | The `inventory` service | The other services, inside the container |
-| 9002 | The `tasks` service | The other services, inside the container |
+| 9001 | The `inventory` service, on `127.0.0.1` | The other services, inside the container |
+| 9002 | The `tasks` service, on `127.0.0.1` | The other services, inside the container |
 | 6379 | Valkey, on `127.0.0.1` | Celery, inside the container |
 
 The image publishes no port. A browser reaches PMM Extensions only through PMM.
