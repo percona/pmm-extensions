@@ -230,8 +230,9 @@ def pbm_cluster_facts(
 
     Every attempt records ``attempted_at``, ``reader``, ``state`` and ``reason``; a
     successful read adds the storage, agents, running operation, PITR, backups and the
-    reduced config. The storage location names internal infrastructure and is admin-only;
-    every other fact is public, and no credential reaches this layer.
+    reduced config. The storage location and the reduced config name internal
+    infrastructure and are admin-only; every other fact is public, and no credential
+    reaches this layer.
 
     :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
     :param attempted_at: When the read was attempted, recorded on every attempt.
@@ -286,6 +287,9 @@ def pbm_cluster_facts(
     )
     classes = dict.fromkeys(facts, FactClass.PUBLIC)
     classes["pbm.cluster.storage_location"] = FactClass.SENSITIVE
+    # The reduced config carries the storage location's infrastructure for every backend,
+    # not just the fields storage_location extracts, so it is admin-only too.
+    classes["pbm.cluster.config"] = FactClass.SENSITIVE
     return facts, classes
 
 

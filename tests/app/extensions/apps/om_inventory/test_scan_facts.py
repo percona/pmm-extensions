@@ -192,6 +192,8 @@ class TestPbmClusterFacts:
         assert facts["pbm.cluster.agents"][0]["host"] == "h:27017"
         assert facts["pbm.cluster.config"] == config
         assert classes["pbm.cluster.storage_location"] is FactClass.SENSITIVE
+        # The config repeats the storage location for every backend, so it is admin-only too.
+        assert classes["pbm.cluster.config"] is FactClass.SENSITIVE
         assert classes["pbm.cluster.storage_type"] is FactClass.PUBLIC
 
     def test_unreadable_read_records_only_the_attempt(self) -> None:
