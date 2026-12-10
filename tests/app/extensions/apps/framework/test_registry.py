@@ -109,7 +109,7 @@ def test_frontend_custom_apps_have_custom_ui() -> None:
         re.MULTILINE | re.DOTALL,
     )
     assert match is not None, "CUSTOM_APP_REGISTRY not found"
-    keys = []
+    keys: list[str] = []
     for line in match.group(1).splitlines():
         entry = re.fullmatch(
             r"\s*([a-zA-Z_$][\w$]*):\s*customEntry\(['\"]([^'\"]+)['\"],.*\),\s*",
