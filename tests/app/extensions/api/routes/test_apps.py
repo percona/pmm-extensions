@@ -136,6 +136,9 @@ class TestListAppsForNavigation:
         for entry in entries.values():
             assert entry["display_name"]
             assert isinstance(entry["custom_ui"], bool)
+            assert (
+                entry["custom_ui"] == get_app_registry().get(entry["app_key"]).custom_ui
+            )
         assert entries["atw"]["custom_ui"] is True
 
     async def test_group_and_nav_order_carry_registry_values(

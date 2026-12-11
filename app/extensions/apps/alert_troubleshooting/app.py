@@ -33,6 +33,7 @@ app = BaseApp(
     display_name="Alert Troubleshooting",
     uri_path="/alert-troubleshooting",
     css_class="alert-troubleshooting",
+    custom_ui=True,
     group="alerts",
     nav_order=5,
     react_route="/alerts/troubleshooting",
