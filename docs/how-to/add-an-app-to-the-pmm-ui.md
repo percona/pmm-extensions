@@ -30,7 +30,7 @@ The four files are in `ui/apps/pmm/src/` of the `percona/pmm` checkout. Run the 
 | Name | Example | Used for |
 |---|---|---|
 | The app's key | `backup_pg` | What PMM Extensions calls the app. `GET /extensions/api/apps/` lists it as `app_key`. |
-| The path | `postgresql-backups` | The last part of the page's URL. |
+| The path | `backup-pg` | The last part of the page's URL. It is the app's key with every `_` turned into `-`. |
 | The constant | `BACKUP_PG` | The names of the constants in the four edits. |
 
 ## Add the path constant
@@ -38,7 +38,7 @@ The four files are in `ui/apps/pmm/src/` of the `percona/pmm` checkout. Run the 
 1. In `lib/constants.ts`, add a line below the one that starts with `export const EXTENSIONS_MYSQL_BACKUPS_PATH`:
 
    ```ts
-   export const EXTENSIONS_BACKUP_PG_PATH = `${PMM_NEW_NAV_PATH}/extensions/postgresql-backups`;
+   export const EXTENSIONS_BACKUP_PG_PATH = `${PMM_NEW_NAV_PATH}/extensions/backup-pg`;
    ```
 
 ## Add the route
