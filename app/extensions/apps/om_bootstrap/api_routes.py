@@ -48,7 +48,7 @@ from uuid import UUID
 import aiohttp
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi import status as http_status
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.deps import admit_service_principal, require_minimum_role
@@ -86,6 +86,7 @@ from app.extensions.apps.om_bootstrap.releases import (
 from app.extensions.apps.om_bootstrap.schema import om_bootstrap_schema
 from app.extensions.apps.om_bootstrap.strategies import strategy_for
 from app.extensions.apps.om_bootstrap.strategy import (
+    ABSOLUTE_PATH_PATTERN,
     BootstrapSpec,
     CREATE_ADMIN_USER_STEP,
     HostBootstrapState,
@@ -125,15 +126,6 @@ HostName = Annotated[
     str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 ]
 
-#: At least two path segments past the root, so a value like ``/var`` or ``/etc``
-#: (one segment) is rejected outright — ``_rollback_remove_data`` runs
-#: ``rm -rf`` on ``data_path`` (PMM-15347/strategies/packages.py), and a
-#: single-segment path is a typo away from an existing, load-bearing directory.
-#: No whitespace/NUL either, so the value is safe to interpolate into a shell
-#: command once :func:`shlex.quote`-d — this bounds the *shape*, quoting closes
-#: the injection vector itself.
-_ABSOLUTE_PATH_PATTERN = r"^(?:/[^/\s\x00]+){2,}$"
-
 
 class TriggerRunRequest(BaseModel):
     """Request one bootstrap run over a set of hosts, all sharing one spec.
@@ -147,12 +139,13 @@ class TriggerRunRequest(BaseModel):
         as ``major.minor`` or ``major.minor.patch`` (e.g. ``"8.0"``, ``"8.0.4"``).
     :param replica_set_name: The replica set every host joins: 1-64 letters,
         digits, ``_`` or ``-``.
-    :param data_path: Where mongod stores its data on every host. Defaults to
+    :param data_path: Where mongod stores its data on every host: an absolute
+        path of at least two segments, none of them ``.`` or ``..``. Defaults to
         the same value the column behind it carries
         (``migrations/versions/..._add_run_config_fields.py``), so a caller
         that omits it gets the path the fixed-path contract used.
-    :param log_path: Where mongod writes its log file on every host. Same
-        default story as ``data_path``.
+    :param log_path: Where mongod writes its log file on every host. Same shape
+        and default story as ``data_path``.
     :param port: The port mongod listens on, on every host. Same default
         story as ``data_path``.
     :param bind_ip: The interface(s) mongod listens on, on every host.
@@ -175,9 +168,9 @@ class TriggerRunRequest(BaseModel):
     os: OperatingSystem
     mongodb_version: Annotated[str, Field(pattern=r"^\d+\.\d+(\.\d+)?$")]
     replica_set_name: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
-    data_path: str = Field(default="/var/lib/mongo", pattern=_ABSOLUTE_PATH_PATTERN)
+    data_path: str = Field(default="/var/lib/mongo", pattern=ABSOLUTE_PATH_PATTERN)
     log_path: str = Field(
-        default="/var/log/mongodb/mongod.log", pattern=_ABSOLUTE_PATH_PATTERN
+        default="/var/log/mongodb/mongod.log", pattern=ABSOLUTE_PATH_PATTERN
     )
     port: int = Field(default=27017, gt=0, le=65535)
     bind_ip: str = Field(default="127.0.0.1", pattern=NO_CONTROL_CHARS_PATTERN)
@@ -677,10 +670,33 @@ def _spec_for(run: BootstrapRun) -> tuple[InstallStrategy, BootstrapSpec]:
     """Rebuild ``run``'s strategy and spec from its persisted, typed fields.
 
     :param run: The run to rebuild a spec for.
+    :raises HTTPConflictException: When a stored field no longer passes
+        :class:`BootstrapSpec`'s validation, such as a data or log path
+        :data:`ABSOLUTE_PATH_PATTERN` rejects.
     :return: The run's strategy, and the spec it plans/builds steps from.
     """
     install_method = to_strategy_install_method(run.install_method)
-    spec = BootstrapSpec(
+    try:
+        spec = _build_spec(run, install_method)
+    except ValidationError as exc:
+        fields = ", ".join(sorted({str(error["loc"][0]) for error in exc.errors()}))
+        raise HTTPConflictException(
+            detail=f"the run's stored {fields} no longer passes validation;"
+            " start a new run"
+        ) from exc
+    return _strategy_for(install_method), spec
+
+
+def _build_spec(run: BootstrapRun, install_method: InstallMethod) -> BootstrapSpec:
+    """Build ``run``'s :class:`BootstrapSpec` from its persisted fields.
+
+    :param run: The run to build a spec for.
+    :param install_method: The run's install method, as the strategy names it.
+    :return: The spec.
+    :raises ValidationError: If a stored field fails :class:`BootstrapSpec`'s or
+        :class:`MemberConfig`'s validation.
+    """
+    return BootstrapSpec(
         install_method=install_method,
         os=to_strategy_os(run.os),
         mongodb_version=run.mongodb_version,
@@ -698,7 +714,6 @@ def _spec_for(run: BootstrapRun) -> tuple[InstallStrategy, BootstrapSpec]:
         ),
         hosts=[state.host for state in parse_host_states(run)],
     )
-    return _strategy_for(install_method), spec
 
 
 @router.post(
@@ -738,7 +753,7 @@ async def dispatch_run_step(
     :param body: ``params`` this step needs — see :class:`DispatchStepRequest`.
     :raises HTTPNotFoundException: When there is no such run, host, or step.
     :raises HTTPConflictException: When the step is running, succeeded, or
-        skipped.
+        skipped, or the run was created with a data or log path new runs reject.
     :return: The run, with the dispatched step now ``running``.
     """
     states = parse_host_states(run)
@@ -796,7 +811,7 @@ async def dispatch_finalize_step(
     :param body: ``params`` this step needs — see :class:`DispatchStepRequest`.
     :raises HTTPNotFoundException: When there is no such run, host, or finalize step.
     :raises HTTPConflictException: When the step is running, succeeded, or
-        skipped.
+        skipped, or the run was created with a data or log path new runs reject.
     :return: The run, with the dispatched finalize step now ``running``.
     """
     states = parse_host_states(run)
@@ -853,7 +868,7 @@ async def dispatch_run_run_step(
     :raises HTTPNotFoundException: When there is no such run, run-level step, or
         the run has no hosts to target.
     :raises HTTPConflictException: When the step is running, succeeded, or
-        skipped.
+        skipped, or the run was created with a data or log path new runs reject.
     :return: The run, with the dispatched run-level step now ``running``.
     """
     states = parse_host_states(run)
@@ -922,7 +937,7 @@ async def dispatch_rollback_step(
     :param tasks_client: See :func:`dispatch_run_step`.
     :raises HTTPNotFoundException: When there is no such run, host, or rollback step.
     :raises HTTPConflictException: When the step is running, succeeded, or
-        skipped.
+        skipped, or the run was created with a data or log path new runs reject.
     :return: The run, with the dispatched rollback step now ``running``, or
         ``skipped``.
     """
