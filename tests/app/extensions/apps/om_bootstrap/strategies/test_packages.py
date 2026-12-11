@@ -46,6 +46,7 @@ from app.extensions.apps.om_bootstrap.strategies.packages import (
     PackagesInstallStrategy,
     PID_FILE_PATH,
     PMM_MONITORING_USER_ROLES,
+    RUN_RECORD_PATH,
     SEED_PRIMARY_WAIT_S,
 )
 from app.extensions.apps.om_bootstrap.strategy import (
@@ -63,6 +64,7 @@ from app.extensions.apps.shared.om.task_failure import describe_task_failure
 from app.tasks.execution.executors.nomad.steps import NomadStep
 from app.tasks.models import TaskLogType
 from tests.app.extensions.apps.om_bootstrap.conftest import TIMED_OUT_EXIT
+from tests.app.extensions.apps.om_bootstrap.factories import BootstrapSpecFactory
 from tests.conftest import require_gnu
 
 
@@ -79,24 +81,20 @@ SUPPORTED_OSES = [OperatingSystem.UBUNTU, OperatingSystem.ROCKY]
 RUN_ID = UUID("11111111-1111-4111-8111-111111111111")
 OTHER_RUN_ID = UUID("22222222-2222-4222-8222-222222222222")
 
+#: How rollback asks apt to remove a package, without apt's own autoremove.
+APT_REMOVE = "apt-get remove -y --purge -o APT::Get::AutomaticRemove=false"
+
 
 def _spec(
     os_: OperatingSystem,
     run_id: UUID | None = RUN_ID,
     member_configs: dict[str, MemberConfig] | None = None,
 ) -> BootstrapSpec:
-    return BootstrapSpec(
-        install_method=InstallMethod.PACKAGES,
+    return BootstrapSpecFactory.build(
         os=os_,
-        mongodb_version="8.0",
-        replica_set_name="rs-test",
         run_id=run_id,
-        data_path="/var/lib/mongo",
-        log_path="/var/log/mongodb/mongod.log",
-        port=27017,
         bind_ip="0.0.0.0",
         member_configs=member_configs or {},
-        hosts=["node00"],
     )
 
 
@@ -170,6 +168,98 @@ def _run_step(
     )
 
 
+def _scratch_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the run's record, marker, repository and service output paths at scratch ones.
+
+    The service output directory, ``service`` under ``tmp_path``, is there already.
+
+    :param tmp_path: The test's scratch directory.
+    :param monkeypatch: Patches the module's fixed paths.
+    :return: The scratch repository directory, for every OS.
+    """
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    (tmp_path / "service").mkdir()
+    monkeypatch.setattr(
+        packages,
+        "SERVICE_OUTPUT_DIRS",
+        dict.fromkeys(SUPPORTED_OSES, str(tmp_path / "service")),
+    )
+    monkeypatch.setattr(packages, "RUN_RECORD_PATH", str(tmp_path / "record"))
+    monkeypatch.setattr(
+        packages, "OWNERSHIP_MARKER_PATH", str(tmp_path / "mongod.om-bootstrap")
+    )
+    monkeypatch.setattr(
+        packages,
+        "PERCONA_REPOSITORY_DIRS",
+        dict.fromkeys(SUPPORTED_OSES, str(sources)),
+    )
+    return sources
+
+
+def _claim_host(
+    tmp_path: Path,
+    os_: OperatingSystem,
+    data_path: Path,
+    getent: str = "exit 2",
+    *,
+    listing_exit: int = 0,
+    percona_release: str | None = None,
+) -> Path:
+    """Run ``configure_repository`` on a scratch host :func:`_scratch_host` set up.
+
+    The host has no ``percona-release`` unless ``percona_release`` gives it one, and no
+    ``mongod`` account unless ``getent`` prints one. A ``log`` under ``tmp_path`` that
+    is a link is left as it is.
+
+    :param tmp_path: The test's scratch directory.
+    :param os_: The host's OS.
+    :param data_path: The run's data path; the log goes in ``log`` under ``tmp_path``.
+    :param getent: The body of the fake ``getent``.
+    :param listing_exit: What ``dpkg-query`` exits with after listing the packages; any
+        value but 0 makes the step's failure, not its success, the expected outcome.
+    :param percona_release: The dpkg status of the host's own ``percona-release``, such
+        as ``hi`` for a held one; on Rocky any value makes ``rpm -q`` find it.
+    :return: The record the step left.
+    """
+    if not (tmp_path / "log").is_symlink():
+        (tmp_path / "log").mkdir(exist_ok=True)
+    spec = _spec(os_).model_copy(
+        update={
+            "data_path": str(data_path),
+            "log_path": str(tmp_path / "log" / "mongod.log"),
+        }
+    )
+    action = PackagesInstallStrategy().build_step(
+        "configure_repository", "node00", spec
+    )
+    bin_dir = _recording_bin(
+        tmp_path,
+        ["curl", "dpkg", "dnf", "percona-release"],
+        real=("mkdir", "dirname", "grep", "cp", "mktemp", "stat"),
+    )
+    release = (
+        "exit 1"
+        if percona_release is None
+        else f"echo '{percona_release}  percona-release percona-release'; exit 0"
+    )
+    for tool, script in {
+        "dpkg-query": f'[ "$4" = percona-release ] && {{ {release}; }}\n'
+        "printf 'ii  curl curl\\nrc  gone gone\\nii  libc6 libc6:i386\\n"
+        "ii  logrotate logrotate\\nhi  held held\\n'"
+        f"\nexit {listing_exit}",
+        "rpm": "exit 1" if percona_release is None else "exit 0",
+        "getent": getent,
+    }.items():
+        (bin_dir / tool).write_text(f"#!/bin/sh\n{script}\n")
+        (bin_dir / tool).chmod(0o755)
+
+    result = _run_step(action, tmp_path, bin_dir)
+
+    assert (result.returncode == 0) == (listing_exit == 0), result.stderr
+    return tmp_path / "record"
+
+
 class TestPackagesInstallStrategyIsAnInstallStrategy:
     """Pin the structural-protocol contract, not just the concrete class."""
 
@@ -234,12 +324,14 @@ class TestBuildStep:
 
     @pytest.mark.parametrize("setup_exit", [0, 1])
     def test_configure_repository_removes_the_downloaded_deb(
-        self, tmp_path: Path, setup_exit: int
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup_exit: int
     ) -> None:
         """Remove percona-release's .deb when the step exits, failed or not.
 
-        No rollback step could: rollback does nothing before ``install_package``.
+        No rollback step looks for it.
         """
+        _scratch_host(tmp_path, monkeypatch)
+        (tmp_path / "mongod.om-bootstrap").write_text(f"{RUN_ID}\n")
         action = PackagesInstallStrategy().build_step(
             "configure_repository", "node00", _spec(OperatingSystem.UBUNTU)
         )
@@ -264,13 +356,15 @@ class TestBuildStep:
         assert list(scratch.iterdir()) == []
 
     def test_configure_repository_removes_the_deb_when_killed(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Remove percona-release's .deb when the step is killed, as on its timeout.
 
         ``timeout`` signals the step's whole process group, and sh runs no EXIT trap
         when a signal kills it.
         """
+        _scratch_host(tmp_path, monkeypatch)
+        (tmp_path / "mongod.om-bootstrap").write_text(f"{RUN_ID}\n")
         action = PackagesInstallStrategy().build_step(
             "configure_repository", "node00", _spec(OperatingSystem.UBUNTU)
         )
@@ -343,6 +437,7 @@ class TestBuildStep:
             os=OperatingSystem.ROCKY,
             mongodb_version="7.0.14",
             replica_set_name="rs-test",
+            run_id=RUN_ID,
             data_path="/var/lib/mongo",
             log_path="/var/log/mongodb/mongod.log",
             port=27017,
@@ -369,46 +464,241 @@ class TestBuildStep:
         ) in " ".join(action.command)
 
     @pytest.mark.parametrize("os_", SUPPORTED_OSES)
-    def test_install_package_claims_the_host_before_installing(
+    def test_configure_repository_claims_the_host_before_changing_it(
         self, os_: OperatingSystem
     ) -> None:
-        """Claim the host for this run first, so a half-finished install rolls back."""
+        """Record the host, then claim it, before percona-release runs."""
         action = PackagesInstallStrategy().build_step(
-            "install_package", "node00", _spec(os_)
+            "configure_repository", "node00", _spec(os_)
         )
 
-        lines = _body(action.command).splitlines()
-        assert lines[0] == f"printf '%s\\n' {RUN_ID} > {OWNERSHIP_MARKER_PATH}"
-        assert "percona-server-mongodb" in "\n".join(lines[1:])
+        body = _body(action.command)
+        claim = f"printf '%s\\n' {RUN_ID} > {OWNERSHIP_MARKER_PATH}"
+        assert body.index(f"> {RUN_RECORD_PATH}/created") < body.index(claim)
+        assert body.index(claim) < body.index("percona-release setup")
 
-    def test_install_package_requires_a_run_id(self) -> None:
+    def test_configure_repository_requires_a_run_id(self) -> None:
         """Refuse to write an ownership marker no run's rollback could match."""
         with pytest.raises(
-            ValueError, match=re.escape("install_package requires spec.run_id")
+            ValueError, match=re.escape("configure_repository requires spec.run_id")
         ):
             PackagesInstallStrategy().build_step(
-                "install_package", "node00", _spec(OperatingSystem.UBUNTU, None)
+                "configure_repository", "node00", _spec(OperatingSystem.UBUNTU, None)
             )
 
-    def test_install_package_writes_the_run_id_to_the_marker(
+    @pytest.mark.parametrize(
+        ("os_", "packages_before"),
+        [
+            (
+                OperatingSystem.UBUNTU,
+                ["curl", "libc6", "libc6:i386", "logrotate", "held"],
+            ),
+            (OperatingSystem.ROCKY, None),
+        ],
+        ids=["ubuntu", "rocky"],
+    )
+    def test_configure_repository_records_what_the_host_has(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        os_: OperatingSystem,
+        packages_before: list[str] | None,
+    ) -> None:
+        """Record what the run will add and the repository files it may change.
+
+        Only Ubuntu's record lists the installed packages: dnf itself tells the
+        dependencies an install pulled in from what the host had.
+        """
+        sources = _scratch_host(tmp_path, monkeypatch)
+        (sources / "percona-pmm3-client-release.list").write_text("deb pmm3\n")
+        (sources / "ubuntu.list").write_text("deb ubuntu\n")
+
+        record = _claim_host(tmp_path, os_, tmp_path / "data" / "db")
+
+        assert (record / "created").read_text().splitlines() == [
+            "package percona-release",
+            f"directory {tmp_path / 'data'}",
+            f"file {tmp_path / 'log' / 'mongod.log'}",
+            "user mongod",
+            "group mongod",
+        ]
+        packages = record / "packages"
+        assert (
+            packages.read_text().splitlines() if packages.exists() else None
+        ) == packages_before
+        saved = list((record / "repositories").iterdir())
+        assert [path.name for path in saved] == ["percona-pmm3-client-release.list"]
+        assert saved[0].read_text() == "deb pmm3\n"
+        assert (record / "mongod-group").read_text() == ""
+        assert (tmp_path / "mongod.om-bootstrap").read_text() == f"{RUN_ID}\n"
+
+    @pytest.mark.parametrize("os_", SUPPORTED_OSES)
+    def test_configure_repository_records_a_missing_service_output_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, os_: OperatingSystem
+    ) -> None:
+        """Record the service's output directory when the host lacks it, whatever the log path."""
+        _scratch_host(tmp_path, monkeypatch)
+        (tmp_path / "service").rmdir()
+
+        record = _claim_host(tmp_path, os_, tmp_path / "data")
+
+        assert f"directory {tmp_path / 'service'}" in (
+            (record / "created").read_text().splitlines()
+        )
+
+    def test_configure_repository_records_the_host_s_own_mongod_group(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Leave exactly this run's id in the marker once the shell has run."""
+        """Keep the ``mongod`` group the host had, which deleting the user deletes."""
+        _scratch_host(tmp_path, monkeypatch)
+
+        record = _claim_host(
+            tmp_path,
+            OperatingSystem.ROCKY,
+            tmp_path / "data",
+            getent="[ \"$1\" = group ] || exit 2\nprintf 'mongod:x:990:alice\\n'",
+        )
+
+        created = (record / "created").read_text().splitlines()
+        assert "user mongod" in created
+        assert "group mongod" not in created
+        assert (record / "mongod-group").read_text() == "mongod:x:990:alice\n"
+
+    def test_configure_repository_records_where_the_data_directory_resolves(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Record the volume a data path the host already had links to."""
+        _scratch_host(tmp_path, monkeypatch)
+        volume = tmp_path / "volume"
+        volume.mkdir()
+        (tmp_path / "data").symlink_to(volume)
+
+        record = _claim_host(tmp_path, OperatingSystem.UBUNTU, tmp_path / "data")
+
+        identity = volume.stat()
+        assert (record / "data-directory").read_text() == (
+            f"{volume.resolve()}\n{identity.st_dev}:{identity.st_ino}\n"
+        )
+
+    @pytest.mark.parametrize("below", ["", "db"], ids=["the-path", "below-it"])
+    def test_configure_repository_counts_a_dangling_link_as_there(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, below: str
+    ) -> None:
+        """Leave a link to a volume not mounted yet, and what is below it, out of the record."""
+        _scratch_host(tmp_path, monkeypatch)
+        link = tmp_path / "data"
+        link.symlink_to(tmp_path / "volume")
+        data = link / below if below else link
+
+        record = _claim_host(tmp_path, OperatingSystem.UBUNTU, data)
+
+        created = (record / "created").read_text().splitlines()
+        assert "user mongod" in created
+        assert not [line for line in created if line.startswith("directory ")]
+        assert not (record / "data-directory").exists()
+        assert link.is_symlink()
+
+    def test_configure_repository_fails_on_a_package_listing_that_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Leave an earlier run's record and marker, and change nothing, when dpkg-query fails."""
+        _scratch_host(tmp_path, monkeypatch)
+        record = tmp_path / "record"
+        (record / "repositories").mkdir(parents=True)
+        (record / "created").write_text("directory /srv/earlier\n")
         marker = tmp_path / "mongod.om-bootstrap"
-        monkeypatch.setattr(packages, "OWNERSHIP_MARKER_PATH", str(marker))
-        monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(tmp_path / "debs"))
+        marker.write_text(f"{OTHER_RUN_ID}\n")
+
+        _claim_host(tmp_path, OperatingSystem.UBUNTU, tmp_path / "data", listing_exit=2)
+
+        assert (record / "created").read_text() == "directory /srv/earlier\n"
+        assert marker.read_text() == f"{OTHER_RUN_ID}\n"
+        assert not (tmp_path / "calls.log").exists()
+
+    @pytest.mark.parametrize(
+        ("os_", "status", "recorded"),
+        [
+            (OperatingSystem.UBUNTU, "ii", False),
+            (OperatingSystem.UBUNTU, "hi", False),
+            (OperatingSystem.UBUNTU, "rc", True),
+            (OperatingSystem.ROCKY, "ii", False),
+        ],
+        ids=["installed", "held", "config-files-only", "rocky"],
+    )
+    def test_configure_repository_keeps_the_host_s_own_percona_release(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        os_: OperatingSystem,
+        status: str,
+        *,
+        recorded: bool,
+    ) -> None:
+        """Leave a ``percona-release`` the host has installed, held or not, out of the record."""
+        _scratch_host(tmp_path, monkeypatch)
+
+        record = _claim_host(tmp_path, os_, tmp_path / "data", percona_release=status)
+
+        created = (record / "created").read_text().splitlines()
+        assert ("package percona-release" in created) is recorded
+
+    def test_configure_repository_records_no_log_file_below_a_dangling_link(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Leave the log out of the record when its directory links to a volume not mounted yet."""
+        _scratch_host(tmp_path, monkeypatch)
+        (tmp_path / "log").symlink_to(tmp_path / "log-volume")
+
+        record = _claim_host(tmp_path, OperatingSystem.UBUNTU, tmp_path / "data")
+
+        created = (record / "created").read_text().splitlines()
+        assert f"directory {tmp_path / 'data'}" in created
+        assert not [line for line in created if "log" in line]
+
+    def test_configure_repository_replaces_another_run_s_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Record the host afresh when the marker names an earlier run."""
+        _scratch_host(tmp_path, monkeypatch)
+        record = tmp_path / "record"
+        (record / "repositories").mkdir(parents=True)
+        (record / "created").write_text(f"directory {tmp_path / 'stale'}\n")
+        (record / "repositories" / "percona-stale.list").write_text("deb stale\n")
+        (tmp_path / "mongod.om-bootstrap").write_text(f"{OTHER_RUN_ID}\n")
+        (tmp_path / "data").mkdir()
+
+        _claim_host(tmp_path, OperatingSystem.ROCKY, tmp_path / "data")
+
+        assert (record / "created").read_text().splitlines() == [
+            "package percona-release",
+            f"file {tmp_path / 'log' / 'mongod.log'}",
+            "user mongod",
+            "group mongod",
+        ]
+        assert list((record / "repositories").iterdir()) == []
+        assert (tmp_path / "mongod.om-bootstrap").read_text() == f"{RUN_ID}\n"
+
+    def test_a_retried_configure_repository_keeps_the_first_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep the record of the host as it was before the run's first attempt."""
+        sources = _scratch_host(tmp_path, monkeypatch)
+        record = tmp_path / "record"
+        (record / "repositories").mkdir(parents=True)
+        (record / "created").write_text("package percona-release\n")
+        (tmp_path / "mongod.om-bootstrap").write_text(f"{RUN_ID}\n")
+        (sources / "percona-psmdb-80-release.list").write_text("deb psmdb\n")
         action = PackagesInstallStrategy().build_step(
-            "install_package", "node00", _spec(OperatingSystem.UBUNTU)
+            "configure_repository", "node00", _spec(OperatingSystem.ROCKY)
         )
-        bin_dir = _recording_bin(tmp_path, ["apt-get"], real=("mkdir",))
+        bin_dir = _recording_bin(tmp_path, ["dnf", "percona-release"])
 
-        subprocess.run(
-            [_SH, "-c", _body(action.command)],
-            env={"PATH": str(bin_dir)},
-            check=True,
-        )
+        result = _run_step(action, tmp_path, bin_dir)
 
-        assert marker.read_text() == f"{RUN_ID}\n"
+        assert result.returncode == 0, result.stderr
+        assert (record / "created").read_text() == "package percona-release\n"
+        assert list((record / "repositories").iterdir()) == []
+        assert (tmp_path / "mongod.om-bootstrap").read_text() == f"{RUN_ID}\n"
 
     @pytest.mark.parametrize("apt_exit", [0, 100])
     def test_install_package_deletes_its_downloads_once_installed(
@@ -423,9 +713,6 @@ class TestBuildStep:
         """
         downloads = tmp_path / "debs"
         monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(downloads))
-        monkeypatch.setattr(
-            packages, "OWNERSHIP_MARKER_PATH", str(tmp_path / "mongod.om-bootstrap")
-        )
         action = PackagesInstallStrategy().build_step(
             "install_package", "node00", _spec(OperatingSystem.UBUNTU)
         )
@@ -1674,6 +1961,7 @@ class TestPlanRollbackSteps:
             "remove_config",
             "remove_keyfile",
             "purge_package",
+            "restore_repository",
             "remove_data",
         ]
 
@@ -1695,69 +1983,68 @@ class TestRetryPolicy:
 
 
 class TestHasAnythingToRollBack:
-    """Assert rollback is skipped only where install_package cannot have run."""
+    """Assert rollback is skipped only where configure_repository cannot have run."""
 
     @staticmethod
     def _state(
-        configure_repository: StepRecord, install_package: StepRecord
+        pre_check: StepRecord, configure_repository: StepRecord
     ) -> HostBootstrapState:
         return HostBootstrapState(
             host="node00",
             steps=[
-                StepRecord(name="pre_check", status=StepStatus.SUCCEEDED),
+                pre_check,
                 configure_repository,
-                install_package,
+                StepRecord(name="install_package"),
             ],
         )
 
     @pytest.mark.parametrize(
+        "pre_check",
+        [
+            StepRecord(name="pre_check", status=StepStatus.FAILED, attempt_count=1),
+            StepRecord(name="pre_check", status=StepStatus.RUNNING),
+            StepRecord(name="pre_check"),
+        ],
+    )
+    def test_a_host_stopped_at_pre_check_has_nothing_to_undo(
+        self, pre_check: StepRecord
+    ) -> None:
+        """Skip rollback where pre_check has not succeeded.
+
+        The stepper dispatches a host's steps in order, so configure_repository
+        cannot have been sent to this host.
+
+        :param pre_check: The step before it, not succeeded.
+        """
+        state = self._state(pre_check, StepRecord(name="configure_repository"))
+
+        assert PackagesInstallStrategy().has_anything_to_roll_back(state) is False
+
+    @pytest.mark.parametrize(
         "configure_repository",
         [
+            # Accepted by the Tasks API but never saved as dispatched: its record
+            # proves nothing, so the marker-guarded rollback still runs.
+            StepRecord(name="configure_repository"),
             StepRecord(
                 name="configure_repository",
                 status=StepStatus.FAILED,
                 attempt_count=2,
             ),
             StepRecord(name="configure_repository", status=StepStatus.RUNNING),
-            StepRecord(name="configure_repository"),
+            StepRecord(name="configure_repository", status=StepStatus.SUCCEEDED),
         ],
     )
-    def test_a_host_stopped_before_install_package_has_nothing_to_undo(
+    def test_a_host_past_pre_check_is_rolled_back(
         self, configure_repository: StepRecord
     ) -> None:
-        """Skip rollback where a step before install_package has not succeeded.
+        """Roll back once configure_repository could have been sent, whatever it records.
 
-        The stepper dispatches a host's steps in order, so install_package cannot
-        have been sent to this host.
-
-        :param configure_repository: The step before it, not succeeded.
-        """
-        state = self._state(configure_repository, StepRecord(name="install_package"))
-
-        assert PackagesInstallStrategy().has_anything_to_roll_back(state) is False
-
-    @pytest.mark.parametrize(
-        "install_package",
-        [
-            # Accepted by the Tasks API but never saved as dispatched: its record
-            # proves nothing, so the marker-guarded rollback still runs.
-            StepRecord(name="install_package"),
-            StepRecord(
-                name="install_package", status=StepStatus.FAILED, attempt_count=1
-            ),
-            StepRecord(name="install_package", status=StepStatus.RUNNING),
-        ],
-    )
-    def test_a_host_whose_earlier_steps_succeeded_is_rolled_back(
-        self, install_package: StepRecord
-    ) -> None:
-        """Roll back once install_package could have been sent, whatever it records.
-
-        :param install_package: The step, in any state.
+        :param configure_repository: The step, in any state.
         """
         state = self._state(
-            StepRecord(name="configure_repository", status=StepStatus.SUCCEEDED),
-            install_package,
+            StepRecord(name="pre_check", status=StepStatus.SUCCEEDED),
+            configure_repository,
         )
 
         assert PackagesInstallStrategy().has_anything_to_roll_back(state) is True
@@ -1795,7 +2082,7 @@ class TestBuildRollbackStep:
         )
 
         lines = _body(action.command).strip().splitlines()
-        assert lines[-2] == "rm -rf /var/lib/mongo"
+        assert lines[-2] == f"rm -rf {RUN_RECORD_PATH}"
         assert lines[-1] == f"rm -f {OWNERSHIP_MARKER_PATH}"
 
     def test_unknown_rollback_step_name_raises(self) -> None:
@@ -1813,9 +2100,7 @@ class TestBuildRollbackStep:
             "purge_package", "node00", _spec(OperatingSystem.UBUNTU)
         )
 
-        assert "apt-get remove -y --purge percona-server-mongodb" in " ".join(
-            action.command
-        )
+        assert f"{APT_REMOVE} percona-server-mongodb" in " ".join(action.command)
 
     def test_purge_package_uses_dnf_on_rocky(self) -> None:
         """Purge the package through dnf, not apt-get, when rolling back Rocky."""
@@ -1827,6 +2112,33 @@ class TestBuildRollbackStep:
             "dnf remove -y --setopt=clean_requirements_on_remove=True "
             "percona-server-mongodb"
         ) in " ".join(action.command)
+
+    @pytest.mark.parametrize(
+        ("os_", "remove", "repository_dir"),
+        [
+            (
+                OperatingSystem.UBUNTU,
+                f"{APT_REMOVE} percona-release",
+                "/etc/apt/sources.list.d",
+            ),
+            (
+                OperatingSystem.ROCKY,
+                "dnf remove -y percona-release",
+                "/etc/yum.repos.d",
+            ),
+        ],
+    )
+    def test_restore_repository_uses_the_os_s_tools(
+        self, os_: OperatingSystem, remove: str, repository_dir: str
+    ) -> None:
+        """Remove percona-release and put back the OS's own repository directory."""
+        action = PackagesInstallStrategy().build_rollback_step(
+            "restore_repository", "node00", _spec(os_)
+        )
+
+        body = _body(action.command)
+        assert remove in body
+        assert f"rm -f {repository_dir}/percona*" in body
 
 
 def _recording_bin(
@@ -1909,13 +2221,14 @@ class TestPreCheckCommand:
     def paths(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> tuple[Path, Path]:
-        """Point the fixed paths at scratch paths, with a 1-byte minimum."""
+        """Point the fixed paths, the keyFile's included, at scratch paths, with a 1-byte minimum."""
         config = tmp_path / "mongod.conf"
         data = tmp_path / "data"
         os_release = tmp_path / "os-release"
         os_release.write_text(_UBUNTU_22_04)
         monkeypatch.setattr(packages, "OS_RELEASE_PATH", str(os_release))
         monkeypatch.setattr(packages, "CONFIG_PATH", str(config))
+        monkeypatch.setattr(packages, "KEY_FILE_PATH", str(tmp_path / "mongod.key"))
         monkeypatch.setattr(packages, "MIN_DATA_DISK_BYTES", 1)
         monkeypatch.setattr(
             packages,
@@ -2077,16 +2390,18 @@ class TestPreCheckCommand:
             in result.stderr
         )
 
-    def test_fails_when_the_config_file_exists(
-        self, tmp_path: Path, paths: tuple[Path, Path]
+    @pytest.mark.parametrize("name", ["mongod.conf", "mongod.key"])
+    def test_fails_when_the_config_or_key_file_exists(
+        self, tmp_path: Path, paths: tuple[Path, Path], name: str
     ) -> None:
-        """Fail when a mongod.conf from someone else's install is present."""
-        paths[0].write_text("net: {}\n")
+        """Fail when a mongod.conf or keyFile from someone else's install is present."""
+        present = paths[0].with_name(name)
+        present.write_text("net: {}\n")
 
         result = self._run(tmp_path)
 
         assert result.returncode != 0
-        assert "already exists" in result.stderr
+        assert f"{present} already exists" in result.stderr
 
     def test_fails_when_the_data_directory_is_not_empty(
         self, tmp_path: Path, paths: tuple[Path, Path]
@@ -2389,30 +2704,107 @@ class TestRollbackCommands:
     def paths(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> tuple[Path, Path, Path]:
-        """Point the fixed paths at scratch copies holding a config file and data."""
+        """Point the fixed paths, the keyFile's included, at scratch copies holding a config file and data."""
         config = tmp_path / "mongod.conf"
         data = tmp_path / "data"
         marker = tmp_path / "mongod.om-bootstrap"
+        _scratch_host(tmp_path, monkeypatch)
         monkeypatch.setattr(packages, "CONFIG_PATH", str(config))
-        monkeypatch.setattr(packages, "OWNERSHIP_MARKER_PATH", str(marker))
+        monkeypatch.setattr(packages, "KEY_FILE_PATH", str(tmp_path / "mongod.key"))
         monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(tmp_path / "debs"))
         config.write_text("net: {}\n")
         data.mkdir()
         (data / "WiredTiger").write_text("")
+        (tmp_path / "log").mkdir()
+        (tmp_path / "log" / "mongod.log").write_text("")
         return config, data, marker
 
-    def _run(self, tmp_path: Path, step_name: str) -> None:
-        spec = _spec(OperatingSystem.UBUNTU).model_copy(
-            update={"data_path": str(tmp_path / "data")}
+    @staticmethod
+    def _record(
+        tmp_path: Path,
+        *created: str,
+        packages_before: str = "",
+        mongod_group: str = "",
+        data_directory: Path | None = None,
+    ) -> Path:
+        """Write the record ``configure_repository`` leaves, as these lines say.
+
+        :param tmp_path: The test's scratch directory; the record goes in ``record``.
+        :param created: The lines of ``created``, one each.
+        :param packages_before: The body of ``packages``, written even when empty.
+        :param mongod_group: The body of ``mongod-group``, written even when empty.
+        :param data_directory: The data directory the claim saw, recorded by its
+            resolved path, device and inode; ``None`` leaves ``data-directory`` out,
+            as for a data path the host did not have.
+        :return: The record directory.
+        """
+        record = tmp_path / "record"
+        (record / "repositories").mkdir(parents=True)
+        (record / "created").write_text("".join(f"{line}\n" for line in created))
+        (record / "packages").write_text(packages_before)
+        (record / "mongod-group").write_text(mongod_group)
+        if data_directory is not None:
+            identity = data_directory.stat()
+            (record / "data-directory").write_text(
+                f"{data_directory.resolve()}\n{identity.st_dev}:{identity.st_ino}\n"
+            )
+        return record
+
+    @staticmethod
+    def _bin(tmp_path: Path, outputs: dict[str, str] | None = None) -> Path:
+        return _recording_bin(
+            tmp_path,
+            [
+                "systemctl",
+                "apt-get",
+                "dpkg",
+                "dnf",
+                "rpm",
+                "userdel",
+                "groupadd",
+                "gpasswd",
+                "groupdel",
+                "getent",
+            ],
+            outputs,
+            real=("grep", "find", "cp", "cut", "stat"),
+        )
+
+    @staticmethod
+    def _script(tmp_path: Path, fake: str, body: str) -> None:
+        """Make the fake ``fake`` :meth:`_bin` built log its call, then run ``body``."""
+        log = shlex.quote(str(tmp_path / "calls.log"))
+        (tmp_path / "bin" / fake).write_text(
+            f'#!/bin/sh\necho "{fake} $*" >> {log}\n{body}\n'
+        )
+
+    def _fail(self, tmp_path: Path, fake: str, code: int) -> None:
+        """Make the fake ``fake`` :meth:`_bin` built log its call and exit ``code``."""
+        self._script(tmp_path, fake, f"exit {code}")
+
+    def _run(
+        self,
+        tmp_path: Path,
+        step_name: str,
+        os_: OperatingSystem = OperatingSystem.UBUNTU,
+        *,
+        succeeds: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        spec = _spec(os_).model_copy(
+            update={
+                "data_path": str(tmp_path / "data"),
+                "log_path": str(tmp_path / "log" / "mongod.log"),
+            }
         )
         action = PackagesInstallStrategy().build_rollback_step(
             step_name, "node00", spec
         )
         bin_dir = tmp_path / "bin"
         if not bin_dir.exists():
-            _recording_bin(tmp_path, ["systemctl", "apt-get"])
+            self._bin(tmp_path)
         result = _run_step(action, tmp_path, bin_dir)
-        assert result.returncode == 0, result.stderr
+        assert (result.returncode == 0) is succeeds, result.stderr
+        return result
 
     def _run_all(self, tmp_path: Path) -> list[str]:
         """Run every rollback step in order and return the faked commands' calls."""
@@ -2426,7 +2818,7 @@ class TestRollbackCommands:
     ) -> None:
         """Leave a MongoDB this strategy never installed intact."""
         config, data, _marker = paths
-
+        record = self._record(tmp_path, f"directory {data}")
         downloads = tmp_path / "debs"
         downloads.mkdir()
 
@@ -2436,6 +2828,7 @@ class TestRollbackCommands:
         assert config.exists()
         assert downloads.exists()
         assert (data / "WiredTiger").exists()
+        assert record.exists()
 
     def test_leaves_another_runs_install_untouched(
         self, tmp_path: Path, paths: tuple[Path, Path, Path]
@@ -2459,23 +2852,454 @@ class TestRollbackCommands:
         assert (data / "WiredTiger").exists()
         assert marker.read_text() == f"{OTHER_RUN_ID}\n"
 
-    def test_removes_what_it_installed_when_the_marker_holds_its_run(
+    def test_removes_what_the_run_added_and_restores_the_repositories(
         self, tmp_path: Path, paths: tuple[Path, Path, Path]
     ) -> None:
-        """Stop, purge, and remove everything, then the marker, for this run."""
+        """Remove what the record shows the run added, then the record and marker.
+
+        ``percona-release setup`` renamed the host's own Percona repository to
+        ``.bak`` and added the PSMDB one; rollback puts the host's back as it was.
+        """
         config, data, marker = paths
         marker.write_text(f"{RUN_ID}\n")
+        key = tmp_path / "mongod.key"
+        key.write_text("key\n")
+        log_dir = tmp_path / "log"
+        record = self._record(
+            tmp_path,
+            "package percona-release",
+            f"directory {data}",
+            f"directory {log_dir}",
+            "user mongod",
+            "group mongod",
+        )
+        (record / "repositories" / "percona-pmm3-client-release.list").write_text(
+            "deb pmm3\n"
+        )
+        sources = tmp_path / "sources"
+        (sources / "percona-pmm3-client-release.list.bak").write_text("deb pmm3\n")
+        (sources / "percona-psmdb-80-release.list").write_text("deb psmdb\n")
 
         calls = self._run_all(tmp_path)
 
         assert calls == [
             "systemctl disable --now mongod",
-            "apt-get remove -y --purge percona-server-mongodb",
+            "dpkg -s percona-server-mongodb",
+            f"{APT_REMOVE} percona-server-mongodb",
             "apt-get -s autoremove",
+            "getent passwd mongod",
+            "userdel mongod",
+            "getent group mongod",
+            "groupdel mongod",
+            "dpkg -s percona-release",
+            f"{APT_REMOVE} percona-release",
         ]
         assert not config.exists()
+        assert not key.exists()
         assert not data.exists()
+        assert not log_dir.exists()
+        assert [path.name for path in sources.iterdir()] == [
+            "percona-pmm3-client-release.list"
+        ]
+        assert (sources / "percona-pmm3-client-release.list").read_text() == (
+            "deb pmm3\n"
+        )
+        assert not record.exists()
         assert not marker.exists()
+
+    def test_rolls_back_against_the_record_configure_repository_wrote(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Remove what the run added by the record the claim itself left, not one written here."""
+        _config, data, marker = paths
+        log = tmp_path / "log" / "mongod.log"
+        sources = tmp_path / "sources"
+        shutil.rmtree(data)
+        log.unlink()
+        (sources / "percona-pmm3-client-release.list").write_text("deb pmm3\n")
+        record = _claim_host(tmp_path, OperatingSystem.UBUNTU, data)
+        shutil.rmtree(tmp_path / "bin")
+        (tmp_path / "calls.log").unlink(missing_ok=True)
+        (data / "journal").mkdir(parents=True)
+        log.write_text("")
+        key = tmp_path / "mongod.key"
+        key.write_text("key\n")
+        (sources / "percona-pmm3-client-release.list").rename(
+            sources / "percona-pmm3-client-release.list.bak"
+        )
+        (sources / "percona-psmdb-80-release.list").write_text("deb psmdb\n")
+        self._bin(
+            tmp_path,
+            {
+                "apt-get -s autoremove": "Purg curl\nPurg held\nPurg percona-mongodb-mongosh\n"
+            },
+        )
+
+        calls = self._run_all(tmp_path)
+
+        assert calls == [
+            "systemctl disable --now mongod",
+            "dpkg -s percona-server-mongodb",
+            f"{APT_REMOVE} percona-server-mongodb",
+            "apt-get -s autoremove",
+            f"{APT_REMOVE} percona-mongodb-mongosh",
+            "getent passwd mongod",
+            "userdel mongod",
+            "getent group mongod",
+            "groupdel mongod",
+            "dpkg -s percona-release",
+            f"{APT_REMOVE} percona-release",
+        ]
+        assert not data.exists()
+        assert not key.exists()
+        assert not log.exists()
+        assert log.parent.exists()
+        assert [path.name for path in sources.iterdir()] == [
+            "percona-pmm3-client-release.list"
+        ]
+        assert not record.exists()
+        assert not marker.exists()
+
+    def test_keeps_what_the_host_already_had(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Empty a data directory the run did not create, and keep the host's log.
+
+        A data directory ``pre_check`` found empty may be a mount point, which
+        cannot be removed.
+        """
+        _config, data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        (data / "journal").mkdir()
+        (data / "journal" / "WiredTigerLog.1").write_text("")
+        log = tmp_path / "log" / "mongod.log"
+        other = tmp_path / "other"
+        other.mkdir()
+        self._record(tmp_path, f"directory {other}", data_directory=data)
+
+        self._run(tmp_path, "remove_data")
+
+        assert list(data.iterdir()) == []
+        assert log.exists()
+        assert other.exists()
+
+    def test_empties_a_data_directory_reached_through_a_link(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Empty the volume a data path links to, and keep the link."""
+        _config, data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        shutil.rmtree(data)
+        volume = tmp_path / "volume"
+        (volume / "journal").mkdir(parents=True)
+        (volume / "WiredTiger").write_text("")
+        data.symlink_to(volume)
+        self._record(tmp_path, data_directory=volume)
+
+        result = self._run(tmp_path, "remove_data")
+
+        assert data.is_symlink()
+        assert list(volume.iterdir()) == []
+        assert "remove_data: kept" not in result.stderr
+
+    def test_keeps_a_data_directory_that_resolves_elsewhere_now(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Empty nothing when the data path's link points somewhere the claim did not see."""
+        _config, data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        volume = tmp_path / "volume"
+        volume.mkdir()
+        self._record(tmp_path, data_directory=volume)
+        shutil.rmtree(data)
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "keep").write_text("")
+        data.symlink_to(elsewhere)
+
+        self._run(tmp_path, "remove_data")
+
+        assert [path.name for path in elsewhere.iterdir()] == ["keep"]
+
+    def test_keeps_another_directory_made_at_the_same_path(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Empty nothing when another directory, such as a swapped-in volume, is now at the data path."""
+        _config, data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, data_directory=data)
+        data.rename(tmp_path / "claimed")
+        data.mkdir()
+        (data / "keep").write_text("")
+
+        result = self._run(tmp_path, "remove_data")
+
+        assert [path.name for path in data.iterdir()] == ["keep"]
+        assert f"kept what is in {data}, which is not the directory" in result.stderr
+
+    def test_keeps_a_data_directory_the_record_does_not_name(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Empty nothing when the record holds no data directory, as one made before it did."""
+        _config, data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path)
+
+        self._run(tmp_path, "remove_data")
+
+        assert [path.name for path in data.iterdir()] == ["WiredTiger"]
+
+    def test_removes_a_log_file_the_run_created(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Remove the log file alone when the run created it in an existing directory."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        log = tmp_path / "log" / "mongod.log"
+        (tmp_path / "log" / "other.log").write_text("")
+        self._record(tmp_path, f"file {log}")
+
+        self._run(tmp_path, "remove_data")
+
+        assert [path.name for path in (tmp_path / "log").iterdir()] == ["other.log"]
+
+    @pytest.mark.parametrize("os_", SUPPORTED_OSES)
+    def test_removes_a_service_output_directory_the_run_created(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path], os_: OperatingSystem
+    ) -> None:
+        """Remove the directory the service wrote mongod's output to when the run created it."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        (tmp_path / "service" / "mongod.stdout").write_text("")
+        self._record(tmp_path, f"directory {tmp_path / 'service'}")
+
+        self._run(tmp_path, "remove_data", os_)
+
+        assert not (tmp_path / "service").exists()
+
+    def test_keeps_a_service_output_directory_the_host_had(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Keep the service's output directory when the record does not list it."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        (tmp_path / "service" / "mongod.stdout").write_text("")
+        self._record(tmp_path)
+
+        self._run(tmp_path, "remove_data", OperatingSystem.ROCKY)
+
+        assert [path.name for path in (tmp_path / "service").iterdir()] == [
+            "mongod.stdout"
+        ]
+
+    @pytest.mark.parametrize(
+        ("os_", "created", "removal"),
+        [
+            (
+                OperatingSystem.UBUNTU,
+                ["package percona-release"],
+                ["dpkg -s percona-release", f"{APT_REMOVE} percona-release"],
+            ),
+            (
+                OperatingSystem.ROCKY,
+                ["package percona-release"],
+                ["rpm -q percona-release", "dnf remove -y percona-release"],
+            ),
+            (OperatingSystem.UBUNTU, [], []),
+            (OperatingSystem.ROCKY, [], []),
+        ],
+        ids=["ubuntu-run", "rocky-run", "ubuntu-host", "rocky-host"],
+    )
+    def test_restores_the_repositories(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        os_: OperatingSystem,
+        created: list[str],
+        removal: list[str],
+    ) -> None:
+        """Remove ``percona-release`` only when the run installed it, then put the files back.
+
+        A host installed through ``percona-release``, a pmm-client node for one,
+        keeps it.
+        """
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        record = self._record(tmp_path, *created)
+        (record / "repositories" / "percona-pmm3-client-release.repo").write_text(
+            "pmm3\n"
+        )
+        sources = tmp_path / "sources"
+        (sources / "percona-pmm3-client-release.repo.bak").write_text("pmm3\n")
+        (sources / "percona-psmdb-80-release.repo").write_text("psmdb\n")
+
+        self._run(tmp_path, "restore_repository", os_)
+
+        calls = tmp_path / "calls.log"
+        assert (calls.read_text().splitlines() if calls.exists() else []) == removal
+        assert [path.name for path in sources.iterdir()] == [
+            "percona-pmm3-client-release.repo"
+        ]
+        assert (sources / "percona-pmm3-client-release.repo").read_text() == "pmm3\n"
+
+    def test_fails_when_percona_release_cannot_be_removed(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Fail the step before it changes any repository file."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, "package percona-release")
+        sources = tmp_path / "sources"
+        (sources / "percona-psmdb-80-release.list").write_text("deb psmdb\n")
+        self._bin(tmp_path)
+        self._fail(tmp_path, "apt-get", 100)
+
+        self._run(tmp_path, "restore_repository", succeeds=False)
+
+        assert [path.name for path in sources.iterdir()] == [
+            "percona-psmdb-80-release.list"
+        ]
+
+    def test_fails_when_percona_server_mongodb_cannot_be_removed(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Fail the step at the removal, before the run's account goes."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, "user mongod", "group mongod")
+        self._bin(tmp_path)
+        self._fail(tmp_path, "apt-get", 100)
+
+        self._run(tmp_path, "purge_package", succeeds=False)
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == [
+            "dpkg -s percona-server-mongodb",
+            f"{APT_REMOVE} percona-server-mongodb",
+        ]
+
+    def test_skips_a_percona_server_mongodb_that_is_not_installed(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Remove no metapackage a failed install never put on the host."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path)
+        self._bin(tmp_path)
+        self._fail(tmp_path, "dpkg", 1)
+
+        self._run(tmp_path, "purge_package")
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == [
+            "dpkg -s percona-server-mongodb",
+            "apt-get -s autoremove",
+        ]
+
+    @pytest.mark.parametrize(
+        ("group_exit", "gpasswd_exit", "restored"),
+        [
+            (2, 0, ["groupadd -g 990 mongod", "gpasswd -M alice,bob mongod"]),
+            (0, 0, []),
+            (
+                2,
+                3,
+                [
+                    "groupadd -g 990 mongod",
+                    "gpasswd -M alice,bob mongod",
+                    "groupdel mongod",
+                ],
+            ),
+        ],
+        ids=["gone", "still-there", "members-not-set"],
+    )
+    def test_puts_back_the_host_s_mongod_group(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        group_exit: int,
+        gpasswd_exit: int,
+        restored: list[str],
+    ) -> None:
+        """Create the host's ``mongod`` group again only when deleting the run's user took it.
+
+        A group whose members cannot be set is deleted again and the step fails,
+        so its retry creates it afresh.
+        """
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, "user mongod", mongod_group="mongod:x:990:alice,bob\n")
+        self._bin(tmp_path)
+        self._script(tmp_path, "getent", f'[ "$1" = passwd ] || exit {group_exit}')
+        self._fail(tmp_path, "gpasswd", gpasswd_exit)
+
+        self._run(tmp_path, "purge_package", succeeds=not gpasswd_exit)
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == [
+            "dpkg -s percona-server-mongodb",
+            f"{APT_REMOVE} percona-server-mongodb",
+            "apt-get -s autoremove",
+            "getent passwd mongod",
+            "userdel mongod",
+            "getent group mongod",
+            *restored,
+        ]
+
+    @pytest.mark.parametrize(
+        ("fake", "body", "last_call"),
+        [
+            ("apt-get", '[ "$1" != -s ] || exit 100', "apt-get -s autoremove"),
+            ("userdel", "exit 8", "userdel mongod"),
+        ],
+        ids=["autoremove-plan", "userdel"],
+    )
+    def test_fails_when_a_later_removal_fails(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        fake: str,
+        body: str,
+        last_call: str,
+    ) -> None:
+        """Fail the step when apt cannot plan the autoremove or ``userdel`` fails."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, "user mongod", "group mongod")
+        self._bin(tmp_path)
+        self._script(tmp_path, fake, body)
+
+        self._run(tmp_path, "purge_package", succeeds=False)
+
+        assert (tmp_path / "calls.log").read_text().splitlines()[-1] == last_call
+
+    def test_skips_a_mongod_user_a_retry_finds_gone(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Delete no ``mongod`` user that an earlier attempt already deleted."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, "user mongod")
+        self._bin(tmp_path)
+        self._fail(tmp_path, "getent", 2)
+
+        self._run(tmp_path, "purge_package")
+
+        calls = (tmp_path / "calls.log").read_text().splitlines()
+        assert "getent passwd mongod" in calls
+        assert "userdel mongod" not in calls
+
+    def test_keeps_the_repositories_without_a_record(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Change no repository file when there is no record to restore from."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        sources = tmp_path / "sources"
+        (sources / "percona-psmdb-80-release.list").write_text("deb psmdb\n")
+
+        self._run(tmp_path, "restore_repository")
+
+        assert [path.name for path in sources.iterdir()] == [
+            "percona-psmdb-80-release.list"
+        ]
 
     def test_deletes_what_a_failed_install_downloaded(
         self, tmp_path: Path, paths: tuple[Path, Path, Path]
@@ -2492,39 +3316,72 @@ class TestRollbackCommands:
 
         assert not downloads.exists()
 
+    @staticmethod
+    def _autoremove(verb: str) -> str:
+        return "".join(
+            f"{verb} {line}\n"
+            for line in [
+                "percona-server-mongodb-mongos [8.0.4-2.noble]",
+                "percona-server-mongodb-server [8.0.4-2.noble]",
+                "percona-telemetry-agent [1.0.17-1.noble]",
+                "logrotate [3.21.0-2build1]",
+                "percona-backup-mongodb [2.9.0-1.noble]",
+                "percona-mongodb-mongosh [2.10.0.noble]",
+                "percona-server-mongodb-tools [8.0.4-2.noble]",
+                "libc6:i386 [2.39-0ubuntu8]",
+            ]
+        )
+
     @pytest.mark.parametrize("verb", ["Remv", "Purg"])
-    def test_purges_the_psmdb_packages_apt_no_longer_needs(
+    def test_purges_the_unused_packages_the_host_did_not_have(
         self, tmp_path: Path, paths: tuple[Path, Path, Path], verb: str
     ) -> None:
-        """Purge mongod and the rest of the metapackage's packages, nothing else.
+        """Purge every package apt no longer needs that the host did not have before.
 
-        An unused package outside the PSMDB family may predate the run, so it stays.
         apt says ``Purg`` rather than ``Remv`` on a host that sets
         ``APT::Get::Purge``.
         """
         _config, _data, marker = paths
         marker.write_text(f"{RUN_ID}\n")
-        packages_unused = [
-            "percona-server-mongodb-mongos [8.0.4-2.noble]",
-            "percona-server-mongodb-server [8.0.4-2.noble]",
-            "percona-telemetry-agent [1.0.17-1.noble]",
-            "logrotate [3.21.0-2build1]",
-            "percona-backup-mongodb [2.9.0-1.noble]",
-            "percona-mongodb-mongosh [2.10.0.noble]",
-            "percona-server-mongodb-tools [8.0.4-2.noble]",
-        ]
-        autoremove = "".join(f"{verb} {line}\n" for line in packages_unused)
-        _recording_bin(
-            tmp_path, ["apt-get"], outputs={"apt-get -s autoremove": autoremove}
+        self._record(
+            tmp_path,
+            packages_before="curl\nlibc6\nlibc6:i386\npercona-backup-mongodb\n",
         )
+        self._bin(tmp_path, {"apt-get -s autoremove": self._autoremove(verb)})
 
         self._run(tmp_path, "purge_package")
 
         assert (tmp_path / "calls.log").read_text().splitlines() == [
-            "apt-get remove -y --purge percona-server-mongodb",
+            "dpkg -s percona-server-mongodb",
+            f"{APT_REMOVE} percona-server-mongodb",
             "apt-get -s autoremove",
             (
-                "apt-get remove -y --purge percona-server-mongodb-mongos"
+                f"{APT_REMOVE} percona-server-mongodb-mongos"
+                " percona-server-mongodb-server percona-telemetry-agent logrotate"
+                " percona-mongodb-mongosh percona-server-mongodb-tools"
+            ),
+        ]
+
+    def test_purges_only_the_psmdb_packages_without_a_record(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Purge mongod and the rest of the metapackage's packages, nothing else.
+
+        Without a record, an unused package outside the PSMDB family may predate
+        the run, so it stays.
+        """
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._bin(tmp_path, {"apt-get -s autoremove": self._autoremove("Remv")})
+
+        self._run(tmp_path, "purge_package")
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == [
+            "dpkg -s percona-server-mongodb",
+            f"{APT_REMOVE} percona-server-mongodb",
+            "apt-get -s autoremove",
+            (
+                f"{APT_REMOVE} percona-server-mongodb-mongos"
                 " percona-server-mongodb-server percona-telemetry-agent"
                 " percona-mongodb-mongosh percona-server-mongodb-tools"
             ),

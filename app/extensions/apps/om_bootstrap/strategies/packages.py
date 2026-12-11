@@ -34,20 +34,24 @@ below writes only ``security.authorization``/``keyFile`` (intra-cluster auth),
 on from mongod's first start, never an encryption block, so a run today gets
 neither.
 
-Rollback never touches a MongoDB this run did not install: ``pre_check``
-refuses a host that already has one (:data:`CONFIG_PATH`, a non-empty
+Rollback never touches a MongoDB this run did not install: ``pre_check`` refuses a host
+that already has one (:data:`CONFIG_PATH`, :data:`KEY_FILE_PATH`, a non-empty
 ``spec.data_path``, or ``mongod`` on ``PATH`` or in :data:`EXTRA_MONGOD_DIRS`),
-``install_package`` then writes this run's id to :data:`OWNERSHIP_MARKER_PATH`
-before installing anything, and every rollback step is a no-op on a host whose
-marker does not hold this run's id. The marker outlives a successful run, so a
-later run that fails ``pre_check`` on the same host and rolls back leaves the
-earlier run's MongoDB intact.
+``configure_repository`` then records the host's state in :data:`RUN_RECORD_PATH` and
+writes this run's id to :data:`OWNERSHIP_MARKER_PATH` before changing anything, and
+every rollback step is a no-op on a host whose marker does not hold this run's id. The
+rollback steps that purge packages, remove directories and accounts, and restore
+repository files read that record, so what the host already had stays. The marker
+outlives a successful run, so a later run that fails ``pre_check`` on the same host and
+rolls back leaves the earlier run's MongoDB intact.
 """
 
 import base64
 import json
 import posixpath
 import shlex
+from collections.abc import Mapping
+from enum import StrEnum
 from typing import Any
 
 from app.extensions.apps.om_bootstrap.releases import (
@@ -66,6 +70,8 @@ from app.extensions.apps.om_bootstrap.strategy import (
 #: The step that only inspects the host, so a retry fails the same way.
 PRE_CHECK = "pre_check"
 #: The first step that changes what rollback undoes; see ``has_anything_to_roll_back``.
+CONFIGURE_REPOSITORY = "configure_repository"
+#: The step that installs PSMDB's packages.
 INSTALL_PACKAGE = "install_package"
 #: The run step forming the replica set and creating its users, on the seed.
 INITIATE_REPLICA_SET = "initiate_replica_set"
@@ -87,16 +93,53 @@ KEY_FILE_PATH = "/etc/mongod.key"
 #: Fixed for the same reason as :data:`KEY_FILE_PATH`.
 CONFIG_PATH = "/etc/mongod.conf"
 
-#: Written by ``install_package``, holding the run's id, once ``pre_check`` has
-#: proven the host had no MongoDB of its own. Every rollback step first checks
+#: Written by ``configure_repository``, holding the run's id, once ``pre_check``
+#: has proven the host had no MongoDB of its own. Every rollback step first checks
 #: that it holds its own run's id, so rolling back a host this run never
 #: installed on removes nothing; ``remove_data``, the last rollback step,
 #: deletes it.
 OWNERSHIP_MARKER_PATH = "/etc/mongod.om-bootstrap"
 
+#: Where ``configure_repository`` records the host's state before the run changes
+#: it (see :func:`_record_and_claim`); ``remove_data`` deletes it before the marker.
+RUN_RECORD_PATH = "/var/lib/om-bootstrap"
+
+
+class _RecordEntry(StrEnum):
+    """Name the entries of :data:`RUN_RECORD_PATH`; :func:`_record_and_claim` says what each holds."""
+
+    CREATED = "created"
+    PACKAGES = "packages"
+    REPOSITORIES = "repositories"
+    MONGOD_GROUP = "mongod-group"
+    DATA_DIRECTORY = "data-directory"
+
+
+#: Prints the current directory's resolved path, then its device and inode, so another
+#: volume mounted at the same path since the claim does not match.
+_DIRECTORY_IDENTITY = "pwd -P && stat -c '%d:%i' ."
+
+#: Keeps ``apt-get remove`` from also removing every package apt reports unused, which
+#: a host's own ``APT::Get::AutomaticRemove`` would otherwise ask for.
+_APT_REMOVE = "apt-get remove -y --purge -o APT::Get::AutomaticRemove=false"
+
+#: Where ``percona-release`` writes its repository files, named ``percona*``.
+PERCONA_REPOSITORY_DIRS = {
+    OperatingSystem.UBUNTU: "/etc/apt/sources.list.d",
+    OperatingSystem.ROCKY: "/etc/yum.repos.d",
+}
+
+#: Where the packaged ``mongod.service`` writes mongod's stdout and stderr, as
+#: ``STDOUT``/``STDERR`` in ``/etc/default/mongod`` (Ubuntu) and
+#: ``/etc/sysconfig/mongod`` (Rocky) set it, whatever ``spec.log_path`` says.
+SERVICE_OUTPUT_DIRS = {
+    OperatingSystem.UBUNTU: "/var/log/mongodb",
+    OperatingSystem.ROCKY: "/var/log/mongo",
+}
+
 #: The packages ``percona-server-mongodb`` pulls in, as an awk regex over package
-#: names. apt's unused list can hold anything orphaned on the host, so rollback
-#: purges only the PSMDB packages in it.
+#: names. apt's unused list can hold anything orphaned on the host, so a rollback
+#: with no record of the host's packages purges only the PSMDB packages in it.
 _PSMDB_PACKAGES_ERE = "^percona-(server-mongodb-|mongodb-mongosh$|telemetry-agent$)"
 
 #: Where apt downloads the .debs ``install_package`` installs, in place of its
@@ -759,6 +802,18 @@ def _require_run_id(spec: BootstrapSpec, step_name: str) -> str:
     return str(spec.run_id)
 
 
+def _marker_holds(run_id: str) -> str:
+    """Return a shell test passing when :data:`OWNERSHIP_MARKER_PATH` holds ``run_id``.
+
+    :param run_id: The run to look for.
+    :return: The test.
+    """
+    return (
+        f'[ "$(cat {shlex.quote(OWNERSHIP_MARKER_PATH)} 2>/dev/null)"'
+        f" = {shlex.quote(run_id)} ]"
+    )
+
+
 def _owned_step(body: str, run_id: str, *, timeout_s: int = 30) -> StepAction:
     """Build a rollback step that does nothing on a host this run never installed.
 
@@ -768,8 +823,175 @@ def _owned_step(body: str, run_id: str, *, timeout_s: int = 30) -> StepAction:
     :return: A step running ``body`` only when :data:`OWNERSHIP_MARKER_PATH`
         holds ``run_id``.
     """
-    guard = f'[ "$(cat {OWNERSHIP_MARKER_PATH} 2>/dev/null)" = {shlex.quote(run_id)} ]'
-    return _shell_step(f"{guard} || exit 0\n{body}\n", timeout_s=timeout_s)
+    return _shell_step(
+        f"{_marker_holds(run_id)} || exit 0\n{body}\n", timeout_s=timeout_s
+    )
+
+
+def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
+    """Build the lines recording the host's state in :data:`RUN_RECORD_PATH`, then claiming it.
+
+    Skipped once :data:`OWNERSHIP_MARKER_PATH` holds ``run_id``, so a retry keeps the
+    first attempt's record; the marker is written last. ``created`` lists what the host
+    lacks, one ``<kind> <name>`` line each: ``package percona-release``, the highest
+    missing ``directory`` on the data and log paths and on the OS's
+    :data:`SERVICE_OUTPUT_DIRS` entry, the log ``file`` when its directory is there, and
+    the ``user`` and ``group`` named ``mongod``. ``packages`` lists every Ubuntu package
+    dpkg has installed, held ones included, each by name and, where dpkg qualifies it,
+    by ``name:arch`` too, the form apt uses for another architecture's package;
+    ``repositories`` holds a copy of each Percona repository file; ``mongod-group``
+    holds the host's own ``mongod`` group, as ``getent`` prints it; and
+    ``data-directory`` holds where a data directory the host already had resolves, links
+    followed, then its device and inode. A dangling link on a path counts as there, so
+    rollback never removes it, and nothing missing below one is recorded, since removing
+    it would follow the link. A failed package listing fails the step before the record
+    or the marker is touched.
+
+    :param spec: The host's bootstrap spec; its OS, data path and log path are read.
+    :param run_id: The run claiming the host.
+    :return: The shell lines.
+    """
+    record = shlex.quote(RUN_RECORD_PATH)
+    repositories = _record_entry(_RecordEntry.REPOSITORIES)
+    marker = shlex.quote(OWNERSHIP_MARKER_PATH)
+    data = shlex.quote(spec.data_path)
+    log_path = shlex.quote(spec.log_path)
+    log_directory = shlex.quote(posixpath.dirname(spec.log_path))
+    directories = " ".join(
+        shlex.quote(path)
+        for path in dict.fromkeys(
+            posixpath.normpath(path)
+            for path in (
+                spec.data_path,
+                posixpath.dirname(spec.log_path),
+                _os_path(SERVICE_OUTPUT_DIRS, spec.os),
+            )
+        )
+    )
+    if spec.os is OperatingSystem.UBUNTU:
+        status = (
+            "dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${binary:Package}\\n'"
+        )
+        installed = f"{status} percona-release 2>/dev/null | grep -q '^.[^nc]'"
+        listing = [f"  inventory=$({status})"]
+        packages = [
+            (
+                "  printf '%s\\n' \"$inventory\" | awk '$1 ~ /^.[^nc]/"
+                " { print $2; if (NF > 2 && $3 != $2) print $3 }'"
+                f" > {_record_entry(_RecordEntry.PACKAGES)}"
+            ),
+        ]
+    else:
+        installed = "rpm -q percona-release >/dev/null 2>&1"
+        listing: list[str] = []
+        packages: list[str] = []
+    return "\n".join(
+        [
+            f"if ! {_marker_holds(run_id)}; then",
+            *listing,
+            f"  rm -rf {record}",
+            f"  mkdir -p -m 0700 {repositories}",
+            "  {",
+            f"    {installed} || echo 'package percona-release'",
+            f"    for p in {directories}; do",
+            "      top=''",
+            (
+                '      while [ ! -e "$p" ] && [ ! -L "$p" ]; do'
+                ' top=$p; p=$(dirname "$p"); done'
+            ),
+            '      [ -z "$top" ] || [ ! -e "$p" ] || printf \'directory %s\\n\' "$top"',
+            "    done",
+            (
+                f"    [ ! -d {log_directory} ] || [ -e {log_path} ] || [ -L {log_path} ]"
+                f" || printf 'file %s\\n' {log_path}"
+            ),
+            "    getent passwd mongod >/dev/null || echo user mongod",
+            "    getent group mongod >/dev/null || echo group mongod",
+            f"  }} > {_record_entry(_RecordEntry.CREATED)}",
+            *packages,
+            (
+                f"  getent group mongod > {_record_entry(_RecordEntry.MONGOD_GROUP)} || true"
+            ),
+            (
+                f"  if [ -d {data} ]; then (cd -P -- {data} && {_DIRECTORY_IDENTITY})"
+                f" > {_record_entry(_RecordEntry.DATA_DIRECTORY)}; fi"
+            ),
+            f"  for f in {_percona_repository_files(spec.os)}; do",
+            f'    if [ -e "$f" ]; then cp -p "$f" {repositories}/; fi',
+            "  done",
+            f"  printf '%s\\n' {shlex.quote(run_id)} > {marker}",
+            "fi",
+        ]
+    )
+
+
+def _os_path(paths: Mapping[OperatingSystem, str], os_: OperatingSystem) -> str:
+    """Return ``os_``'s entry in a per-OS table such as :data:`SERVICE_OUTPUT_DIRS`.
+
+    :param paths: The table.
+    :param os_: The host's OS.
+    :return: The path.
+    :raises ValueError: If ``os_`` is not a supported :class:`OperatingSystem`.
+    """
+    try:
+        return paths[os_]
+    except KeyError:
+        raise ValueError(f"unsupported OperatingSystem: {os_!r}") from None
+
+
+def _percona_repository_files(os_: OperatingSystem) -> str:
+    """Return the shell word matching ``percona-release``'s repository files on ``os_``.
+
+    :param os_: The host's OS.
+    :return: The word, its ``*`` left for the shell to expand.
+    :raises ValueError: If ``os_`` is not a supported :class:`OperatingSystem`.
+    """
+    return _glob_word(
+        posixpath.join(_os_path(PERCONA_REPOSITORY_DIRS, os_), "percona*")
+    )
+
+
+def _record_entry(name: _RecordEntry) -> str:
+    """Return the shell-quoted path of the entry ``name`` in :data:`RUN_RECORD_PATH`.
+
+    :param name: The entry.
+    :return: The quoted path.
+    """
+    return shlex.quote(posixpath.join(RUN_RECORD_PATH, name))
+
+
+def _recorded(entry: str) -> str:
+    """Build a shell test passing when :data:`RUN_RECORD_PATH`'s ``created`` lists ``entry``.
+
+    :param entry: A whole ``created`` line, such as ``user mongod``.
+    :return: The test, which also fails when there is no record.
+    """
+    created = _record_entry(_RecordEntry.CREATED)
+    return f"grep -qxF {shlex.quote(entry)} {created} 2>/dev/null"
+
+
+def _remove_created_directory(directory: str, otherwise: str) -> str:
+    """Build the lines removing the highest directory on ``directory``'s path the run created.
+
+    The record is asked about ``directory`` and each of its ancestors in turn, never
+    read for a path, so nothing off that path can be removed.
+
+    :param directory: A directory below ``/`` the run may have created, with its
+        parents; for ``/`` itself the lines would not parse.
+    :param otherwise: The shell lines to run when the run created none of them.
+    :return: The shell lines.
+    """
+    candidates = []
+    path = posixpath.normpath(directory)
+    while path not in ("/", "."):
+        candidates.append(path)
+        path = posixpath.dirname(path)
+    lines = []
+    for index, candidate in enumerate(reversed(candidates)):
+        keyword = "elif" if index else "if"
+        lines.append(f"{keyword} {_recorded(f'directory {candidate}')}; then")
+        lines.append(f"  rm -rf {shlex.quote(candidate)}")
+    return "\n".join([*lines, "else", f"  {otherwise}", "fi"])
 
 
 class PackagesInstallStrategy:
@@ -787,7 +1009,7 @@ class PackagesInstallStrategy:
         """
         return [
             PRE_CHECK,
-            "configure_repository",
+            CONFIGURE_REPOSITORY,
             INSTALL_PACKAGE,
             "distribute_keyfile",
             "configure_mongod",
@@ -816,12 +1038,12 @@ class PackagesInstallStrategy:
         :raises ValueError: If ``step_name`` is not one of :meth:`plan_steps`'
             names, ``spec.os`` is not a supported :class:`OperatingSystem`,
             ``distribute_keyfile`` is built without ``params["key_file_content"]``,
-            or ``install_package`` is built without ``spec.run_id``.
+            or ``configure_repository`` is built without ``spec.run_id``.
         """
         builders = {
             "distribute_keyfile": lambda s: self._distribute_keyfile(s, params),
             PRE_CHECK: lambda s: self._pre_check(s, host),
-            "configure_repository": self._configure_repository,
+            CONFIGURE_REPOSITORY: self._configure_repository,
             INSTALL_PACKAGE: self._install_package,
             "configure_mongod": lambda s: self._configure_mongod(s, host),
             "start_service": self._start_service,
@@ -881,12 +1103,13 @@ class PackagesInstallStrategy:
           ``spec.mongodb_version`` - see :func:`_os_release_check`.
         - **OS**: the OS's package manager is present, and on Ubuntu ``curl``,
           which ``configure_repository`` downloads ``percona-release`` with.
-        - **Path**: no MongoDB already lives on the host — no ``mongod`` on
-          ``PATH`` or in :data:`EXTRA_MONGOD_DIRS`, no :data:`CONFIG_PATH`, and
-          ``spec.data_path`` absent or empty. This is also what makes rollback
-          safe: ``install_package`` claims the host for its run with
-          :data:`OWNERSHIP_MARKER_PATH` only after this passed, and rollback
-          removes nothing unless that marker holds its own run's id.
+        - **Path**: no MongoDB already lives on the host — no ``mongod`` on ``PATH`` or
+          in :data:`EXTRA_MONGOD_DIRS`, no :data:`CONFIG_PATH` or :data:`KEY_FILE_PATH`,
+          which ``configure_mongod`` and ``distribute_keyfile`` would overwrite and
+          rollback remove, and ``spec.data_path`` absent or empty. This is also what
+          makes rollback safe: ``configure_repository`` claims the host for its run with
+          :data:`OWNERSHIP_MARKER_PATH` only after this passed, and rollback removes
+          nothing unless that marker holds its own run's id.
         - **Disk space**: at least :data:`MIN_DATA_DISK_BYTES` free on the
           filesystem ``spec.data_path`` will live on — that of its nearest
           existing ancestor, since on a fresh host the path itself does not
@@ -921,9 +1144,10 @@ class PackagesInstallStrategy:
                     for tool in tools
                 ),
                 _existing_mongod_check(),
-                (
-                    f"if [ -e {CONFIG_PATH} ]; then "
-                    f'echo "pre_check: {CONFIG_PATH} already exists" >&2; exit 1; fi'
+                *(
+                    f"if [ -e {path} ]; then "
+                    f'echo "pre_check: {path} already exists" >&2; exit 1; fi'
+                    for path in (CONFIG_PATH, KEY_FILE_PATH)
                 ),
                 (
                     f'if [ -d {data_path} ] && [ -n "$(ls -A {data_path})" ]; then '
@@ -951,19 +1175,27 @@ class PackagesInstallStrategy:
         return _shell_step(body)
 
     def _configure_repository(self, spec: BootstrapSpec) -> StepAction:
-        """Install ``percona-release`` and enable the requested PSMDB channel.
+        """Claim the host for this run, then install ``percona-release`` and enable the PSMDB channel.
+
+        The claim records the host's state first (see :func:`_record_and_claim`),
+        so rollback can put back what ``percona-release setup`` changes: it
+        disables every other Percona repository on the host before enabling the
+        channel.
 
         On Ubuntu its .deb is downloaded to a ``mktemp`` file removed when the step
-        exits, failed, timed out or not: no rollback step could remove it, since
-        rollback does nothing on a host where ``install_package`` never started.
+        exits, failed, timed out or not, since no rollback step looks for it.
 
-        :param spec: The host's bootstrap spec; its OS and MongoDB version are read.
+        :param spec: The host's bootstrap spec; its OS, MongoDB version, run id,
+            data path and log path are read.
         :return: The step action.
-        :raises ValueError: If ``spec.os`` is not a supported :class:`OperatingSystem`.
+        :raises ValueError: If ``spec.os`` is not a supported :class:`OperatingSystem`,
+            or ``spec.run_id`` is ``None``.
         """
+        claim = _record_and_claim(spec, _require_run_id(spec, CONFIGURE_REPOSITORY))
         channel = _psmdb_channel(spec.mongodb_version)
         if spec.os is OperatingSystem.UBUNTU:
             command = (
+                f"{claim}\n"
                 "pkg=\n"
                 'trap \'[ -z "$pkg" ] || rm -f "$pkg"\' EXIT\n'
                 # sh runs no EXIT trap when a signal kills it, as the step timeout does.
@@ -976,6 +1208,7 @@ class PackagesInstallStrategy:
             )
         elif spec.os is OperatingSystem.ROCKY:
             command = (
+                f"{claim}\n"
                 "dnf install -y "
                 "https://repo.percona.com/yum/percona-release-latest.noarch.rpm && "
                 f"percona-release setup -y {shlex.quote(channel)}"
@@ -985,20 +1218,17 @@ class PackagesInstallStrategy:
         return _shell_step(command, timeout_s=120)
 
     def _install_package(self, spec: BootstrapSpec) -> StepAction:
-        """Claim the host for this run, then install ``percona-server-mongodb``.
+        """Install ``percona-server-mongodb``.
 
-        The marker, holding the run's id, goes first so a rollback of a
-        half-finished install still cleans up. It is only ever written after
-        ``pre_check`` proved the host had no MongoDB of its own — see the module
-        docstring. On Ubuntu, apt downloads into :data:`APT_DOWNLOAD_PATH`, deleted
-        once the install succeeds; a failed attempt leaves it for the retry to reuse
-        and for ``purge_package`` to delete.
+        ``configure_repository`` has already claimed the host, so a rollback of a
+        half-finished install still cleans up. On Ubuntu, apt downloads into
+        :data:`APT_DOWNLOAD_PATH`, deleted once the install succeeds; a failed
+        attempt leaves it for the retry to reuse and for ``purge_package`` to delete.
 
-        :param spec: The host's bootstrap spec; its OS and run id are read.
+        :param spec: The host's bootstrap spec; its OS is read.
         :return: The step action.
-        :raises ValueError: If ``spec.run_id`` is ``None``.
+        :raises ValueError: If ``spec.os`` is not a supported :class:`OperatingSystem`.
         """
-        run_id = _require_run_id(spec, INSTALL_PACKAGE)
         pkg_manager = self._require_package_manager(spec.os)
         if pkg_manager == "apt-get":
             install = (
@@ -1010,10 +1240,7 @@ class PackagesInstallStrategy:
             )
         else:
             install = "dnf install -y percona-server-mongodb"
-        return _shell_step(
-            f"printf '%s\\n' {shlex.quote(run_id)} > {OWNERSHIP_MARKER_PATH}\n{install}",
-            timeout_s=300,
-        )
+        return _shell_step(install, timeout_s=300)
 
     def _configure_mongod(self, spec: BootstrapSpec, host: str) -> StepAction:
         """Write ``mongod.conf`` enabling replication, authorization and the keyFile.
@@ -1074,10 +1301,9 @@ class PackagesInstallStrategy:
         Failed to open <path>``) if the directory the configured log path names
         does not already exist, and ``start_service`` again reports success
         regardless, for the same reason. The package's own post-install cannot
-        be assumed to have created it: it defaults to a directory
-        (``/var/log/mongo`` on both Ubuntu and Rocky) that only matches
-        ``spec.log_path`` by coincidence, and the wizard's own default
-        (``/var/log/mongodb/mongod.log``) does not.
+        be assumed to have created it: its own output goes to
+        :data:`SERVICE_OUTPUT_DIRS`, which matches ``spec.log_path``'s directory
+        only by coincidence.
 
         :param spec: The host's bootstrap spec.
         :param host: The host being configured, which decides its ``bindIp``.
@@ -1288,10 +1514,10 @@ class PackagesInstallStrategy:
 
         The reverse of :meth:`plan_steps`, undoing what a host's forward steps
         did rather than mirroring their names one-for-one: there is nothing to
-        undo for ``pre_check``/``verify`` (read-only), and ``configure_repository``
-        is left alone deliberately — removing ``percona-release`` would affect
-        anything else on the host that depends on it, well outside this run's
-        blast radius.
+        undo for ``pre_check``/``verify`` (read-only). ``purge_package``,
+        ``restore_repository`` and ``remove_data`` read :data:`RUN_RECORD_PATH` for
+        what the run added or changed, so ``percona-release``, the Percona
+        repositories and the directories the host already had stay.
 
         Every step is a no-op on a host whose :data:`OWNERSHIP_MARKER_PATH`
         does not hold this run's id — see the module docstring.
@@ -1304,6 +1530,7 @@ class PackagesInstallStrategy:
             "remove_config",
             "remove_keyfile",
             "purge_package",
+            "restore_repository",
             "remove_data",
         ]
 
@@ -1329,6 +1556,7 @@ class PackagesInstallStrategy:
             "remove_config": self._rollback_remove_config,
             "remove_keyfile": self._rollback_remove_keyfile,
             "purge_package": self._rollback_purge_package,
+            "restore_repository": self._rollback_restore_repository,
             "remove_data": self._rollback_remove_data,
         }
         try:
@@ -1353,25 +1581,23 @@ class PackagesInstallStrategy:
         return step_name != PRE_CHECK
 
     def has_anything_to_roll_back(self, state: HostBootstrapState) -> bool:
-        """Report whether ``install_package`` can have run on this host.
+        """Report whether ``configure_repository`` can have run on this host.
 
-        It plants :data:`OWNERSHIP_MARKER_PATH` before the package manager runs, and
+        It plants :data:`OWNERSHIP_MARKER_PATH` before it changes anything, and
         every rollback step is a no-op on a host whose marker does not hold this
-        run's id. The steps before it change nothing rollback would undo:
-        ``pre_check`` only reads, and ``configure_repository`` is deliberately left
-        in place (see :meth:`plan_rollback_steps`).
+        run's id. ``pre_check``, the only step before it, only reads.
 
         Only a host where a step before it has not succeeded is proven untouched:
         PMM's stepper dispatches a host's steps in order, each once every step
-        before it has succeeded or been skipped. ``install_package``'s own record
-        proves nothing, since the Tasks API can accept it before its attempt is
-        saved; there the marker makes the rollback a no-op if nothing was installed.
+        before it has succeeded or been skipped. ``configure_repository``'s own
+        record proves nothing, since the Tasks API can accept it before its attempt
+        is saved; there the marker makes the rollback a no-op if nothing changed.
 
         :param state: The host's progress so far.
         :return: Whether its rollback steps may have anything to undo.
         """
         for step in state.steps:
-            if step.name == INSTALL_PACKAGE:
+            if step.name == CONFIGURE_REPOSITORY:
                 return True
             if step.status not in (StepStatus.SUCCEEDED, StepStatus.SKIPPED):
                 return False
@@ -1407,18 +1633,28 @@ class PackagesInstallStrategy:
         return _owned_step(f"rm -f {KEY_FILE_PATH}", run_id)
 
     def _rollback_purge_package(self, spec: BootstrapSpec, run_id: str) -> StepAction:
-        """Purge the ``percona-server-mongodb`` package ``install_package`` installed.
+        """Purge what ``install_package`` installed, and the ``mongod`` account the run created.
 
         Tolerant of the install itself having failed part-way: the marker is
-        planted before the package manager runs, so a host whose
+        planted before any package manager runs, so a host whose
         ``install_package`` failed still rolls back, and the purge tolerates a
         package that never landed.
 
         ``percona-server-mongodb`` is a metapackage: removing it with apt leaves
         mongod, mongos, the tools and mongosh installed, so apt also purges those
-        it then reports unused. dnf removes every dependency only the install
-        needed itself, with ``clean_requirements_on_remove``, set here so the
-        host's ``dnf.conf`` cannot turn it off.
+        it then reports unused and :data:`RUN_RECORD_PATH` does not list as
+        installed before the run; without that list, only the PSMDB packages
+        among them. dnf removes every dependency only the install needed itself,
+        with ``clean_requirements_on_remove``, set here so the host's ``dnf.conf``
+        cannot turn it off. The metapackage is removed only while it is installed.
+        A removal that fails, on a held package manager lock for one, fails the
+        step, so the record stays for a retry, and so do an autoremove plan apt
+        cannot make and a failed ``userdel``. Then the ``mongod`` user and group
+        go, when the record shows the run created them; a group another account
+        has as its primary group stays. A ``mongod`` group the host had, which
+        ``userdel`` deletes with the user, is created again with its group ID and
+        members, and deleted again when its members cannot be set, so a retry
+        starts over.
 
         On Ubuntu it first deletes :data:`APT_DOWNLOAD_PATH`, the .debs a failed
         install downloaded, its dependencies' included.
@@ -1428,33 +1664,136 @@ class PackagesInstallStrategy:
         :return: The step action.
         """
         pkg_manager = self._require_package_manager(spec.os)
+        before = _record_entry(_RecordEntry.PACKAGES)
+        kept_group = _record_entry(_RecordEntry.MONGOD_GROUP)
         if pkg_manager == "apt-get":
-            remove = "\n".join(
-                [
-                    # First, so a purge stuck past its timeout cannot keep it.
-                    f"rm -rf {APT_DOWNLOAD_PATH}",
-                    "apt-get remove -y --purge percona-server-mongodb || true",
-                    (
-                        "unused=$(apt-get -s autoremove 2>/dev/null"
-                        f" | awk -v re={shlex.quote(_PSMDB_PACKAGES_ERE)}"
-                        ' \'($1 == "Remv" || $1 == "Purg") && $2 ~ re { print $2 }\')'
-                    ),
-                    '[ -z "$unused" ] || apt-get remove -y --purge $unused || true',
-                ]
-            )
+            remove = [
+                # First, so a purge stuck past its timeout cannot keep it.
+                f"rm -rf {APT_DOWNLOAD_PATH}",
+                (
+                    "if dpkg -s percona-server-mongodb >/dev/null 2>&1; then"
+                    f" {_APT_REMOVE} percona-server-mongodb; fi"
+                ),
+                "plan=$(apt-get -s autoremove)",
+                (
+                    "unused=$(printf '%s\\n' \"$plan\""
+                    ' | awk \'$1 == "Remv" || $1 == "Purg" { print $2 }\')'
+                ),
+                f"if [ -s {before} ]; then",
+                f"  unused=$(printf '%s\\n' $unused | grep -vxF -f {before} || true)",
+                "else",
+                (
+                    "  unused=$(printf '%s\\n' $unused"
+                    f" | awk -v re={shlex.quote(_PSMDB_PACKAGES_ERE)} '$0 ~ re')"
+                ),
+                "fi",
+                f'[ -z "$unused" ] || {_APT_REMOVE} $unused',
+            ]
         else:
-            remove = (
-                "dnf remove -y --setopt=clean_requirements_on_remove=True "
-                "percona-server-mongodb || true"
-            )
-        return _owned_step(remove, run_id, timeout_s=120)
+            remove = [
+                (
+                    "if rpm -q percona-server-mongodb >/dev/null 2>&1; then"
+                    " dnf remove -y --setopt=clean_requirements_on_remove=True"
+                    " percona-server-mongodb; fi"
+                )
+            ]
+        remove += [
+            (
+                f"if {_recorded('user mongod')} && getent passwd mongod >/dev/null;"
+                " then userdel mongod; fi"
+            ),
+            f"kept=$(cat {kept_group} 2>/dev/null || true)",
+            'if [ -n "$kept" ] && ! getent group mongod >/dev/null; then',
+            '  groupadd -g "$(printf \'%s\\n\' "$kept" | cut -d: -f3)" mongod',
+            "  members=$(printf '%s\\n' \"$kept\" | cut -d: -f4)",
+            (
+                '  [ -z "$members" ] || gpasswd -M "$members" mongod'
+                " || { groupdel mongod; exit 1; }"
+            ),
+            "fi",
+            (
+                f"if {_recorded('group mongod')} && getent group mongod >/dev/null;"
+                " then groupdel mongod || true; fi"
+            ),
+        ]
+        return _owned_step("\n".join(remove), run_id, timeout_s=120)
 
-    def _rollback_remove_data(self, spec: BootstrapSpec, run_id: str) -> StepAction:
-        """Remove the data directory, then the ownership marker, as the last step.
+    def _rollback_restore_repository(
+        self, spec: BootstrapSpec, run_id: str
+    ) -> StepAction:
+        """Put the Percona repository files back as ``configure_repository`` recorded them.
 
-        :param spec: The host's bootstrap spec; only its data path is read.
+        Removes ``percona-release`` first when the run installed it and it is still
+        there, failing the step when that removal fails, then every Percona
+        repository file, enabled or ``.bak``, and copies the recorded ones back. A
+        host without a record keeps its repository files as they are. The package
+        manager sees the restored repositories at its next index refresh.
+
+        :param spec: The host's bootstrap spec; only its OS is read.
         :param run_id: The run the rollback belongs to.
         :return: The step action.
         """
-        body = f"rm -rf {shlex.quote(spec.data_path)}\nrm -f {OWNERSHIP_MARKER_PATH}"
+        if self._require_package_manager(spec.os) == "apt-get":
+            installed = "dpkg -s percona-release >/dev/null 2>&1"
+            remove = f"{_APT_REMOVE} percona-release"
+        else:
+            installed = "rpm -q percona-release >/dev/null 2>&1"
+            remove = "dnf remove -y percona-release"
+        repository_dir = _os_path(PERCONA_REPOSITORY_DIRS, spec.os)
+        recorded = _record_entry(_RecordEntry.REPOSITORIES)
+        body = "\n".join(
+            [
+                f"[ -d {recorded} ] || exit 0",
+                (
+                    f"if {_recorded('package percona-release')} && {installed}; then"
+                    f" {remove}; fi"
+                ),
+                f"rm -f {_percona_repository_files(spec.os)}",
+                f"for f in {recorded}/*; do",
+                f'  if [ -e "$f" ]; then cp -p "$f" {shlex.quote(repository_dir)}/; fi',
+                "done",
+            ]
+        )
+        return _owned_step(body, run_id, timeout_s=120)
+
+    def _rollback_remove_data(self, spec: BootstrapSpec, run_id: str) -> StepAction:
+        """Remove what the run wrote under its directories, then its record and marker.
+
+        The highest directory on the data path, the log path or the OS's
+        :data:`SERVICE_OUTPUT_DIRS` entry that the run created goes whole. Otherwise the
+        data directory is emptied, as ``pre_check`` found it, and kept, which an
+        existing mount point needs, when it is still the directory the run claimed: the
+        same resolved path, links followed, device and inode; otherwise its contents
+        stay and the step says so on stderr. The log file goes only when the run created
+        it. The marker goes last, so a retried rollback still runs.
+
+        :param spec: The host's bootstrap spec; its OS, data path and log path are read.
+        :param run_id: The run the rollback belongs to.
+        :return: The step action.
+        """
+        data = shlex.quote(spec.data_path)
+        log = shlex.quote(spec.log_path)
+        resolved = _record_entry(_RecordEntry.DATA_DIRECTORY)
+        body = "\n".join(
+            [
+                _remove_created_directory(
+                    spec.data_path,
+                    (
+                        f"if [ -s {resolved} ] && cd -P -- {data} 2>/dev/null"
+                        f' && [ "$({_DIRECTORY_IDENTITY})" = "$(cat {resolved})" ]; then'
+                        " find . -mindepth 1 -delete; else"
+                        f' echo "remove_data: kept what is in "{data}", which is not'
+                        ' the directory recorded when the run claimed the host" >&2;'
+                        " fi; cd /"
+                    ),
+                ),
+                _remove_created_directory(
+                    posixpath.dirname(spec.log_path),
+                    f"if {_recorded(f'file {spec.log_path}')}; then rm -f {log}; fi",
+                ),
+                _remove_created_directory(_os_path(SERVICE_OUTPUT_DIRS, spec.os), ":"),
+                f"rm -rf {shlex.quote(RUN_RECORD_PATH)}",
+                f"rm -f {OWNERSHIP_MARKER_PATH}",
+            ]
+        )
         return _owned_step(body, run_id, timeout_s=60)
