@@ -34,13 +34,19 @@ import yaml
 from app.extensions.apps.om_bootstrap.dispatch import build_step_script
 from app.extensions.apps.om_bootstrap.strategies import packages
 from app.extensions.apps.om_bootstrap.strategies.packages import (
-    _mongosh_eval_command,
     _with_loopback,
+    ADMIN_USER_ROLES,
     CONFIG_PATH,
+    INITIATE_REPLICA_SET,
+    INITIATE_REPLICA_SET_PARAMS,
     KEY_FILE_PATH,
+    LOOPBACK_ADDRESS,
+    MEMBERS_READY_WAIT_S,
     OWNERSHIP_MARKER_PATH,
     PackagesInstallStrategy,
     PID_FILE_PATH,
+    PMM_MONITORING_USER_ROLES,
+    SEED_PRIMARY_WAIT_S,
 )
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
@@ -59,10 +65,10 @@ from app.tasks.models import TaskLogType
 from tests.conftest import require_gnu
 
 
-def _rs_initiate_config(action: StepAction) -> dict:
-    """Extract the ``rs.initiate({...})`` config object from a built shell command."""
+def _plan(action: StepAction) -> dict:
+    """Extract the ``plan`` object the ``initiate_replica_set`` script defines."""
     raw = action.command[-1]
-    match = re.search(r"rs\.initiate\((\{.*\})\)", raw)
+    match = re.search(r"^const plan = (\{.*\});$", raw, re.MULTILINE)
     assert match is not None, raw
     return json.loads(match.group(1))
 
@@ -96,11 +102,7 @@ def _spec(
 #: Derived from the strategy itself, so the parametrized build tests below cover
 #: exactly what the strategy plans; the plan tests pin the lists' contents.
 STEP_NAMES = PackagesInstallStrategy().plan_steps(_spec(OperatingSystem.UBUNTU))
-RUN_STEP_NAMES = PackagesInstallStrategy().plan_run_steps(_spec(OperatingSystem.UBUNTU))
 ROLLBACK_STEP_NAMES = PackagesInstallStrategy().plan_rollback_steps(
-    _spec(OperatingSystem.UBUNTU)
-)
-FINALIZE_STEP_NAMES = PackagesInstallStrategy().plan_finalize_steps(
     _spec(OperatingSystem.UBUNTU)
 )
 
@@ -108,6 +110,14 @@ FINALIZE_STEP_NAMES = PackagesInstallStrategy().plan_finalize_steps(
 #: can build every step without hand-listing which ones need what.
 _STEP_PARAMS: dict[str, dict[str, str]] = {
     "distribute_keyfile": {"key_file_content": "test-keyfile-content"},
+}
+
+#: The users ``initiate_replica_set`` creates, with stand-in passwords.
+_INITIATE_PARAMS = {
+    "admin_username": "dba",
+    "admin_password": "admin-secret",
+    "monitoring_username": "pmm",
+    "monitoring_password": "monitoring-secret",
 }
 
 _SH = shutil.which("sh") or "/bin/sh"
@@ -207,7 +217,7 @@ class TestBuildStep:
         """Reject a name outside plan_steps' list: a programming error, not a no-op."""
         with pytest.raises(ValueError, match="not a PackagesInstallStrategy step"):
             PackagesInstallStrategy().build_step(
-                "rs_initiate", "node00", _spec(OperatingSystem.UBUNTU)
+                INITIATE_REPLICA_SET, "node00", _spec(OperatingSystem.UBUNTU)
             )
 
     def test_configure_repository_uses_apt_on_ubuntu(self) -> None:
@@ -559,23 +569,24 @@ class TestBuildStep:
         command = " ".join(action.command)
         assert 'path: "/var/log/mongodb/mongod.log"' in command
 
-    def test_configure_mongod_leaves_authorization_off(self) -> None:
-        """Leave authorization off until the first user already exists.
-
-        MongoDB's localhost exception is unreliable once a replica set already
-        has more than one member — confirmed against a real run where every
-        createUser attempt failed identically once the first one did.
-        enable_auth (a finalize step) turns authorization on afterward, once
-        create_pmm_monitoring_user has actually succeeded.
-        """
+    def test_configure_mongod_turns_authorization_on_from_the_first_start(
+        self,
+    ) -> None:
+        """Start mongod with authorization and the keyFile, before any user exists."""
         action = PackagesInstallStrategy().build_step(
             "configure_mongod", "node00", _spec(OperatingSystem.UBUNTU)
         )
+        body = (
+            action.command[-1].split("<<'MONGOD_CONF'\n")[1].split("MONGOD_CONF\n")[0]
+        )
 
-        command = " ".join(action.command)
-        assert "replSetName" in command
-        assert "authorization" not in command
-        assert "keyFile" not in command
+        parsed = yaml.safe_load(body)
+
+        assert parsed["security"] == {
+            "authorization": "enabled",
+            "keyFile": KEY_FILE_PATH,
+        }
+        assert parsed["replication"] == {"replSetName": "rs-test"}
 
     def test_start_service_restarts_rather_than_enable_now(self) -> None:
         """Force a restart, since install_package may have started mongod already.
@@ -961,28 +972,139 @@ class TestMemberNamesCheck:
 class TestPlanRunSteps:
     """Assert the run-level step list is fixed and OS-independent."""
 
-    def test_returns_the_fixed_run_step_names(self) -> None:
-        """Plan rs_initiate, then create_pmm_monitoring_user."""
-        spec = _spec(OperatingSystem.UBUNTU)
-        assert PackagesInstallStrategy().plan_run_steps(spec) == [
-            "rs_initiate",
-            "create_pmm_monitoring_user",
-        ]
-
-    def test_plans_the_admin_user_before_the_monitoring_user(self) -> None:
-        """Create the customer's administrator while authorization is still off."""
+    @pytest.mark.parametrize("create_admin_user", [False, True])
+    def test_plans_one_step_with_or_without_an_administrator(
+        self, *, create_admin_user: bool
+    ) -> None:
+        """Plan the one seed step whether or not the customer asked for an administrator."""
         spec = _spec(OperatingSystem.UBUNTU).model_copy(
-            update={"create_admin_user": True}
+            update={"create_admin_user": create_admin_user}
         )
-        assert PackagesInstallStrategy().plan_run_steps(spec) == [
-            "rs_initiate",
-            "create_admin_user",
-            "create_pmm_monitoring_user",
-        ]
+        assert PackagesInstallStrategy().plan_run_steps(spec) == [INITIATE_REPLICA_SET]
+
+
+def _initiate(
+    hosts: list[str],
+    member_configs: dict[str, MemberConfig] | None = None,
+    *,
+    create_admin_user: bool = False,
+) -> StepAction:
+    """Build ``initiate_replica_set`` for ``hosts`` with :data:`_INITIATE_PARAMS`."""
+    spec = _spec(OperatingSystem.UBUNTU, member_configs=member_configs).model_copy(
+        update={"hosts": hosts, "create_admin_user": create_admin_user}
+    )
+    return PackagesInstallStrategy().build_run_step(
+        INITIATE_REPLICA_SET, hosts, spec, _INITIATE_PARAMS
+    )
+
+
+#: Runs the ``initiate_replica_set`` JavaScript under Node against a mocked mongod:
+#: one connection, a localhost exception, users, a replica set config and a clock.
+NODE_INITIATE_RUNNER = """
+const vm = require('vm');
+const sc = JSON.parse(process.env.SCENARIO);
+const st = {
+  setName: sc.setName || null, members: [...(sc.members || [])], users: {...(sc.users || {})},
+  notPrimary: sc.notPrimary || 0, addFailures: sc.addFailures || 0, joining: sc.joining || 0,
+};
+const calls = [];
+const said = [];
+let clock = 0;
+let signedIn = null;
+const fail = (codeName, code) => Object.assign(new Error(codeName || 'error ' + code), { codeName, code });
+const primary = () => Boolean(st.setName) && st.notPrimary === 0 && !sc.neverPrimary;
+const requireWrite = () => { if (!primary()) throw fail('NotWritablePrimary', 10107); };
+const admin = {
+  auth(user, pwd) {
+    calls.push(['auth', user]);
+    if (st.users[user] !== pwd) throw fail('AuthenticationFailed', 18);
+    signedIn = user;
+  },
+  createUser(doc) {
+    calls.push(['createUser', doc.user]);
+    if (Object.keys(st.users).length > 0 && signedIn !== sc.rootUser) throw fail('Unauthorized', 13);
+    requireWrite();
+    if (doc.user in st.users) throw fail(undefined, 51003);
+    st.users[doc.user] = doc.pwd;
+  },
+  getUser(name) { return name in st.users && !(sc.unseenUsers || []).includes(name) ? { user: name } : null; },
+  dropUser(name) { calls.push(['dropUser', name]); requireWrite(); delete st.users[name]; },
+};
+const context = {
+  Date: { now: () => clock },
+  sleep: (ms) => { clock += ms; },
+  print: (message) => said.push(message),
+  db: {
+    getSiblingDB: () => admin,
+    hello() {
+      if (st.setName && st.notPrimary > 0) st.notPrimary -= 1;
+      return { setName: st.setName, isWritablePrimary: primary() };
+    },
+  },
+  rs: {
+    initiate(config) {
+      calls.push(['initiate', config.members.map((m) => m.host)]);
+      if (st.setName) throw fail('AlreadyInitialized', 23);
+      st.setName = config._id;
+      st.members = config.members.map((m) => m.host);
+    },
+    conf: () => ({ members: st.members.map((host) => ({ host })) }),
+    add(member) {
+      calls.push(['add', member.host]);
+      requireWrite();
+      if (st.addFailures > 0) { st.addFailures -= 1; throw fail('ConfigurationInProgress', 109); }
+      st.members.push(member.host);
+    },
+    status() {
+      const joining = st.joining > 0;
+      if (joining) st.joining -= 1;
+      return { members: st.members.map((name, i) => ({
+        name, stateStr: i === 0 ? 'PRIMARY' : (joining ? 'STARTUP2' : 'SECONDARY') })) };
+    },
+  },
+};
+const out = { calls, said, threw: null, users: null, members: null, waitedMs: 0 };
+try {
+  vm.runInNewContext(process.env.SCRIPT_JS, context);
+} catch (e) {
+  out.threw = e.message;
+}
+Object.assign(out, { users: Object.keys(st.users).sort(), members: st.members, waitedMs: clock });
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def _run_initiate_script(action: StepAction, **scenario: object) -> dict:
+    """Run the step's JavaScript under Node against the mock in :data:`NODE_INITIATE_RUNNER`.
+
+    :param action: An ``initiate_replica_set`` step action.
+    :param scenario: The mocked mongod's starting state: ``setName``, ``members``,
+        ``users`` (name to password), ``unseenUsers`` (users ``getUser`` misses),
+        ``rootUser``, ``notPrimary`` (hello calls before it is primary),
+        ``neverPrimary``, ``addFailures`` and ``joining``.
+    :return: The calls the script made, what it printed, the error it threw, and
+        the users, members and mocked time spent waiting at the end.
+    """
+    match = re.search(
+        r"<<'OM_BOOTSTRAP_JS'\n(.*)\nOM_BOOTSTRAP_JS\n", action.command[-1], re.DOTALL
+    )
+    assert match is not None
+    result = subprocess.run(
+        ["node", "-e", NODE_INITIATE_RUNNER],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "SCRIPT_JS": match.group(1),
+            "SCENARIO": json.dumps(scenario),
+        },
+        check=True,
+    )
+    return json.loads(result.stdout)
 
 
 class TestBuildRunStep:
-    """Assert build_run_step builds each run step and rejects unknown names."""
+    """Assert build_run_step builds the seed step and rejects unknown names."""
 
     def test_unknown_run_step_name_raises(self) -> None:
         """Reject a per-host step name as a run step, like the reverse."""
@@ -991,49 +1113,132 @@ class TestBuildRunStep:
                 "pre_check", ["node00"], _spec(OperatingSystem.UBUNTU)
             )
 
-    def test_rs_initiate_names_every_host_as_a_member(self) -> None:
-        """Name every host in the run as an rs.initiate() member, not just the seed."""
-        action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00", "node01", "node02"], _spec(OperatingSystem.UBUNTU)
-        )
+    @pytest.mark.parametrize("key", INITIATE_REPLICA_SET_PARAMS)
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_requires_both_users_credentials(self, key: str, value: str | None) -> None:
+        """Reject a missing or empty credential as a programming error, naming it."""
+        params = {k: v for k, v in _INITIATE_PARAMS.items() if k != key}
+        if value is not None:
+            params[key] = value
 
-        command = " ".join(action.command)
-        assert "node00:27017" in command
-        assert "node01:27017" in command
-        assert "node02:27017" in command
-        assert "rs-test" in command
+        with pytest.raises(ValueError, match=f"initiate_replica_set requires.*{key}"):
+            PackagesInstallStrategy().build_run_step(
+                INITIATE_REPLICA_SET, ["node00"], _spec(OperatingSystem.UBUNTU), params
+            )
 
-    def test_rs_initiate_defaults_a_host_with_no_member_config(self) -> None:
+    def test_refuses_one_username_for_both_users(self) -> None:
+        """Reject an administrator named like the monitoring user, which would replace it."""
+        params = {
+            **_INITIATE_PARAMS,
+            "admin_username": _INITIATE_PARAMS["monitoring_username"],
+        }
+
+        with pytest.raises(ValueError, match="different usernames"):
+            PackagesInstallStrategy().build_run_step(
+                INITIATE_REPLICA_SET, ["node00"], _spec(OperatingSystem.UBUNTU), params
+            )
+
+    def test_connects_to_the_loopback_address_only(self) -> None:
+        """Reach only this host's own mongod, never the set or another member."""
+        script = build_step_script(_initiate(["node00", "node01", "node02"]))
+
+        mongosh_line = next(line for line in script.splitlines() if "mongosh" in line)
+        assert f"--host {LOOPBACK_ADDRESS} --port 27017 --file" in mongosh_line
+        assert "mongodb://" not in script
+        assert "replicaSet=" not in script
+
+    def test_keeps_the_passwords_out_of_argv(self) -> None:
+        """Read the JS from a private temp file, never through --eval."""
+        script = build_step_script(_initiate(["node00"]))
+
+        assert "--eval" not in script
+        assert "umask 077" in script
+        assert "sh -c" not in script
+        mongosh_line = next(line for line in script.splitlines() if "mongosh" in line)
+        heredoc = script.split("<<'OM_BOOTSTRAP_JS'\n")[1].split("\nOM_BOOTSTRAP_JS\n")[
+            0
+        ]
+        for secret in ("admin-secret", "monitoring-secret"):
+            assert secret not in mongosh_line
+            assert secret in heredoc
+
+    def test_disables_the_atlas_cli_check(self) -> None:
+        """Disable mongosh's Atlas CLI probe, which a member with authorization on rejects."""
+        command = " ".join(_initiate(["node00"]).command)
+
+        assert "MONGOSH_DISABLE_ATLAS_LOCAL_DEV_CLUSTER_CHECK=1" in command
+
+    def test_creates_both_users_with_their_roles(self) -> None:
+        """Hand the script exactly the users the caller generated, with their roles."""
+        plan = _plan(_initiate(["node00"]))
+
+        assert plan["admin"] == {
+            "user": "dba",
+            "pwd": "admin-secret",
+            "roles": ADMIN_USER_ROLES,
+        }
+        assert plan["monitoring"] == {
+            "user": "pmm",
+            "pwd": "monitoring-secret",
+            "roles": PMM_MONITORING_USER_ROLES,
+        }
+
+    @pytest.mark.parametrize(
+        ("create_admin_user", "drop_admin"), [(False, True), (True, False)]
+    )
+    def test_drops_only_a_temporary_administrator(
+        self, *, create_admin_user: bool, drop_admin: bool
+    ) -> None:
+        """Drop the administrator at the end unless it is the customer's own."""
+        plan = _plan(_initiate(["node00"], create_admin_user=create_admin_user))
+
+        assert plan["dropAdmin"] is drop_admin
+
+    def test_initiates_on_the_seed_and_adds_every_other_host(self) -> None:
+        """Initiate with the seed alone and add the others in run order."""
+        plan = _plan(_initiate(["node00", "node01", "node02"]))
+
+        assert plan["replicaSet"] == "rs-test"
+        assert plan["seed"]["host"] == "node00:27017"
+        assert [m["host"] for m in plan["others"]] == ["node01:27017", "node02:27017"]
+
+    def test_seeds_the_highest_priority_member(self) -> None:
+        """Initiate on the member no later member would take the primary over from."""
+        configs = {
+            "node00": MemberConfig(priority=0, hidden=True),
+            "node02": MemberConfig(priority=2),
+        }
+
+        plan = _plan(_initiate(["node00", "node01", "node02"], configs))
+
+        assert plan["seed"] == {
+            "_id": 2,
+            "host": "node02:27017",
+            "priority": 2,
+            "votes": 1,
+            "hidden": False,
+        }
+        assert [m["_id"] for m in plan["others"]] == [0, 1]
+
+    def test_defaults_a_host_with_no_member_config(self) -> None:
         """Give a host missing from spec.member_configs MongoDB's own defaults."""
-        action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00"], _spec(OperatingSystem.UBUNTU)
-        )
+        plan = _plan(_initiate(["node00", "node01"]))
 
-        config = _rs_initiate_config(action)
-        member = config["members"][0]
+        member = plan["others"][0]
         assert member["priority"] == 1
         assert member["votes"] == 1
         assert member["hidden"] is False
         assert "secondaryDelaySecs" not in member
 
-    def test_rs_initiate_applies_a_host_s_member_config(self) -> None:
+    def test_applies_a_host_s_member_config(self) -> None:
         """Apply a named host's own priority/votes/hidden/delay from member_configs."""
-        spec = _spec(OperatingSystem.UBUNTU).model_copy(
-            update={
-                "member_configs": {
-                    "node01": MemberConfig(
-                        priority=0, votes=False, hidden=True, delay_secs=300
-                    )
-                }
-            }
-        )
+        configs = {
+            "node01": MemberConfig(priority=0, votes=False, hidden=True, delay_secs=300)
+        }
 
-        action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00", "node01"], spec
-        )
+        plan = _plan(_initiate(["node00", "node01"], configs))
 
-        config = _rs_initiate_config(action)
-        seed, delayed = config["members"]
+        seed, (delayed,) = plan["seed"], plan["others"]
         assert seed["priority"] == 1
         assert seed["votes"] == 1
         assert "secondaryDelaySecs" not in seed
@@ -1042,215 +1247,214 @@ class TestBuildRunStep:
         assert delayed["hidden"] is True
         assert delayed["secondaryDelaySecs"] == 300  # noqa: PLR2004
 
-    def test_rs_initiate_tolerates_already_being_initiated(self) -> None:
-        """Keep a retried dispatch after a first, invisible success from failing the run.
+    def test_step_outlasts_its_waits(self) -> None:
+        """Keep the step's timeout above its three primary waits and its members wait together."""
+        action = _initiate(["node00", "node01", "node02"])
 
-        A bare ``rs.initiate`` fails a retry with ``AlreadyInitiated``, which
-        (retries exhausted) triggers rollback — tearing down a replica set
-        that had, in fact, already initiated successfully.
-        """
-        action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00"], _spec(OperatingSystem.UBUNTU)
+        assert action.timeout_s > 3 * SEED_PRIMARY_WAIT_S + MEMBERS_READY_WAIT_S
+        assert _plan(action)["primaryWaitMs"] == SEED_PRIMARY_WAIT_S * 1000
+        assert _plan(action)["membersWaitMs"] == MEMBERS_READY_WAIT_S * 1000
+
+
+_HOSTS = ["node00:27017", "node01:27017", "node02:27017"]
+_USERS = {"dba": "admin-secret", "pmm": "monitoring-secret"}
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="requires node")
+class TestInitiateReplicaSetScript:
+    """Run the ``initiate_replica_set`` JavaScript itself against a mocked mongod."""
+
+    @staticmethod
+    def _run(*, create_admin_user: bool = False, **scenario: object) -> dict:
+        action = _initiate(
+            ["node00", "node01", "node02"], create_admin_user=create_admin_user
         )
+        return _run_initiate_script(action, rootUser="dba", **scenario)
 
-        command = " ".join(action.command)
-        assert "try {" in command
-        assert "AlreadyInitialized" in command
+    def test_forms_the_set_and_drops_a_temporary_administrator(self) -> None:
+        """Initiate on the seed alone, create both users, add the others, then drop the administrator."""
+        out = self._run()
 
-    @pytest.mark.parametrize(
-        "step_name", ["create_admin_user", "create_pmm_monitoring_user"]
-    )
-    def test_user_steps_require_params(self, step_name: str) -> None:
-        """Reject a missing username/password as a programming error, naming the step."""
-        with pytest.raises(ValueError, match=f"{step_name} requires"):
-            PackagesInstallStrategy().build_run_step(
-                step_name, ["node00"], _spec(OperatingSystem.UBUNTU)
-            )
-
-    def test_create_pmm_monitoring_user_embeds_the_given_credentials(self) -> None:
-        """Create exactly the user the caller generated."""
-        action = PackagesInstallStrategy().build_run_step(
-            "create_pmm_monitoring_user",
-            ["node00"],
-            _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
-        )
-
-        command = " ".join(action.command)
-        assert "pmm_monitor" in command
-        assert "generated-secret" in command
-        assert "clusterMonitor" in command
-
-    def test_create_pmm_monitoring_user_keeps_the_password_out_of_argv(self) -> None:
-        """Read the JS from a private temp file, never through --eval."""
-        action = PackagesInstallStrategy().build_run_step(
-            "create_pmm_monitoring_user",
-            ["node00"],
-            _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
-        )
-        script = build_step_script(action)
-
-        assert "--eval" not in script
-        assert '--file "$js"' in script
-        assert "umask 077" in script
-        assert "sh -c" not in script
-        heredoc = script.split("<<'OM_BOOTSTRAP_JS'\n")[1].split("\nOM_BOOTSTRAP_JS\n")[
-            0
+        assert out["threw"] is None
+        assert out["calls"] == [
+            ["initiate", ["node00:27017"]],
+            ["auth", "dba"],
+            ["auth", "pmm"],
+            ["createUser", "dba"],
+            ["auth", "dba"],
+            ["createUser", "pmm"],
+            ["add", "node01:27017"],
+            ["add", "node02:27017"],
+            ["dropUser", "dba"],
         ]
-        assert "generated-secret" in heredoc
-
-    def test_create_pmm_monitoring_user_connects_to_the_replica_set(self) -> None:
-        """Route the write to the primary, not to the member the step runs on.
-
-        The regression this pins. createUser is a write, so it needs the
-        primary, and this step runs on hosts[0] - the seed. rs.initiate only
-        proposes the config; the election that follows is open to every member,
-        so a run whose seed loses it rolls back a healthy replica set.
-
-        Naming every member with replicaSet= makes the driver find the primary
-        wherever it is.
-        """
-        action = PackagesInstallStrategy().build_run_step(
-            "create_pmm_monitoring_user",
-            ["node00", "node01", "node02"],
-            _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
-        )
-        script = build_step_script(action)
-
-        assert "--port 27017 --file" not in script
-        for host in ("node00:27017", "node01:27017", "node02:27017"):
-            assert host in script
-        assert "replicaSet=rs-test" in script
-
-    def test_create_pmm_monitoring_user_waits_for_an_election(self) -> None:
-        """Wait for a primary to exist rather than requiring one already elected.
-
-        The same defect has a timing half: rs.initiate returns as soon as the
-        config is accepted, and the first election lands some seconds later. A
-        dispatch that arrives in that window has no primary to write to at all,
-        whichever member it reaches.
-        """
-        action = PackagesInstallStrategy().build_run_step(
-            "create_pmm_monitoring_user",
-            ["node00", "node01", "node02"],
-            _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
-        )
-
+        assert out["users"] == ["pmm"]
+        assert out["members"] == _HOSTS
         assert (
-            f"serverSelectionTimeoutMS={packages.PRIMARY_SELECTION_TIMEOUT_MS}"
-            in build_step_script(action)
-        )
-        # The driver may spend that whole budget waiting, so the step's own
-        # deadline has to outlast it or the wait is decorative.
-        assert action.timeout_s * 1000 > packages.PRIMARY_SELECTION_TIMEOUT_MS
-
-    def test_rs_initiate_still_runs_against_the_local_member(self) -> None:
-        """Keep rs.initiate on the seed itself - it is what creates the set.
-
-        Only create_pmm_monitoring_user needs the primary. rs.initiate has no
-        primary to find yet, and must run on the member being initiated, so the
-        replica-set URI must not spread to it.
-        """
-        action = PackagesInstallStrategy().build_run_step(
-            "rs_initiate", ["node00", "node01", "node02"], _spec(OperatingSystem.UBUNTU)
+            out["said"][-1]
+            == "initiate_replica_set: dropped the temporary administrator"
         )
 
-        command = " ".join(action.command)
-        assert "--port 27017" in command
-        assert "replicaSet=" not in command
+    def test_keeps_the_customer_s_administrator(self) -> None:
+        """Never drop an administrator the run asked for."""
+        out = self._run(create_admin_user=True)
 
-    def test_create_pmm_monitoring_user_still_hides_the_password(self) -> None:
-        """Keep the secret out of argv now that the target is a URI.
+        assert out["threw"] is None
+        assert ["dropUser", "dba"] not in out["calls"]
+        assert out["users"] == ["dba", "pmm"]
 
-        The URI names no credentials, but it is on the same command line the
-        password must stay off, so this is worth pinning next to the change.
-        """
-        action = PackagesInstallStrategy().build_run_step(
-            "create_pmm_monitoring_user",
-            ["node00", "node01", "node02"],
-            _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
-        )
-        script = build_step_script(action)
+    def test_waits_for_the_seed_to_become_primary(self) -> None:
+        """Poll until the seed is primary before the first write."""
+        out = self._run(notPrimary=3)
 
-        mongosh_line = next(line for line in script.splitlines() if "mongosh" in line)
-        assert "generated-secret" not in mongosh_line
-        assert "--eval" not in script
+        assert out["threw"] is None
+        assert out["waitedMs"] == 2000  # noqa: PLR2004
+        assert ["createUser", "dba"] in out["calls"]
 
-    def test_create_pmm_monitoring_user_disables_the_atlas_cli_check(self) -> None:
-        """Disable mongosh's Atlas CLI probe, which closes the localhost exception.
+    def test_times_out_when_the_seed_never_becomes_primary(self) -> None:
+        """Fail once the primary wait runs out, having written nothing."""
+        out = self._run(neverPrimary=True)
 
-        Confirmed against a real run where every attempt to create the first
-        user failed "not authorized" even though create_pmm_monitoring_user's
-        own command was correct — the probe, not our command, burned it.
-        """
-        action = PackagesInstallStrategy().build_run_step(
-            "create_pmm_monitoring_user",
-            ["node00"],
-            _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
-        )
+        assert out["threw"] == "timed out waiting for this member to become primary"
+        assert out["waitedMs"] > SEED_PRIMARY_WAIT_S * 1000
+        assert out["users"] == []
 
-        command = " ".join(action.command)
-        assert "MONGOSH_DISABLE_ATLAS_LOCAL_DEV_CLUSTER_CHECK=1" in command
+    def test_retries_a_member_while_the_config_is_changing(self) -> None:
+        """Add a member again while MongoDB still applies the previous config."""
+        out = self._run(addFailures=2)
 
-    def test_create_pmm_monitoring_user_tolerates_already_existing(self) -> None:
-        """Keep a retried dispatch after a first, invisible success from failing the run.
+        assert out["threw"] is None
+        assert [c[1] for c in out["calls"] if c[0] == "add"] == [
+            "node01:27017",
+            "node01:27017",
+            "node01:27017",
+            "node02:27017",
+        ]
+        assert out["members"] == _HOSTS
 
-        A bare ``createUser`` fails a retry with ``UserAlreadyExists``
-        (51003), which (retries exhausted) rolls the whole run back over a
-        user that was actually created successfully.
-        """
-        action = PackagesInstallStrategy().build_run_step(
-            "create_pmm_monitoring_user",
-            ["node00"],
-            _spec(OperatingSystem.UBUNTU),
-            params={"username": "pmm_monitor", "password": "generated-secret"},
+    def test_adds_members_only_while_primary(self) -> None:
+        """Wait out a moment without a primary before adding the missing members."""
+        out = self._run(
+            create_admin_user=True,
+            setName="rs-test",
+            members=_HOSTS[:1],
+            users=_USERS,
+            notPrimary=4,
         )
 
-        command = " ".join(action.command)
-        assert "getUser(" in command
-        assert "if (!db" in command
+        assert out["threw"] is None
+        assert out["waitedMs"] == 2000  # noqa: PLR2004
+        assert [c[1] for c in out["calls"] if c[0] == "add"] == _HOSTS[1:]
 
-    def test_create_admin_user_differs_from_the_monitoring_user_only_in_roles(
-        self,
-    ) -> None:
-        """Build the administrator through the monitoring user's path, granting root."""
-        strategy = PackagesInstallStrategy()
-        hosts = ["node00", "node01", "node02"]
-        spec = _spec(OperatingSystem.UBUNTU)
-        params = {"username": "dba", "password": "chosen-secret"}
+    def test_waits_for_every_member_to_join(self) -> None:
+        """Report success only once every member is PRIMARY or SECONDARY."""
+        out = self._run(joining=2)
 
-        admin = build_step_script(
-            strategy.build_run_step("create_admin_user", hosts, spec, params)
-        )
-        monitoring = build_step_script(
-            strategy.build_run_step("create_pmm_monitoring_user", hosts, spec, params)
+        assert out["threw"] is None
+        assert out["waitedMs"] == 2000  # noqa: PLR2004
+        assert (
+            "initiate_replica_set: every member is PRIMARY or SECONDARY" in out["said"]
         )
 
-        assert '{"role": "root", "db": "admin"}' in admin
-        assert admin == monitoring.replace(
-            json.dumps(packages.PMM_MONITORING_USER_ROLES),
-            json.dumps(packages.ADMIN_USER_ROLES),
+    def test_skips_what_an_earlier_attempt_finished(self) -> None:
+        """Sign in and confirm on a retry after the step already took effect."""
+        out = self._run(
+            create_admin_user=True, setName="rs-test", members=_HOSTS, users=_USERS
         )
+
+        assert out["threw"] is None
+        assert out["calls"] == [["auth", "dba"]]
+        assert out["said"] == [
+            "initiate_replica_set: every member is PRIMARY or SECONDARY"
+        ]
+
+    def test_finishes_an_attempt_interrupted_after_the_administrator(self) -> None:
+        """Create what is missing when an attempt stopped after its first user."""
+        out = self._run(
+            setName="rs-test", members=_HOSTS[:1], users={"dba": "admin-secret"}
+        )
+
+        assert out["threw"] is None
+        assert out["calls"][0] == ["auth", "dba"]
+        assert ["createUser", "pmm"] in out["calls"]
+        assert out["members"] == _HOSTS
+        assert out["users"] == ["pmm"]
+
+    def test_carries_on_when_the_monitoring_user_already_exists(self) -> None:
+        """Treat MongoDB's code-only "user already exists" as done, not as a failure."""
+        out = self._run(
+            setName="rs-test",
+            members=_HOSTS[:1],
+            users=_USERS,
+            unseenUsers=["pmm"],
+        )
+
+        assert out["threw"] is None
+        assert ["createUser", "pmm"] in out["calls"]
+        assert out["said"] == [
+            "initiate_replica_set: every member is PRIMARY or SECONDARY",
+            "initiate_replica_set: dropped the temporary administrator",
+        ]
+        assert out["members"] == _HOSTS
+        assert out["users"] == ["pmm"]
+
+    def test_confirms_a_finished_run_on_a_secondary(self) -> None:
+        """Pass a retry after the temporary administrator is gone, without waiting for primary."""
+        out = self._run(
+            setName="rs-test",
+            members=_HOSTS,
+            users={"pmm": "monitoring-secret"},
+            neverPrimary=True,
+        )
+
+        assert out["threw"] is None
+        assert out["calls"] == [["auth", "dba"], ["auth", "pmm"]]
+        assert out["said"] == [
+            "initiate_replica_set: already done; the temporary administrator is gone"
+        ]
+
+    def test_refuses_a_customer_administrator_it_cannot_sign_in_as(self) -> None:
+        """Fail rather than finish without the administrator the run asked for."""
+        out = self._run(
+            create_admin_user=True,
+            setName="rs-test",
+            members=_HOSTS,
+            users={"dba": "another-password", "pmm": "monitoring-secret"},
+        )
+
+        assert out["threw"] == (
+            "cannot sign in as the administrator, although the PMM monitoring user exists"
+        )
+        assert [c for c in out["calls"] if c[0] in {"createUser", "dropUser"}] == []
+
+    def test_says_why_it_could_not_create_the_administrator(self) -> None:
+        """Name the closed localhost exception rather than only a failed sign-in."""
+        out = self._run(setName="rs-test", members=_HOSTS[:1], users={"other": "x"})
+
+        assert out["threw"].startswith(
+            "cannot sign in as the administrator: it was not created"
+        )
+        assert out["said"] == [
+            (
+                "initiate_replica_set: did not create the administrator: "
+                "a user already exists or the localhost exception is off"
+            )
+        ]
+        assert out["users"] == ["other"]
 
 
 class TestPlanFinalizeSteps:
-    """Assert the finalize step list is fixed and OS-independent."""
+    """Assert the strategy plans no finalize step."""
 
-    def test_returns_the_fixed_finalize_step_names(self) -> None:
-        """enable_auth, the only finalize step phase 1 needs."""
-        spec = _spec(OperatingSystem.UBUNTU)
+    def test_plans_none(self) -> None:
+        """Plan nothing after the run step: every member already runs with authorization."""
         assert (
-            PackagesInstallStrategy().plan_finalize_steps(spec) == FINALIZE_STEP_NAMES
+            PackagesInstallStrategy().plan_finalize_steps(_spec(OperatingSystem.UBUNTU))
+            == []
         )
 
 
 class TestBuildFinalizeStep:
-    """Assert build_finalize_step rejects unknown names and enables auth correctly."""
+    """Assert build_finalize_step rejects every name."""
 
     def test_unknown_finalize_step_name_raises(self) -> None:
         """Reject a per-host forward step name as a finalize step."""
@@ -1260,87 +1464,6 @@ class TestBuildFinalizeStep:
             PackagesInstallStrategy().build_finalize_step(
                 "configure_mongod", "node00", _spec(OperatingSystem.UBUNTU)
             )
-
-    def test_enable_auth_turns_authorization_on(self) -> None:
-        """Add the one block configure_mongod deliberately left out."""
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        command = " ".join(action.command)
-        assert "authorization: enabled" in command
-        assert f"keyFile: {KEY_FILE_PATH}" in command
-
-    def test_enable_auth_restarts_mongod(self) -> None:
-        """Restart mongod, since security.authorization only takes effect at startup."""
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        assert "systemctl restart mongod" in " ".join(action.command)
-
-    def test_enable_auth_keeps_the_replica_set_name(self) -> None:
-        """Keep every setting configure_mongod wrote when rewriting the config."""
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        command = " ".join(action.command)
-        assert 'replSetName: "rs-test"' in command
-        assert "fork: true" in command
-        assert 'path: "/var/log/mongodb/mongod.log"' in command
-
-    def test_enable_auth_probes_readiness_after_restarting(self) -> None:
-        """Follow the restart with an unauthenticated readiness probe.
-
-        ``ping`` is one of the commands MongoDB answers without credentials
-        even with ``security.authorization: enabled`` — the same one
-        ``verify`` uses after the first, auth-less start.
-        """
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        command = " ".join(action.command)
-        assert (
-            _mongosh_eval_command(
-                "db.adminCommand('ping').ok",
-                27017,
-                timeout_s=packages.MONGOD_PING_TIMEOUT_S,
-            )
-            in command
-        )
-
-    def test_enable_auth_does_not_restart_when_the_config_write_fails(
-        self, tmp_path: Path
-    ) -> None:
-        """Skip the restart when the config write fails, leaving no auth-less mongod.
-
-        Joining the heredoc, the restart, and the probe with a bare newline
-        instead of ``&&`` would let ``systemctl restart`` run regardless of
-        whether ``cat`` actually wrote the new config — confirmed here by
-        forcing the write itself to fail (read-only target file) and asserting
-        neither the ``systemctl`` nor the ``mongosh`` stand-in is ever invoked.
-        """
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        fake_config_path = tmp_path / "mongod.conf"
-        marker = tmp_path / "restart-was-called"
-        # Make the write fail (read-only target) instead of actually
-        # restarting anything, and stand in for `systemctl`/`mongosh` so a
-        # bug that *does* reach them fails loudly rather than by chance.
-        fake_config_path.touch()
-        fake_config_path.chmod(0o444)
-        called = f": > {shlex.quote(str(marker))}"
-
-        result = _run_with_stand_ins(
-            action.command[-1], tmp_path, mongosh=called, systemctl=called
-        )
-
-        assert result.returncode != 0
-        assert not marker.exists()
 
 
 def _run_with_stand_ins(
@@ -1407,16 +1530,14 @@ def _run_against_slow_mongod(
 
 
 #: The steps that wait for mongod to answer.
-_WAITING_STEPS = ["verify", "enable_auth"]
+_WAITING_STEPS = ["verify"]
 
 
 def _build_waiting_step(step_name: str) -> StepAction:
     """Build one of :data:`_WAITING_STEPS` for ``node00`` on Ubuntu."""
-    strategy = PackagesInstallStrategy()
-    spec = _spec(OperatingSystem.UBUNTU)
-    if step_name in FINALIZE_STEP_NAMES:
-        return strategy.build_finalize_step(step_name, "node00", spec)
-    return strategy.build_step(step_name, "node00", spec)
+    return PackagesInstallStrategy().build_step(
+        step_name, "node00", _spec(OperatingSystem.UBUNTU)
+    )
 
 
 class TestReadinessWait:
@@ -1437,23 +1558,6 @@ class TestReadinessWait:
 
         assert result.returncode == 0, result.stderr
         assert int((tmp_path / "pings").read_text()) >= _ANSWERS_ON
-
-    def test_enable_auth_succeeds_once_mongod_answers(self, tmp_path: Path) -> None:
-        """Keep pinging while mongod is still starting.
-
-        PSMDB 8.0's unit returns from ``systemctl restart`` before mongod listens.
-        """
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", _spec(OperatingSystem.UBUNTU)
-        )
-
-        result = _run_against_slow_mongod(
-            action.command[-1], tmp_path, answers_on=_ANSWERS_ON
-        )
-
-        assert result.returncode == 0, result.stderr
-        assert int((tmp_path / "pings").read_text()) >= _ANSWERS_ON
-        assert "authorization: enabled" in (tmp_path / "mongod.conf").read_text()
 
     @pytest.mark.parametrize("step_name", _WAITING_STEPS)
     def test_fails_with_mongoshs_error_when_mongod_never_answers(
@@ -2421,23 +2525,6 @@ class TestPerMemberBindIP:
         assert 'bindIp: "0.0.0.0"' in self._config_for(
             "node00", spec, "configure_mongod"
         )
-
-    def test_enable_auth_rewrites_the_same_bind_ip(self) -> None:
-        """Keep the finalize step's rewrite on the member's address too.
-
-        ``enable_auth`` rewrites the whole of mongod.conf, so if it read the
-        run-level value it would silently undo the per-member one several steps
-        after it was applied.
-        """
-        spec = _spec(
-            OperatingSystem.UBUNTU,
-            member_configs={"node00": MemberConfig(bind_ip="10.0.0.1")},
-        )
-        action = PackagesInstallStrategy().build_finalize_step(
-            "enable_auth", "node00", spec
-        )
-
-        assert 'bindIp: "127.0.0.1,10.0.0.1"' in "\n".join(action.command)
 
 
 class TestMongodConfigQuoting:

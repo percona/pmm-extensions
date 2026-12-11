@@ -40,6 +40,7 @@ from app.extensions.apps.om_bootstrap.persistence import (
 )
 from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
+    MemberConfig,
     StepRecord,
     StepStatus,
 )
@@ -533,7 +534,7 @@ class TestReconcileRun:
             [StepRecord(name="verify", status=StepStatus.SUCCEEDED)],
             run_steps=[
                 StepRecord(
-                    name="rs_initiate",
+                    name="initiate_replica_set",
                     status=StepStatus.RUNNING,
                     task_history_id=TASK_HISTORY_ID,
                 )
@@ -546,13 +547,46 @@ class TestReconcileRun:
         assert parse_run_steps(run)[0].status == StepStatus.SUCCEEDED
 
     @pytest.mark.asyncio
+    async def test_cleans_up_a_run_level_step_under_the_chosen_seed(self) -> None:
+        """Name the scratch script under the host the step ran on, not hosts[0]."""
+        run = BootstrapRunFactory.build(
+            hosts=dump_host_states(
+                [
+                    HostBootstrapState(
+                        host=host,
+                        steps=[StepRecord(name="verify", status=StepStatus.SUCCEEDED)],
+                    )
+                    for host in ("node00", "node01")
+                ]
+            ),
+            member_configs={"node00": MemberConfig(priority=0).model_dump(mode="json")},
+            run_steps=dump_run_steps(
+                [
+                    StepRecord(
+                        name="initiate_replica_set",
+                        status=StepStatus.RUNNING,
+                        task_history_id=TASK_HISTORY_ID,
+                    )
+                ]
+            ),
+        )
+        run.id = uuid4()
+
+        with patch(
+            "app.extensions.apps.om_bootstrap.reconcile.cleanup_step_script"
+        ) as cleanup:
+            await reconcile.reconcile_run(_tasks_api("success"), run)
+
+        cleanup.assert_called_once_with(str(run.id), "node01", "initiate_replica_set")
+
+    @pytest.mark.asyncio
     async def test_cleans_up_a_run_level_step_under_the_seed_host(self) -> None:
-        """Name a run-level step's scratch script under the run's first host."""
+        """Name a run-level step's scratch script under the run's only host."""
         run = self._run(
             [StepRecord(name="verify", status=StepStatus.SUCCEEDED)],
             run_steps=[
                 StepRecord(
-                    name="rs_initiate",
+                    name="initiate_replica_set",
                     status=StepStatus.RUNNING,
                     task_history_id=TASK_HISTORY_ID,
                 )
@@ -565,7 +599,7 @@ class TestReconcileRun:
         ) as cleanup:
             await reconcile.reconcile_run(_tasks_api("success"), run)
 
-        cleanup.assert_called_once_with(str(run.id), "node00", "rs_initiate")
+        cleanup.assert_called_once_with(str(run.id), "node00", "initiate_replica_set")
 
     @pytest.mark.asyncio
     async def test_reconciles_rollback_steps_too(self) -> None:
@@ -595,7 +629,7 @@ class TestReconcileRun:
             [StepRecord(name="verify", status=StepStatus.SUCCEEDED)],
             run_steps=[
                 StepRecord(
-                    name="create_pmm_monitoring_user",
+                    name="initiate_replica_set",
                     status=StepStatus.RUNNING,
                     task_history_id=TASK_HISTORY_ID,
                 )
@@ -614,7 +648,9 @@ class TestReconcileRun:
         """Keep a run in flight even when its run-level steps finished first."""
         run = self._run(
             [StepRecord(name="verify", status=StepStatus.PENDING)],
-            run_steps=[StepRecord(name="rs_initiate", status=StepStatus.SUCCEEDED)],
+            run_steps=[
+                StepRecord(name="initiate_replica_set", status=StepStatus.SUCCEEDED)
+            ],
         )
 
         await reconcile.reconcile_run(AsyncMock(), run)
@@ -649,13 +685,11 @@ class TestReconcileRun:
         run = self._run(
             [StepRecord(name="verify", status=StepStatus.SUCCEEDED)],
             run_steps=[
-                StepRecord(
-                    name="create_pmm_monitoring_user", status=StepStatus.SUCCEEDED
-                )
+                StepRecord(name="initiate_replica_set", status=StepStatus.SUCCEEDED)
             ],
             finalize_steps=[
                 StepRecord(
-                    name="enable_auth",
+                    name="finalize_step",
                     status=StepStatus.RUNNING,
                     task_history_id=TASK_HISTORY_ID,
                 )
@@ -681,11 +715,9 @@ class TestReconcileRun:
         run = self._run(
             [StepRecord(name="verify", status=StepStatus.SUCCEEDED)],
             run_steps=[
-                StepRecord(
-                    name="create_pmm_monitoring_user", status=StepStatus.SUCCEEDED
-                )
+                StepRecord(name="initiate_replica_set", status=StepStatus.SUCCEEDED)
             ],
-            finalize_steps=[StepRecord(name="enable_auth")],
+            finalize_steps=[StepRecord(name="finalize_step")],
         )
 
         await reconcile.reconcile_run(AsyncMock(), run)
@@ -698,12 +730,10 @@ class TestReconcileRun:
         run = self._run(
             [StepRecord(name="verify", status=StepStatus.SUCCEEDED)],
             run_steps=[
-                StepRecord(
-                    name="create_pmm_monitoring_user", status=StepStatus.SUCCEEDED
-                )
+                StepRecord(name="initiate_replica_set", status=StepStatus.SUCCEEDED)
             ],
             finalize_steps=[
-                StepRecord(name="enable_auth", status=StepStatus.SUCCEEDED)
+                StepRecord(name="finalize_step", status=StepStatus.SUCCEEDED)
             ],
         )
 

@@ -31,7 +31,8 @@ Per-member election settings (priority, votes, hidden, delayed) come from
 ``spec.member_configs``. TLS is still future scope, same as encryption at rest
 (``security.enableEncryption``/``encryptionKeyFile``) — ``_mongod_config``
 below writes only ``security.authorization``/``keyFile`` (intra-cluster auth),
-never an encryption block, so a run today gets neither.
+on from mongod's first start, never an encryption block, so a run today gets
+neither.
 
 Rollback never touches a MongoDB this run did not install: ``pre_check``
 refuses a host that already has one (:data:`CONFIG_PATH`, a non-empty
@@ -47,6 +48,7 @@ import base64
 import json
 import posixpath
 import shlex
+from typing import Any
 
 from app.extensions.apps.om_bootstrap.releases import (
     major_minor,
@@ -55,9 +57,7 @@ from app.extensions.apps.om_bootstrap.releases import (
 )
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
-    CREATE_ADMIN_USER_STEP,
     HostBootstrapState,
-    MemberConfig,
     OperatingSystem,
     StepAction,
     StepStatus,
@@ -67,6 +67,15 @@ from app.extensions.apps.om_bootstrap.strategy import (
 PRE_CHECK = "pre_check"
 #: The first step that changes what rollback undoes; see ``has_anything_to_roll_back``.
 INSTALL_PACKAGE = "install_package"
+#: The run step forming the replica set and creating its users, on the seed.
+INITIATE_REPLICA_SET = "initiate_replica_set"
+#: The ``params`` :data:`INITIATE_REPLICA_SET` needs: both users' credentials.
+INITIATE_REPLICA_SET_PARAMS = (
+    "admin_username",
+    "admin_password",
+    "monitoring_username",
+    "monitoring_password",
+)
 
 #: Where every step here reads or writes the shared keyFile — planted by the
 #: ``distribute_keyfile`` step, ahead of ``configure_mongod``. Fixed, not a
@@ -162,9 +171,16 @@ MONGOD_READY_WAIT_S = 60
 #: command would otherwise hold the ping until the step's own timeout kills it.
 MONGOD_PING_TIMEOUT_S = 10
 
-#: How long ``enable_auth`` allows for writing the config and ``systemctl restart
-#: mongod``, in seconds, on top of the readiness wait that follows them.
-MONGOD_RESTART_ALLOWANCE_S = 60
+#: How long :data:`INITIATE_REPLICA_SET` waits for the seed to become primary before each
+#: of its three writes, in seconds.
+SEED_PRIMARY_WAIT_S = 60
+
+#: How long :data:`INITIATE_REPLICA_SET` waits for every other member to join and
+#: reach ``PRIMARY`` or ``SECONDARY``, in seconds.
+MEMBERS_READY_WAIT_S = 300
+
+#: How long :data:`INITIATE_REPLICA_SET` allows on top of its waits, in seconds.
+INITIATE_REPLICA_SET_ALLOWANCE_S = 60
 
 #: Minimum free space at ``spec.data_path`` ``pre_check`` requires, in bytes.
 #: 5 GiB — generous for phase-1's single-member/three-member replica sets, not a
@@ -174,8 +190,8 @@ MIN_DATA_DISK_BYTES = 5 * 1024 * 1024 * 1024
 #: Bytes in a GiB, the unit ``pre_check`` reports free space in.
 GIB = 1024 * 1024 * 1024
 
-#: Roles PMM's ``mongodb_exporter`` needs, granted to the user
-#: ``create_pmm_monitoring_user`` creates — ``clusterMonitor`` for replication/
+#: Roles PMM's ``mongodb_exporter`` needs, granted to the monitoring user
+#: :data:`INITIATE_REPLICA_SET` creates: ``clusterMonitor`` for replication/
 #: server-status metrics, ``read`` on ``local`` for oplog metrics. The same
 #: minimum PMM's own client-side setup docs grant a manually-created monitoring
 #: user.
@@ -184,24 +200,12 @@ PMM_MONITORING_USER_ROLES = [
     {"role": "read", "db": "local"},
 ]
 
-#: Roles granted to the customer's own administrator, which ``create_admin_user``
-#: creates when the run asks for one.
+#: Roles granted to the administrator :data:`INITIATE_REPLICA_SET` creates: the
+#: customer's own, or a temporary one it drops when done.
 ADMIN_USER_ROLES = [{"role": "root", "db": "admin"}]
 
-#: How long ``create_pmm_monitoring_user``'s driver waits for a primary to exist
-#: before giving up, in milliseconds.
-#:
-#: This is a wait for an *election*, not for a network round trip. ``rs.initiate``
-#: returns as soon as the config is accepted, and the first election follows it by
-#: whatever ``electionTimeoutMillis`` and the members' own timers work out to -
-#: measured at 11s on a three-member set on a real deployment, against a 10s
-#: default election timeout. 30s leaves room for a member that is slow to answer
-#: its first heartbeat without waiting so long that a genuinely broken set holds
-#: the step past its own dispatch timeout.
-PRIMARY_SELECTION_TIMEOUT_MS = 30_000
-
-#: Where ``mongosh --port`` connects. Every local mongosh call here relies on it,
-#: so ``bindIp`` always has to reach it.
+#: Where every local mongosh call connects: the only address MongoDB's localhost
+#: exception admits the first user from, so ``bindIp`` must always reach it.
 LOOPBACK_ADDRESS = "127.0.0.1"
 
 #: ``bindIp`` entries that already reach :data:`LOOPBACK_ADDRESS`. The wildcards
@@ -438,7 +442,7 @@ NAME_RESOLUTION_TIMEOUT_S = 5
 def _member_names_check(host: str, hosts: list[str]) -> str:
     """Build the ``pre_check`` lines refusing a host that cannot resolve every member.
 
-    ``rs_initiate`` names each member by its host name, so a name one member cannot
+    The replica set names each member by its host name, so a name one member cannot
     resolve otherwise fails the run only after every host is installed, and rolls
     them all back. A name counts as resolved only to an IPv4 address, since the
     generated ``mongod.conf`` never sets ``net.ipv6``. Every unresolved name is
@@ -528,34 +532,20 @@ def _run_or_explain(command: str) -> str:
     )
 
 
-def _mongod_config(spec: BootstrapSpec, host: str, *, with_auth: bool) -> str:
-    """Render ``mongod.conf``'s contents, with or without the security block.
-
-    Shared by :meth:`PackagesInstallStrategy._configure_mongod` (``with_auth=False``,
-    always — see its own docstring for why) and
-    :meth:`PackagesInstallStrategy._enable_auth` (``with_auth=True``, turning it
-    on afterward): every other setting is identical between the two, so this is
-    the one place that has to stay in sync rather than two configs drifting
-    apart under maintenance.
+def _mongod_config(spec: BootstrapSpec, host: str) -> str:
+    """Render ``mongod.conf``'s contents, authorization and the keyFile included.
 
     :param spec: The host's bootstrap spec.
     :param host: The host this config is for, which decides its ``bindIp``: a
         member may name its own, and the run-level value applies to the rest.
-    :param with_auth: Whether to include ``security.authorization``/``keyFile``.
     :return: The full config file contents, including a trailing newline on the
         last section.
     """
-    security = (
-        f"security:\n  authorization: enabled\n  keyFile: {KEY_FILE_PATH}\n"
-        if with_auth
-        else ""
-    )
-    member = spec.member_configs.get(host)
-    bind_ip = _with_loopback((member.bind_ip if member else None) or spec.bind_ip)
+    bind_ip = _with_loopback(spec.member_config(host).bind_ip or spec.bind_ip)
     return (
         f"net:\n  bindIp: {_yaml_str(bind_ip)}\n  port: {spec.port}\n"
         f"storage:\n  dbPath: {_yaml_str(spec.data_path)}\n"
-        f"{security}"
+        f"security:\n  authorization: enabled\n  keyFile: {KEY_FILE_PATH}\n"
         f"replication:\n  replSetName: {_yaml_str(spec.replica_set_name)}\n"
         f"processManagement:\n  fork: true\n  pidFilePath: {_yaml_str(PID_FILE_PATH)}\n"
         f"systemLog:\n  destination: file\n  path: {_yaml_str(spec.log_path)}\n  logAppend: true\n"
@@ -574,10 +564,9 @@ def _mongosh_eval_command(js: str, port: int, *, timeout_s: int | None = None) -
 
     ``MONGOSH_DISABLE_ATLAS_LOCAL_DEV_CLUSTER_CHECK=1``: mongosh probes
     ``admin.atlascli`` (Atlas CLI local-deployment detection) as its first
-    command on every connection, before anything in ``js`` runs. Against a
-    member with authorization enabled and no credentials, that probe is
-    rejected as unauthorized — set on every mongosh call so no caller has to
-    reason about whether its member has authorization on yet.
+    command on every connection, before anything in ``js`` runs, and every
+    member runs with authorization on, which rejects that probe from a
+    connection without credentials. It is set on every mongosh call here.
 
     :param js: The JavaScript to evaluate.
     :param port: The port mongod listens on.
@@ -632,71 +621,25 @@ def _wait_for_mongod_max_s() -> int:
     return MONGOD_READY_WAIT_S + 2 * MONGOD_PING_TIMEOUT_S + 1
 
 
-def _mongosh_eval(js: str, port: int) -> StepAction:
-    """Build a ``StepAction`` running one ``mongosh --quiet --eval`` command.
-
-    Every caller runs before authorization is ever enabled (see
-    :meth:`PackagesInstallStrategy._configure_mongod`'s own docstring), so the
-    command works unauthenticated on the member it runs on and this never has
-    to route around MongoDB's localhost exception. ``enable_auth``
-    (:meth:`PackagesInstallStrategy._enable_auth`) is what turns authorization
-    on afterward, once ``create_pmm_monitoring_user`` has created the first
-    user.
-
-    ``create_pmm_monitoring_user`` deliberately does not use it: its write has
-    to reach the elected primary, which the member it runs on need not be, so
-    it goes through :func:`_mongosh_file` with a replica-set URI instead.
-
-    :param js: The JavaScript to evaluate.
-    :param port: The port mongod listens on.
-    :return: The step action.
-    """
-    return _shell_step(_mongosh_eval_command(js, port), timeout_s=60)
-
-
-def _replica_set_uri(hosts: list[str], spec: BootstrapSpec) -> str:
-    """Build a connection string that resolves to whichever member is primary.
-
-    Every member is listed as a seed and ``replicaSet`` names the set, so the
-    driver discovers the topology and sends a write to the primary rather than
-    to whichever member it happened to connect to. ``serverSelectionTimeoutMS``
-    makes it *wait* for that primary to exist, which is the other half of the
-    same problem - see :meth:`PackagesInstallStrategy._create_user`.
-
-    Unauthenticated on purpose, like every other mongosh call here: these steps
-    all run before ``enable_auth``.
-
-    :param hosts: Every member of the set.
-    :param spec: The run's bootstrap spec; its port and replica set name are read.
-    :return: A ``mongodb://`` URI naming every member.
-    """
-    seeds = ",".join(f"{host}:{spec.port}" for host in hosts)
-    return (
-        f"mongodb://{seeds}/?replicaSet={spec.replica_set_name}"
-        f"&serverSelectionTimeoutMS={PRIMARY_SELECTION_TIMEOUT_MS}"
-    )
-
-
-def _mongosh_file(js: str, port: int, uri: str | None = None) -> StepAction:
-    """Build a ``StepAction`` running ``js`` from a private temp file.
+def _mongosh_file(js: str, port: int, *, timeout_s: int) -> StepAction:
+    """Build a ``StepAction`` running ``js`` from a private temp file, over loopback.
 
     For JS that embeds a secret: ``--eval`` would put it in mongosh's argv,
     visible in ``ps``. The JS is written through a quoted heredoc to a
     ``mktemp`` file created under ``umask 077`` and removed on exit, and mongosh
     reads it with ``--file``. The heredoc delimiter cannot appear inside ``js``
-    as a line of its own because every caller builds ``js`` from ``json.dumps``
-    output, which never contains a raw newline.
+    as a line of its own because every value embedded in ``js`` comes from
+    ``json.dumps``, which never emits a raw newline, and the rest is fixed text.
+
+    mongosh connects to :data:`LOOPBACK_ADDRESS` alone, never to a replica set
+    connection string, so it reaches only the mongod on the host it runs on.
 
     :param js: The JavaScript to run.
-    :param port: The port mongod listens on. Ignored when ``uri`` is given,
-        which carries its own ports.
-    :param uri: Connect through this connection string instead of to the local
-        member on ``port``. For a step that must reach the primary rather than
-        the host it runs on; :func:`_replica_set_uri` builds one. It names no
-        credentials, so it is no more secret than the argv it replaces.
+    :param port: The port mongod listens on.
+    :param timeout_s: How long the step may run, in seconds.
     :return: The step action.
     """
-    target = shlex.quote(uri) if uri else f"--port {port}"
+    target = f"--host {LOOPBACK_ADDRESS} --port {port}"
     body = (
         "umask 077\n"
         "js=$(mktemp)\n"
@@ -707,7 +650,96 @@ def _mongosh_file(js: str, port: int, uri: str | None = None) -> StepAction:
         "MONGOSH_DISABLE_ATLAS_LOCAL_DEV_CLUSTER_CHECK=1 "
         f'mongosh --quiet {target} --file "$js"\n'
     )
-    return _shell_step(body, timeout_s=60)
+    return _shell_step(body, timeout_s=timeout_s)
+
+
+def _member_document(index: int, host: str, spec: BootstrapSpec) -> dict[str, Any]:
+    """Build one member's entry in the replica set config.
+
+    :param index: The member's ``_id``.
+    :param host: The member's host name.
+    :param spec: The run's bootstrap spec; its port and the host's member settings
+        are read.
+    :return: The member document ``rs.initiate`` and ``rs.add`` take.
+    """
+    member = spec.member_config(host)
+    document: dict[str, Any] = {
+        "_id": index,
+        "host": f"{host}:{spec.port}",
+        "priority": member.priority,
+        "votes": 1 if member.votes else 0,
+        "hidden": member.hidden,
+    }
+    if member.delay_secs:
+        document["secondaryDelaySecs"] = member.delay_secs
+    return document
+
+
+#: The JavaScript :data:`INITIATE_REPLICA_SET` runs after a line defining ``plan``;
+#: each part skips what an interrupted earlier attempt already did.
+_INITIATE_REPLICA_SET_JS = """\
+const admin = db.getSiblingDB('admin');
+const members = [plan.seed, ...plan.others];
+const USER_ALREADY_EXISTS = 51003;
+function say(message) { print('initiate_replica_set: ' + message); }
+function waitUntil(deadline, done, what) {
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for ' + what);
+    sleep(1000);
+  }
+}
+function tolerate(errors, action) {
+  try { action(); return true; } catch (e) { if (!errors.includes(e.codeName) && !errors.includes(e.code)) throw e; }
+  return false;
+}
+function membersReady() {
+  const states = new Map(rs.status().members.map((m) => [m.name, m.stateStr]));
+  return members.every((m) => ['PRIMARY', 'SECONDARY'].includes(states.get(m.host)));
+}
+function waitForPrimary() {
+  waitUntil(Date.now() + plan.primaryWaitMs, () => db.hello().isWritablePrimary, 'this member to become primary');
+}
+function signIn(user) {
+  return tolerate(['AuthenticationFailed'], () => admin.auth(user.user, user.pwd));
+}
+function main() {
+  if (!db.hello().setName) {
+    tolerate(['AlreadyInitialized'], () => rs.initiate({_id: plan.replicaSet, members: [plan.seed]}));
+  }
+  if (!signIn(plan.admin)) {
+    if (signIn(plan.monitoring)) {
+      if (!plan.dropAdmin) throw new Error('cannot sign in as the administrator, although the PMM monitoring user exists');
+      waitUntil(Date.now() + plan.membersWaitMs, membersReady, 'every member to become PRIMARY or SECONDARY');
+      say('already done; the temporary administrator is gone');
+      return;
+    }
+    waitForPrimary();
+    if (tolerate(['Unauthorized'], () => admin.createUser(plan.admin))) say('created the administrator');
+    else say('did not create the administrator: a user already exists or the localhost exception is off');
+    if (!signIn(plan.admin)) {
+      throw new Error('cannot sign in as the administrator: it was not created, or a user with another password exists');
+    }
+  }
+  if (!admin.getUser(plan.monitoring.user)) {
+    waitForPrimary();
+    if (tolerate([USER_ALREADY_EXISTS], () => admin.createUser(plan.monitoring))) say('created the PMM monitoring user');
+  }
+  const deadline = Date.now() + plan.membersWaitMs;
+  for (const member of plan.others) {
+    waitUntil(deadline, () => rs.conf().members.some((m) => m.host === member.host)
+      || (db.hello().isWritablePrimary
+        && tolerate(['ConfigurationInProgress', 'CurrentConfigNotCommittedYet'], () => rs.add(member))),
+      member.host + ' to join the replica set');
+  }
+  waitUntil(deadline, membersReady, 'every member to become PRIMARY or SECONDARY');
+  say('every member is PRIMARY or SECONDARY');
+  if (plan.dropAdmin) {
+    waitForPrimary();
+    admin.dropUser(plan.admin.user);
+    say('dropped the temporary administrator');
+  }
+}
+main();"""
 
 
 def _require_run_id(spec: BootstrapSpec, step_name: str) -> str:
@@ -980,24 +1012,14 @@ class PackagesInstallStrategy:
         )
 
     def _configure_mongod(self, spec: BootstrapSpec, host: str) -> StepAction:
-        """Write ``mongod.conf`` enabling replication, with authorization left off.
+        """Write ``mongod.conf`` enabling replication, authorization and the keyFile.
 
-        Deliberately does **not** set ``security.authorization``/``keyFile`` here,
-        even though :data:`KEY_FILE_PATH` already exists on disk (planted by
-        ``distribute_keyfile``, immediately before this step): MongoDB's localhost
-        exception — the unauthenticated window a fresh member normally uses to
-        bootstrap its first user — is unreliable once a replica set already has
-        more than one member. Confirmed against a real multi-member run, not a
-        theoretical concern: 40 consecutive, freshly-connected ``createUser``
-        attempts all failed identically once the first one did, because the
-        exception closes *permanently* for that mongod's whole lifetime the
-        moment any privileged op on it fails once — not just for the one
-        connection that failed it. Retrying, waiting for a stable primary, or
-        avoiding mongosh's own extra connections none of it helped; the only
-        reliable fix is to never need the exception at all. So authorization
-        stays off through ``rs_initiate``/``create_pmm_monitoring_user``, and
-        :meth:`_enable_auth` — a finalize step, dispatched only once that user
-        already exists — turns it on afterward, per host.
+        Authorization is on from mongod's first start, so no member ever answers
+        a client that has not authenticated, beyond what MongoDB allows without
+        credentials. :data:`KEY_FILE_PATH` is already on disk, planted by
+        ``distribute_keyfile`` just before this step. The first user is created
+        over MongoDB's localhost exception by :data:`INITIATE_REPLICA_SET`, on
+        the seed alone.
 
         Also creates ``spec.data_path``, owned by ``mongod``, rather than
         assuming the package's own post-install already did — confirmed
@@ -1057,7 +1079,7 @@ class PackagesInstallStrategy:
         :param host: The host being configured, which decides its ``bindIp``.
         :return: The step action.
         """
-        config = _mongod_config(spec, host, with_auth=False)
+        config = _mongod_config(spec, host)
         quoted_data_path = shlex.quote(spec.data_path)
         quoted_log_dir = shlex.quote(posixpath.dirname(spec.log_path))
         command = (
@@ -1131,21 +1153,17 @@ class PackagesInstallStrategy:
             return "dnf"
         raise ValueError(f"unsupported OperatingSystem: {os_!r}")
 
-    def plan_run_steps(self, spec: BootstrapSpec) -> list[str]:
+    def plan_run_steps(self, spec: BootstrapSpec) -> list[str]:  # noqa: ARG002
         """Return this strategy's run-level step names.
 
         All of them need every member's mongod already running (every host's
         :meth:`plan_steps` succeeded) — the stepper's job to wait for, not this
         method's.
 
-        :param spec: The run's bootstrap spec; ``create_admin_user`` adds that step.
+        :param spec: The run's bootstrap spec.
         :return: Step names, in execution order.
         """
-        steps = ["rs_initiate"]
-        if spec.create_admin_user:
-            steps.append(CREATE_ADMIN_USER_STEP)
-        steps.append("create_pmm_monitoring_user")
-        return steps
+        return [INITIATE_REPLICA_SET]
 
     def build_run_step(
         self,
@@ -1157,213 +1175,108 @@ class PackagesInstallStrategy:
         """Build the action for one of :meth:`plan_run_steps`' names.
 
         :param step_name: One of :meth:`plan_run_steps`' names.
-        :param hosts: Every host in this run — see
-            :meth:`~app.extensions.apps.om_bootstrap.strategy.InstallStrategy.build_run_step`'s
-            own docstring for why index 0 is where this action actually runs.
+        :param hosts: Every host in this run, each a member of the replica set.
         :param spec: The run's bootstrap spec.
-        :param params: ``{"username": ..., "password": ...}`` for
-            ``create_admin_user`` and ``create_pmm_monitoring_user``; ignored by
-            ``rs_initiate``.
+        :param params: Every key in :data:`INITIATE_REPLICA_SET_PARAMS`.
         :return: What the execution layer needs to run this step.
         :raises ValueError: If ``step_name`` is not one of :meth:`plan_run_steps`'
-            names, or a user-creating step is built without both ``params`` entries.
+            names, or ``params`` lacks a non-empty value for a key in
+            :data:`INITIATE_REPLICA_SET_PARAMS`.
         """
-        if step_name == "rs_initiate":
-            return self._rs_initiate(hosts, spec)
-        if step_name == CREATE_ADMIN_USER_STEP:
-            return self._create_user(step_name, hosts, spec, params, ADMIN_USER_ROLES)
-        if step_name == "create_pmm_monitoring_user":
-            return self._create_user(
-                step_name, hosts, spec, params, PMM_MONITORING_USER_ROLES
-            )
+        if step_name == INITIATE_REPLICA_SET:
+            return self._initiate_replica_set(hosts, spec, params or {})
         raise ValueError(
             f"{step_name!r} is not a PackagesInstallStrategy run step; "
             f"expected one of {self.plan_run_steps(spec)}"
         )
 
-    def _rs_initiate(self, hosts: list[str], spec: BootstrapSpec) -> StepAction:
-        """Initiate the replica set from its seed member (``hosts[0]``).
-
-        Per-member priority/votes/hidden/delay come from ``spec.member_configs``,
-        keyed by host — a host missing from it gets :class:`MemberConfig`'s own
-        defaults.
-
-        Tolerates ``rs.initiate`` already having succeeded: a dispatch that
-        times out at the PMM Extensions/Nomad layer *after* the command actually took
-        effect on the host looks, to the stepper's retry policy, exactly like
-        one that never ran — it retries. A bare retry fails with
-        ``AlreadyInitialized`` and, retries exhausted, triggers rollback
-        (including ``rm -rf`` of the data directory), tearing down a replica
-        set that had already initiated successfully. Swallowing exactly that
-        one ``codeName`` makes the retry a no-op instead.
-
-        :param hosts: Every member, in run order; ``hosts[0]`` is the seed.
-        :param spec: The run's bootstrap spec.
-        :return: The step action.
-        """
-        members = []
-        for index, host in enumerate(hosts):
-            member = spec.member_configs.get(host, MemberConfig())
-            entry = {
-                "_id": index,
-                "host": f"{host}:{spec.port}",
-                "priority": member.priority,
-                "votes": 1 if member.votes else 0,
-                "hidden": member.hidden,
-            }
-            if member.delay_secs:
-                entry["secondaryDelaySecs"] = member.delay_secs
-            members.append(entry)
-        config = {"_id": spec.replica_set_name, "members": members}
-        js = (
-            f"try {{ rs.initiate({json.dumps(config)}) }} "
-            "catch (e) { if (e.codeName !== 'AlreadyInitialized') throw e }"
-        )
-        return _mongosh_eval(js, spec.port)
-
-    def _create_user(
-        self,
-        step_name: str,
-        hosts: list[str],
-        spec: BootstrapSpec,
-        params: dict[str, str] | None,
-        roles: list[dict[str, str]],
+    def _initiate_replica_set(
+        self, hosts: list[str], spec: BootstrapSpec, params: dict[str, str]
     ) -> StepAction:
-        """Create one MongoDB user in ``admin``: the customer's administrator or PMM's monitoring user.
+        """Form the replica set from its seed and create its users, over loopback only.
 
-        Created once for the whole set — MongoDB replicates ``admin.system.users``
-        to every other member automatically, so this never needs to run per host.
-        ``params`` rather than a generated value here for the same reason
-        ``distribute_keyfile`` takes one: PMM's encrypted Postgres is this
-        secret's durable home, not this strategy. Run through
-        :func:`_mongosh_file`, so the password never appears in any argv.
+        Runs on :attr:`~app.extensions.apps.om_bootstrap.strategy.BootstrapSpec.seed_host`
+        and connects only to its own mongod at :data:`LOOPBACK_ADDRESS`: it
+        initiates the set with the seed alone, creates the administrator through
+        the localhost exception, signs in as it to create PMM's monitoring user,
+        adds every other member with its settings, and waits until each is
+        ``PRIMARY`` or ``SECONDARY``. Without ``spec.create_admin_user`` the
+        administrator is temporary and dropped as the last command. Each member
+        keeps its index in ``hosts`` as its ``_id``. See
+        :data:`_INITIATE_REPLICA_SET_JS` for what a repeated attempt does.
 
-        Connects through :func:`_replica_set_uri` rather than to the member this
-        action runs on, and that is the whole point of the indirection.
-        ``createUser`` is a write, so it needs the primary — and the member this
-        runs on is ``hosts[0]``, the seed, which is *not* reliably the primary.
-        ``rs.initiate`` only proposes the config; the election that follows is
-        open to every member, and any of them can win it.
-
-        Confirmed against a real multi-member run, not a theoretical race: a
-        different member won the election, every dispatch of this step died
-        with ``MongoServerError: not primary``, and retrying could not help
-        because each attempt went to the same secondary - so the run exhausted
-        its retries and rolled back a set that was otherwise fine. An identical
-        run whose seed happened to win succeeded, which is what made this look
-        intermittent rather than wrong.
-
-        The URI fixes the ordering too: the driver waits up to
-        :data:`PRIMARY_SELECTION_TIMEOUT_MS` for a primary to exist, so this no
-        longer depends on an election having finished before it is dispatched.
-
-        Tolerates the user already existing, for the same reason
-        :meth:`_rs_initiate` tolerates ``AlreadyInitialized``: a dispatch that
-        times out after ``createUser`` already took effect looks, to the
-        retry policy, like one that never ran. A bare retry fails with
-        ``UserAlreadyExists`` (51003) and, retries exhausted, rolls the whole
-        run back over a user that was actually created successfully.
-
-        :param step_name: The step being built, named in the missing-params error.
-        :param hosts: Every member of the set, used to build the connection
-            string. Not an execution target: index 0 is still where this action
-            runs, it just no longer has to be the primary.
-        :param spec: The run's bootstrap spec; its port and replica set name are
-            read.
-        :param params: Must contain ``"username"`` and ``"password"``.
-        :param roles: The roles to grant.
+        :param hosts: Every member, in run order.
+        :param spec: The run's bootstrap spec.
+        :param params: The administrator's and the monitoring user's credentials.
         :return: The step action.
-        :raises ValueError: If ``params`` is missing ``"username"`` or
-            ``"password"``.
+        :raises ValueError: If ``params`` lacks a non-empty value for a key in
+            :data:`INITIATE_REPLICA_SET_PARAMS`, or names the same user twice.
         """
-        if not params or "username" not in params or "password" not in params:
+        missing = [key for key in INITIATE_REPLICA_SET_PARAMS if not params.get(key)]
+        if missing:
+            raise ValueError(f"{INITIATE_REPLICA_SET} requires params {missing}")
+        if params["admin_username"] == params["monitoring_username"]:
             raise ValueError(
-                f"{step_name} requires params['username'] and params['password']"
+                f"{INITIATE_REPLICA_SET} needs the administrator and the monitoring "
+                "user to have different usernames"
             )
-        username = json.dumps(params["username"])
-        create = (
-            f"db.getSiblingDB('admin').createUser({{"
-            f"user: {username}, "
-            f"pwd: {json.dumps(params['password'])}, "
-            f"roles: {json.dumps(roles)}"
-            f"}})"
+        members = {
+            host: _member_document(index, host, spec)
+            for index, host in enumerate(hosts)
+        }
+        seed = spec.seed_host
+        plan = {
+            "replicaSet": spec.replica_set_name,
+            "seed": members[seed],
+            "others": [entry for host, entry in members.items() if host != seed],
+            "admin": {
+                "user": params["admin_username"],
+                "pwd": params["admin_password"],
+                "roles": ADMIN_USER_ROLES,
+            },
+            "monitoring": {
+                "user": params["monitoring_username"],
+                "pwd": params["monitoring_password"],
+                "roles": PMM_MONITORING_USER_ROLES,
+            },
+            "dropAdmin": not spec.create_admin_user,
+            "primaryWaitMs": SEED_PRIMARY_WAIT_S * 1000,
+            "membersWaitMs": MEMBERS_READY_WAIT_S * 1000,
+        }
+        return _mongosh_file(
+            f"const plan = {json.dumps(plan)};\n{_INITIATE_REPLICA_SET_JS}",
+            spec.port,
+            timeout_s=3 * SEED_PRIMARY_WAIT_S
+            + MEMBERS_READY_WAIT_S
+            + INITIATE_REPLICA_SET_ALLOWANCE_S,
         )
-        js = f"if (!db.getSiblingDB('admin').getUser({username})) {{ {create} }}"
-        return _mongosh_file(js, spec.port, uri=_replica_set_uri(hosts, spec))
 
     def plan_finalize_steps(self, spec: BootstrapSpec) -> list[str]:  # noqa: ARG002
-        """Return this strategy's fixed per-host finalize step names.
+        """Return this strategy's per-host finalize step names: none.
 
         :param spec: The host's bootstrap spec.
-        :return: Step names, in execution order.
+        :return: An empty list.
         """
-        return ["enable_auth"]
+        return []
 
     def build_finalize_step(
         self,
         step_name: str,
-        host: str,
+        host: str,  # noqa: ARG002
         spec: BootstrapSpec,
         params: dict[str, str] | None = None,  # noqa: ARG002
     ) -> StepAction:
-        """Build the action for one of :meth:`plan_finalize_steps`' names.
+        """Reject every name, since :meth:`plan_finalize_steps` plans none.
 
-        :param step_name: One of :meth:`plan_finalize_steps`' names.
-        :param host: The node name being finalized. Used by ``enable_auth``, which
-            rewrites mongod.conf and therefore needs this member's ``bindIp``.
+        :param step_name: The finalize step asked for.
+        :param host: The node name being finalized. Unused.
         :param spec: The host's bootstrap spec.
-        :param params: Unused — ``enable_auth`` needs no secret it doesn't
-            already have on disk (:data:`KEY_FILE_PATH`, planted by
-            ``distribute_keyfile``).
-        :return: What the execution layer needs to run this step.
-        :raises ValueError: If ``step_name`` is not one of
-            :meth:`plan_finalize_steps`' names.
+        :param params: Unused.
+        :raises ValueError: Always.
         """
-        if step_name == "enable_auth":
-            return self._enable_auth(spec, host)
         raise ValueError(
             f"{step_name!r} is not a PackagesInstallStrategy finalize step; "
             f"expected one of {self.plan_finalize_steps(spec)}"
-        )
-
-    def _enable_auth(self, spec: BootstrapSpec, host: str) -> StepAction:
-        """Turn MongoDB authorization on, now that the first user exists.
-
-        Rewrites the *same* :data:`CONFIG_PATH` :meth:`_configure_mongod` wrote,
-        adding exactly the ``security`` block that method left out — see its own
-        docstring for why authorization has to stay off until now. Restarts
-        ``mongod`` to pick the new config up: unlike ``processManagement.fork``
-        or ``systemLog.path``, ``security.authorization`` cannot be changed on a
-        running server, only at startup.
-
-        A plain ``restart`` rather than ``stop`` then ``start``: systemd runs
-        them as one unit transaction either way, and a two-step version would
-        leave a window (however short) where ``mongod`` isn't running at all if
-        something between the two commands failed.
-
-        Joins the write, the restart, and a readiness wait with ``&&``, not a
-        bare newline: ``systemctl restart`` reports success before mongod has
-        accepted the new config (see :data:`MONGOD_READY_WAIT_S`) — a config
-        write that failed (read-only filesystem, full disk) would otherwise
-        still restart mongod on the *old*, auth-less config, and the step would
-        report SUCCEEDED with authorization still off. The wait pings with the
-        same unauthenticated ``ping`` ``verify`` uses: MongoDB answers it
-        without credentials even with ``security.authorization: enabled``, so
-        this proves mongod actually came back up on the new config rather than
-        starting and then exiting. A wait rather than one ping, because on PSMDB
-        8.0 the restart returns before mongod listens.
-
-        :param spec: The host's bootstrap spec.
-        :param host: The host being configured, which decides its ``bindIp``.
-        :return: The step action.
-        """
-        config = _mongod_config(spec, host, with_auth=True)
-        command = (
-            f"cat > {CONFIG_PATH} <<'MONGOD_CONF' && systemctl restart mongod "
-            f"&& {_wait_for_mongod_command(spec.port)}\n{config}MONGOD_CONF\n"
-        )
-        return _shell_step(
-            command, timeout_s=MONGOD_RESTART_ALLOWANCE_S + _wait_for_mongod_max_s()
         )
 
     def plan_rollback_steps(self, spec: BootstrapSpec) -> list[str]:  # noqa: ARG002

@@ -23,11 +23,13 @@ from app.extensions.apps.om_bootstrap.persistence import (
     dump_host_states,
     dump_run_steps,
     parse_host_states,
+    parse_member_configs,
     parse_run_steps,
 )
 from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
     InstallMethod,
+    MemberConfig,
     OperatingSystem,
     StepRecord,
     StepStatus,
@@ -84,9 +86,9 @@ class TestDumpAndParseHostStatesRoundTrip:
 
 def _run_steps() -> list[StepRecord]:
     return [
-        StepRecord(name="rs_initiate", status=StepStatus.SUCCEEDED),
+        StepRecord(name="initiate_replica_set", status=StepStatus.SUCCEEDED),
         StepRecord(
-            name="create_pmm_monitoring_user",
+            name="a_later_run_step",
             status=StepStatus.RUNNING,
             task_history_id=RUNNING_STEP_TASK_HISTORY_ID,
         ),
@@ -107,6 +109,41 @@ class TestDumpAndParseRunStepsRoundTrip:
         )
 
         assert parsed == original
+
+
+class TestParseMemberConfigs:
+    """Assert a run's persisted member settings parse back into typed settings."""
+
+    def test_parses_each_host_s_settings(self) -> None:
+        """Return the same settings that were dumped, keyed by host."""
+        configs = {
+            "node00": MemberConfig(priority=0, votes=False, hidden=True),
+            "node01": MemberConfig(priority=2, bind_ip="10.0.0.1"),
+        }
+        run = BootstrapRunFactory.build(
+            member_configs={
+                host: config.model_dump(mode="json") for host, config in configs.items()
+            }
+        )
+
+        assert parse_member_configs(run) == configs
+
+    def test_parses_a_delayed_member_that_votes(self) -> None:
+        """Read back a delayed voter, which ``trigger_run`` refuses but an older run may have stored."""
+        configs = {
+            "node02": MemberConfig(priority=0, votes=True, hidden=True, delay_secs=60)
+        }
+        run = BootstrapRunFactory.build(
+            member_configs={
+                host: config.model_dump(mode="json") for host, config in configs.items()
+            }
+        )
+
+        assert parse_member_configs(run) == configs
+
+    def test_a_run_without_settings_parses_empty(self) -> None:
+        """Return no settings, leaving every host on MongoDB's defaults."""
+        assert parse_member_configs(BootstrapRunFactory.build(member_configs={})) == {}
 
 
 class TestBootstrapRunPersistence:

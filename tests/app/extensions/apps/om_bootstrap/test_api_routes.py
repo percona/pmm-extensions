@@ -26,7 +26,7 @@ mutating routes is asserted by inspection instead
 (``TestAdminGateIsRegistered``).
 """
 
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -52,8 +52,14 @@ from app.extensions.apps.om_bootstrap.crud import BootstrapRunManager
 from app.extensions.apps.om_bootstrap.models import BootstrapRun, BootstrapRunStatus
 from app.extensions.apps.om_bootstrap.persistence import dump_host_states
 from app.extensions.apps.om_bootstrap.releases import SUPPORTED_OPERATING_SYSTEMS
+from app.extensions.apps.om_bootstrap.strategies.packages import (
+    INITIATE_REPLICA_SET,
+    PackagesInstallStrategy,
+)
 from app.extensions.apps.om_bootstrap.strategy import (
+    BootstrapSpec,
     HostBootstrapState,
+    StepAction,
     StepRecord,
     StepStatus,
 )
@@ -62,6 +68,43 @@ from tests.app.extensions.apps.om_bootstrap.conftest import api_client, BASE
 from tests.app.extensions.apps.om_bootstrap.factories import BootstrapRunFactory
 
 FAKE_TASK_HISTORY_ID = 7
+
+#: The credentials ``initiate_replica_set`` needs, with stand-in passwords.
+INITIATE_PARAMS = {
+    "admin_username": "dba",
+    "admin_password": "admin-secret",
+    "monitoring_username": "pmm",
+    "monitoring_password": "monitoring-secret",
+}
+
+#: The finalize step :class:`_FinalizingStrategy` plans.
+FINALIZE_STEP = "finalize_probe"
+
+
+class _FinalizingStrategy(PackagesInstallStrategy):
+    """Plan one finalize step, so the finalize route has something to dispatch."""
+
+    def plan_finalize_steps(self, spec: BootstrapSpec) -> list[str]:
+        """Return :data:`FINALIZE_STEP` alone."""
+        return [FINALIZE_STEP]
+
+    def build_finalize_step(
+        self,
+        step_name: str,
+        host: str,
+        spec: BootstrapSpec,
+        params: dict[str, str] | None = None,
+    ) -> StepAction:
+        """Return a no-op action."""
+        return StepAction(command=["true"])
+
+
+def _finalizing_strategy() -> AbstractContextManager[MagicMock]:
+    """Patch the route's strategy lookup to :class:`_FinalizingStrategy`."""
+    return patch(
+        "app.extensions.apps.om_bootstrap.api_routes.strategy_for",
+        return_value=_FinalizingStrategy(),
+    )
 
 
 def _fake_tasks_api() -> MagicMock:
@@ -165,8 +208,7 @@ class TestTriggerRun:
         for host in body["hosts"]:
             assert host["steps"]
             assert all(step["status"] == "pending" for step in host["steps"])
-            assert host["finalize_steps"]
-            assert all(step["status"] == "pending" for step in host["finalize_steps"])
+            assert host["finalize_steps"] == []
             # As the strategy answered: pre_check fails the same way twice.
             assert {step["name"]: step["retryable"] for step in host["steps"]}[
                 "pre_check"
@@ -224,26 +266,20 @@ class TestTriggerRun:
         assert reread.json()["member_configs"] == {"node01": override}
 
     @pytest.mark.parametrize(
-        ("extra", "expected"),
-        [
-            ({}, ["rs_initiate", "create_pmm_monitoring_user"]),
-            (
-                {"create_admin_user": True},
-                ["rs_initiate", "create_admin_user", "create_pmm_monitoring_user"],
-            ),
-        ],
+        ("extra", "expected"), [({}, False), ({"create_admin_user": True}, True)]
     )
-    def test_plans_the_admin_user_step_only_when_asked(
+    def test_records_whether_the_administrator_is_the_customer_s(
         self,
         regular_user: CasdoorUser,
         session: AsyncSession,
         extra: dict[str, bool],
-        expected: list[str],
+        *,
+        expected: bool,
     ) -> None:
-        """Plan create_admin_user only for a run that asks, and keep it on a re-read.
+        """Keep create_admin_user on the run and echo it, beside the one run step.
 
-        PMM reads the planned run steps to tell an older side-car, which ignores
-        the flag, from one that will create the administrator.
+        PMM reads the echo to tell an older side-car, which ignores the flag,
+        from one that keeps the customer's administrator.
         """
         client = api_client(regular_user, session, _fake_tasks_api())
         response = client.post(
@@ -259,9 +295,12 @@ class TestTriggerRun:
         )
 
         assert response.status_code == status.HTTP_201_CREATED
-        assert [step["name"] for step in response.json()["run_steps"]] == expected
+        assert response.json()["create_admin_user"] is expected
+        assert [step["name"] for step in response.json()["run_steps"]] == [
+            INITIATE_REPLICA_SET
+        ]
         reread = client.get(f"{BASE}/runs/{response.json()['id']}")
-        assert [step["name"] for step in reread.json()["run_steps"]] == expected
+        assert reread.json()["create_admin_user"] is expected
 
     def test_rejects_an_empty_host_list(
         self, regular_user: CasdoorUser, session: AsyncSession
@@ -401,6 +440,28 @@ class TestTriggerRunValidation:
         )
 
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    def test_rejects_a_delayed_member_that_votes(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Reject a delayed voter, which could hold back the members added after it."""
+        response = api_client(regular_user, session).post(
+            f"{BASE}/runs",
+            json=self._payload(
+                hosts=["node00", "node01", "node02"],
+                member_configs={
+                    "node02": {
+                        "priority": 0,
+                        "votes": True,
+                        "hidden": True,
+                        "delay_secs": 60,
+                    }
+                },
+            ),
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert "must have votes off" in response.text
 
     def test_accepts_a_full_patch_version(
         self, regular_user: CasdoorUser, session: AsyncSession
@@ -833,7 +894,7 @@ class TestDispatchRunStep:
         run = await self._seed_run(session)
 
         response = api_client(regular_user, session, _fake_tasks_api()).post(
-            f"{BASE}/runs/{run.id}/hosts/node00/steps/rs_initiate:dispatch"
+            f"{BASE}/runs/{run.id}/hosts/node00/steps/{INITIATE_REPLICA_SET}:dispatch"
         )
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
@@ -993,7 +1054,13 @@ class TestDispatchRunStep:
 class TestDispatchRunRunStep:
     """Assert POST .../run-steps/{name}:dispatch targets the seed host."""
 
-    async def _seed_run(self, session: AsyncSession) -> BootstrapRun:
+    async def _seed_run(
+        self,
+        session: AsyncSession,
+        *,
+        member_configs: dict[str, dict[str, int]] | None = None,
+        create_admin_user: bool = False,
+    ) -> BootstrapRun:
         return await BootstrapRunManager.save(
             session,
             BootstrapRunFactory.build(
@@ -1013,63 +1080,32 @@ class TestDispatchRunRunStep:
                         ),
                     ]
                 ),
+                member_configs=member_configs or {},
+                create_admin_user=create_admin_user,
                 run_steps=[
-                    {"name": "rs_initiate", "status": "pending", "attempt_count": 0}
-                ],
-            ),
-        )
-
-    @pytest.mark.asyncio
-    async def test_dispatches_to_the_first_host(
-        self, regular_user: CasdoorUser, session: AsyncSession
-    ) -> None:
-        """Run rs.initiate on hosts[0], the seed member, not any other host."""
-        run = await self._seed_run(session)
-        dispatch_step_mock = AsyncMock(return_value=FAKE_TASK_HISTORY_ID)
-
-        with (
-            patch(
-                "app.extensions.apps.om_bootstrap.api_routes.dispatch_step",
-                dispatch_step_mock,
-            ),
-        ):
-            response = api_client(regular_user, session, _fake_tasks_api()).post(
-                f"{BASE}/runs/{run.id}/run-steps/rs_initiate:dispatch"
-            )
-
-        assert response.status_code == status.HTTP_202_ACCEPTED
-        assert dispatch_step_mock.call_args.args[3] == "node00"
-        run_step = response.json()["run_steps"][0]
-        assert run_step["status"] == "running"
-
-    @pytest.mark.asyncio
-    async def test_dispatches_a_planned_admin_user_with_its_params(
-        self, regular_user: CasdoorUser, session: AsyncSession
-    ) -> None:
-        """Build create_admin_user from the persisted plan, granting root to PMM's user."""
-        run = await BootstrapRunManager.save(
-            session,
-            BootstrapRunFactory.build(
-                hosts=dump_host_states(
-                    [
-                        HostBootstrapState(
-                            host="node00",
-                            steps=[
-                                StepRecord(name="verify", status=StepStatus.SUCCEEDED)
-                            ],
-                        )
-                    ]
-                ),
-                run_steps=[
-                    {"name": "rs_initiate", "status": "succeeded", "attempt_count": 1},
                     {
-                        "name": "create_admin_user",
+                        "name": INITIATE_REPLICA_SET,
                         "status": "pending",
                         "attempt_count": 0,
-                    },
+                    }
                 ],
             ),
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("member_configs", "seed"),
+        [({}, "node00"), ({"node00": {"priority": 0}}, "node01")],
+    )
+    async def test_dispatches_to_the_seed_host(
+        self,
+        regular_user: CasdoorUser,
+        session: AsyncSession,
+        member_configs: dict[str, dict[str, int]],
+        seed: str,
+    ) -> None:
+        """Run the step on the highest-priority electable host, the first among equals."""
+        run = await self._seed_run(session, member_configs=member_configs)
         dispatch_step_mock = AsyncMock(return_value=FAKE_TASK_HISTORY_ID)
 
         with patch(
@@ -1077,13 +1113,57 @@ class TestDispatchRunRunStep:
             dispatch_step_mock,
         ):
             response = api_client(regular_user, session, _fake_tasks_api()).post(
-                f"{BASE}/runs/{run.id}/run-steps/create_admin_user:dispatch",
-                json={"params": {"username": "dba", "password": "chosen-secret"}},
+                f"{BASE}/runs/{run.id}/run-steps/{INITIATE_REPLICA_SET}:dispatch",
+                json={"params": INITIATE_PARAMS},
             )
 
         assert response.status_code == status.HTTP_202_ACCEPTED
-        assert '"root"' in " ".join(dispatch_step_mock.call_args.args[5].command)
-        assert _spec_for(run)[1].create_admin_user
+        assert dispatch_step_mock.call_args.args[3] == seed
+        run_step = response.json()["run_steps"][0]
+        assert run_step["status"] == "running"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("create_admin_user", "drop_admin"), [(False, "true"), (True, "false")]
+    )
+    async def test_builds_the_step_from_the_persisted_admin_choice(
+        self,
+        regular_user: CasdoorUser,
+        session: AsyncSession,
+        *,
+        create_admin_user: bool,
+        drop_admin: str,
+    ) -> None:
+        """Drop the administrator at the end only for a run that did not ask for one."""
+        run = await self._seed_run(session, create_admin_user=create_admin_user)
+        dispatch_step_mock = AsyncMock(return_value=FAKE_TASK_HISTORY_ID)
+
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.dispatch_step",
+            dispatch_step_mock,
+        ):
+            response = api_client(regular_user, session, _fake_tasks_api()).post(
+                f"{BASE}/runs/{run.id}/run-steps/{INITIATE_REPLICA_SET}:dispatch",
+                json={"params": INITIATE_PARAMS},
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        command = " ".join(dispatch_step_mock.call_args.args[5].command)
+        assert f'"dropAdmin": {drop_admin}' in command
+        assert _spec_for(run)[1].create_admin_user is create_admin_user
+
+    @pytest.mark.asyncio
+    async def test_400s_without_the_users_credentials(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Refuse to build the step without the credentials it creates users with."""
+        run = await self._seed_run(session)
+
+        response = api_client(regular_user, session, _fake_tasks_api()).post(
+            f"{BASE}/runs/{run.id}/run-steps/{INITIATE_REPLICA_SET}:dispatch"
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
 
     @pytest.mark.asyncio
     async def test_404s_for_an_unplanned_run_step(
@@ -1093,7 +1173,7 @@ class TestDispatchRunRunStep:
         run = await self._seed_run(session)
 
         response = api_client(regular_user, session, _fake_tasks_api()).post(
-            f"{BASE}/runs/{run.id}/run-steps/create_pmm_monitoring_user:dispatch"
+            f"{BASE}/runs/{run.id}/run-steps/pre_check:dispatch"
         )
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
@@ -1115,7 +1195,7 @@ class TestDispatchRunRunStep:
                 ),
                 run_steps=[
                     {
-                        "name": "rs_initiate",
+                        "name": INITIATE_REPLICA_SET,
                         "status": "running",
                         "attempt_count": 1,
                         "task_history_id": 1,
@@ -1125,7 +1205,8 @@ class TestDispatchRunRunStep:
         )
 
         response = api_client(regular_user, session, _fake_tasks_api()).post(
-            f"{BASE}/runs/{run.id}/run-steps/rs_initiate:dispatch"
+            f"{BASE}/runs/{run.id}/run-steps/{INITIATE_REPLICA_SET}:dispatch",
+            json={"params": INITIATE_PARAMS},
         )
 
         assert response.status_code == status.HTTP_409_CONFLICT
@@ -1235,7 +1316,7 @@ class TestDispatchRollbackStep:
 
 
 class TestDispatchFinalizeStep:
-    """Assert POST .../finalize/{name}:dispatch validates and dispatches enable_auth."""
+    """Assert POST .../finalize/{name}:dispatch validates and dispatches a finalize step."""
 
     async def _seed_run(self, session: AsyncSession) -> BootstrapRun:
         return await BootstrapRunManager.save(
@@ -1248,7 +1329,7 @@ class TestDispatchFinalizeStep:
                             steps=[
                                 StepRecord(name="verify", status=StepStatus.SUCCEEDED)
                             ],
-                            finalize_steps=[StepRecord(name="enable_auth")],
+                            finalize_steps=[StepRecord(name=FINALIZE_STEP)],
                         )
                     ]
                 ),
@@ -1262,12 +1343,15 @@ class TestDispatchFinalizeStep:
         """Dispatch a pending finalize step, marking it running with its task id."""
         run = await self._seed_run(session)
 
-        with patch(
-            "app.extensions.apps.om_bootstrap.api_routes.dispatch_step",
-            AsyncMock(return_value=FAKE_TASK_HISTORY_ID),
+        with (
+            _finalizing_strategy(),
+            patch(
+                "app.extensions.apps.om_bootstrap.api_routes.dispatch_step",
+                AsyncMock(return_value=FAKE_TASK_HISTORY_ID),
+            ),
         ):
             response = api_client(regular_user, session, _fake_tasks_api()).post(
-                f"{BASE}/runs/{run.id}/hosts/node00/finalize/enable_auth:dispatch"
+                f"{BASE}/runs/{run.id}/hosts/node00/finalize/{FINALIZE_STEP}:dispatch"
             )
 
         assert response.status_code == status.HTTP_202_ACCEPTED
@@ -1296,7 +1380,7 @@ class TestDispatchFinalizeStep:
         run = await self._seed_run(session)
 
         response = api_client(regular_user, session, _fake_tasks_api()).post(
-            f"{BASE}/runs/{run.id}/hosts/node99/finalize/enable_auth:dispatch"
+            f"{BASE}/runs/{run.id}/hosts/node99/finalize/{FINALIZE_STEP}:dispatch"
         )
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
@@ -1318,7 +1402,7 @@ class TestDispatchFinalizeStep:
                             ],
                             finalize_steps=[
                                 StepRecord(
-                                    name="enable_auth",
+                                    name=FINALIZE_STEP,
                                     status=StepStatus.RUNNING,
                                     task_history_id=FAKE_TASK_HISTORY_ID,
                                 )
@@ -1330,7 +1414,7 @@ class TestDispatchFinalizeStep:
         )
 
         response = api_client(regular_user, session, _fake_tasks_api()).post(
-            f"{BASE}/runs/{run.id}/hosts/node00/finalize/enable_auth:dispatch"
+            f"{BASE}/runs/{run.id}/hosts/node00/finalize/{FINALIZE_STEP}:dispatch"
         )
 
         assert response.status_code == status.HTTP_409_CONFLICT
@@ -1423,8 +1507,12 @@ class TestWritingRoutesLockTheRun:
             ("get", "", None),
             ("post", "/hosts/node00/steps/pre_check:dispatch", None),
             ("post", "/hosts/node00/rollback/stop_service:dispatch", None),
-            ("post", "/run-steps/rs_initiate:dispatch", None),
-            ("post", "/hosts/node00/finalize/enable_auth:dispatch", None),
+            (
+                "post",
+                f"/run-steps/{INITIATE_REPLICA_SET}:dispatch",
+                {"params": INITIATE_PARAMS},
+            ),
+            ("post", f"/hosts/node00/finalize/{FINALIZE_STEP}:dispatch", None),
             ("post", ":finish", {"status": "failed"}),
             ("post", ":cancel", None),
         ],
@@ -1451,18 +1539,23 @@ class TestWritingRoutesLockTheRun:
                             host="node00",
                             steps=[StepRecord(name="pre_check")],
                             rollback_steps=[StepRecord(name="stop_service")],
-                            finalize_steps=[StepRecord(name="enable_auth")],
+                            finalize_steps=[StepRecord(name=FINALIZE_STEP)],
                         )
                     ]
                 ),
                 run_steps=[
-                    {"name": "rs_initiate", "status": "pending", "attempt_count": 0}
+                    {
+                        "name": INITIATE_REPLICA_SET,
+                        "status": "pending",
+                        "attempt_count": 0,
+                    }
                 ],
             ),
         )
         get_run = AsyncMock(return_value=run)
 
         with (
+            _finalizing_strategy(),
             patch.object(BootstrapRunManager, "get_run", get_run),
             patch(
                 "app.extensions.apps.om_bootstrap.api_routes.dispatch_step",
