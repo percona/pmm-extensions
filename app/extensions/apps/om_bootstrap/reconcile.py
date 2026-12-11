@@ -346,7 +346,9 @@ async def _reconcile_step_list(
         steps[index] = reconciled
         changed = True
         if host is not None:
-            cleanup_step_script(str(run.id), host, step.name)
+            cleanup_step_script(
+                str(run.id), host, step.name, attempt=step.attempt_count
+            )
     return changed
 
 
