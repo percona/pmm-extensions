@@ -129,10 +129,11 @@ IMAGE_APPS_STARTING_ENABLED = frozenset(
 )
 """Keys of the apps the image's startup seed initializes as ``ENABLED``.
 
-Starting an app enabled in the image is a deliberate choice: it runs in every
-PMM from the first start of the image that ships it, and a menu-eligible one
-appears in every PMM's Apps menu. Adding a key here is that choice, made
-visibly in review.
+The seed writes a state row only for an app that has none, so this is each
+app's first state. Starting a new app enabled in the image is a deliberate
+choice: it runs in every PMM from the first start of the image that ships it,
+and a menu-eligible one appears in every PMM's Apps menu. Adding a key here is
+that choice, made visibly in review.
 """
 
 UNCOMPARABLE_FIELDS = frozenset({"FASTAPI_ENV"})
@@ -613,8 +614,9 @@ def test_only_the_pinned_apps_start_enabled_in_the_image():
     }
 
     assert starting_enabled == IMAGE_APPS_STARTING_ENABLED, (
-        "Starting an app enabled in the image is a deliberate choice: it runs in"
-        " every PMM from the image's first start. Give a new sidecar/settings.yaml"
+        "Starting a new app enabled in the image is a deliberate choice: it runs"
+        " in every PMM from the first start of the image that ships it, since the"
+        " seed writes its first state there. Give a new sidecar/settings.yaml"
         " entry ENABLED: false, or add its key to IMAGE_APPS_STARTING_ENABLED in"
         " tests/sidecar/test_embedded_settings.py."
     )

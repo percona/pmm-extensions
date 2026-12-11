@@ -274,8 +274,10 @@ default:
     # makes var/ writable for the bundles a diagnostics send stages.
     ATW:
       bundle_dir: var/atw-bundles
-    # The first start of an image initializes each entry here in every PMM that
-    # runs it. Add a new entry with ENABLED: false unless it is meant to start
+    # ENABLED sets an app's first state: the startup seed writes it for an entry
+    # with no app-state row yet, and never changes a row that exists. So a new
+    # entry takes that state in every PMM on the first start of the image that
+    # ships it. Add a new entry with ENABLED: false unless it is meant to start
     # enabled in every PMM -- headless apps (no menu entry; sidebar=False in
     # their app definition) that pmm-managed calls from the first start
     # included, which is why om_inventory and om_bootstrap are ENABLED: true on
