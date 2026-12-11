@@ -133,10 +133,10 @@ def _pytest_env_pins() -> dict[str, str]:
     """
     config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     try:
-        entries = config["tool"]["pytest"]["ini_options"]["env"]
+        entries = config["tool"]["pytest"]["env"]
     except KeyError as exc:
         raise RuntimeError(
-            "[tool.pytest.ini_options] env is missing from pyproject.toml; the "
+            "[tool.pytest] env is missing from pyproject.toml; the "
             "dump derives its settings pins from it"
         ) from exc
 

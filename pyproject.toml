@@ -1,43 +1,57 @@
 [project]
 name = "pmm-extensions"
 version = "3.12.0.dev0"
-description = "PMM Extensions"
+description = "Apps for Percona Monitoring and Management (PMM) that run tasks, such as backups, on the database hosts it monitors"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
 authors = [
-    {name = "Ceri Williams", email = "ceri.williams@percona.com"},
+    {name = "Ceri Williams"},
     {name = "Max Bubenick", email = "max.bubenick@percona.com"},
-    {name = "Peter Addo", email = "peter.addo@percona.com"},
     {name = "Yan Orestes", email = "yan.orestes@percona.com"},
+    {name = "Peter Addo"},
+    {name = "Ignacio Durand", email = "manuel.durand@ext.percona.com"},
+    {name = "Marcus Cruz"},
 ]
 maintainers = [
-    {name = "Ceri Williams", email = "ceri.williams@percona.com"},
-    {name = "Max Bubenick", email = "max.bubenick@percona.com"},
-    {name = "Peter Addo", email = "peter.addo@percona.com"},
     {name = "Yan Orestes", email = "yan.orestes@percona.com"},
+    {name = "Ignacio Durand", email = "manuel.durand@ext.percona.com"},
 ]
-readme = "README.md"
-repository = "https://github.com/percona/pmm-extensions"
+keywords = [
+    "percona",
+    "pmm",
+    "monitoring",
+    "database",
+    "mysql",
+    "postgresql",
+    "mongodb",
+    "backup",
+]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Private :: Do Not Upload",
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Web Environment",
+    "Framework :: AsyncIO",
+    "Framework :: Celery",
     "Framework :: FastAPI",
-    "Framework :: MkDocs",
     "Framework :: Pydantic :: 2",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
+    "Intended Audience :: System Administrators",
     "Natural Language :: English",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.14",
     "Topic :: Database",
+    "Topic :: System :: Archiving :: Backup",
     "Topic :: System :: Monitoring",
     "Topic :: System :: Systems Administration",
-    "Typing :: Typed"
 ]
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "aiohttp (>=3.14.3,<4.0.0)",
     "uvicorn[standard] (>=0.32.0,<0.33.0)",
     "sqlalchemy-celery-beat (>=0.9.1,<0.10.0)",
-    "aioresponses (>=0.7.7,<0.8.0)",
     "itsdangerous (>=2.1.2,<3.0.0)",
     "pydantic (>=2.13.5,<2.14.0)",
     "pyyaml (>=6.0.1,<7.0.0)",
@@ -45,7 +59,6 @@ dependencies = [
     "sqlalchemy[asyncio] (>=2.0.34,<3.0.0)",
     "jinja2 (>=3.1.6,<4.0.0)",
     "pydantic-settings (>=2.14.2,<3.0.0)",
-    "email-validator (>=2.2.0,<3.0.0)",
     "aiosqlite (>=0.20.0,<0.21.0)",
     "alembic (>=1.13.2,<2.0.0)",
     "sqlmodel (>=0.0.42,<0.0.43)",
@@ -54,7 +67,6 @@ dependencies = [
     "starlette (>=1.3.1,<2.0.0)",
     "celery (>=5.6.0,<6.0.0)",
     "fastapi (>=0.136,<0.137)",
-    "httpx (>=0.28.0,<0.29.0)",
     "rich (>=13.9.4,<14.0.0)",
     "pygments (>=2.20.0,<3.0.0)",
     "presidio-analyzer (>=2.2.361,<3.0.0)",
@@ -67,6 +79,56 @@ dependencies = [
     "regex (>=2026.5.9,<2027.0.0)",
 ]
 
+[project.urls]
+Homepage = "https://docs.percona.com/percona-monitoring-and-management/3/apps/"
+Documentation = "https://github.com/percona/pmm-extensions/tree/main/docs"
+Repository = "https://github.com/percona/pmm-extensions"
+Issues = "https://github.com/percona/pmm-extensions/issues"
+Changelog = "https://github.com/percona/pmm-extensions/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "pre-commit (>=4.5.1,<5.0.0)",
+    "pytest (>=9.0.3,<10.0.0)",
+    "pytest-cov (>=6.0.0,<7.0.0)",
+    "pytest-mock (>=3.14.0,<4.0.0)",
+    "faker (>=30.8.2,<31.0.0)",
+    "polyfactory (>=3.5.0,<4.0.0)",
+    "pytest-asyncio (>=1.3.0,<2.0.0)",
+    "pytest-env (>=1.1.5,<2.0.0)",
+    "pytest-xdist (>=3.5,<4.0)",
+    "pytest-timeout (>=2.3.1,<3.0.0)",
+    "pymysql (>=1.1.3,<2.0.0)",
+    "myloginpath (>=0.0.4,<0.0.5)",
+    "mutmut (>=3.6.0,<4.0.0)",
+    "vermin (>=1.8.0,<2.0.0)",
+    "vulture (==2.16)",
+    "aioresponses (>=0.7.7,<0.8.0)",
+    "httpx (>=0.28.0,<0.29.0)",
+]
+audit = [
+    "pip-audit (>=2.10.0,<3.0.0)",
+    "bandit[toml] (>=1.7.9,<2.0.0)",
+    "ruff (>=0.16.10,<0.17.0)",
+]
+typecheck = [
+    # Pinned exactly: ty is beta (0.0.x), breaking changes between any two versions.
+    "ty (==0.0.49)",
+]
+postgresql = ["asyncpg (>=0.31.0,<0.32.0)"]
+syncpostgresql = ["psycopg2-binary (>=2.9.12,<3.0.0)"]
+magic = ["python-magic (>=0.4.27,<0.5.0)"]
+redis = ["kombu[redis] (>=5.6.2,<6.0.0)"]
+spacy_en_model_sm = [
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+]
+spacy_en_model_md = [
+    "en-core-web-md @ https://github.com/explosion/spacy-models/releases/download/en_core_web_md-3.8.0/en_core_web_md-3.8.0-py3-none-any.whl",
+]
+spacy_en_model_lg = [
+    "en-core-web-lg @ https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl",
+]
+
 [tool.poetry]
 packages = [
     { include = "app" }
@@ -75,82 +137,35 @@ packages = [
 [tool.poetry.group.audit]
 optional = true
 
-[tool.poetry.group.audit.dependencies]
-pip-audit = "^2.10.0"
-bandit = {extras = ["toml"], version = "^1.7.9"}
-ruff = "^0.16.10"
-
 [tool.poetry.group.typecheck]
 optional = true
-
-[tool.poetry.group.typecheck.dependencies]
-# Pinned exactly: ty is beta (0.0.x), breaking changes between any two versions.
-ty = "0.0.49"
 
 [tool.poetry.group.postgresql]
 optional = true
 
-[tool.poetry.group.postgresql.dependencies]
-asyncpg = "^0.31.0"
-
 [tool.poetry.group.syncpostgresql]
 optional = true
-
-[tool.poetry.group.syncpostgresql.dependencies]
-psycopg2-binary = "^2.9.12"
 
 [tool.poetry.group.magic]
 optional = true
 
-[tool.poetry.group.magic.dependencies]
-python-magic = "^0.4.27"
-
 [tool.poetry.group.redis]
 optional = true
-
-[tool.poetry.group.redis.dependencies]
-kombu = {extras = ["redis"], version = "^5.6.2"}
 
 [tool.poetry.group.spacy_en_model_sm]
 optional = true
 
-[tool.poetry.group.spacy_en_model_sm.dependencies]
-en-core-web-sm = {url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"}
-
 [tool.poetry.group.spacy_en_model_md]
 optional = true
 
-[tool.poetry.group.spacy_en_model_md.dependencies]
-en-core-web-md = {url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_md-3.8.0/en_core_web_md-3.8.0-py3-none-any.whl"}
-
 [tool.poetry.group.spacy_en_model_lg]
 optional = true
-
-[tool.poetry.group.spacy_en_model_lg.dependencies]
-en-core-web-lg = {url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl"}
-
-[tool.poetry.group.dev.dependencies]
-pre-commit = "^4.5.1"
-pytest = "^9.0.3"
-pytest-cov = "^6.0.0"
-pytest-mock = "^3.14.0"
-faker = "^30.8.2"
-polyfactory = "^3.5.0"
-pytest-asyncio = "^1.3.0"
-pytest-env = "^1.1.5"
-pytest-xdist = "^3.5"
-pytest-timeout = "^2.3.1"
-pymysql = "^1.1.3"
-myloginpath = "^0.0.4"
-mutmut = "^3.6.0"
-vermin = "^1.8.0"
-vulture = "2.16"
 
 [tool.poetry.requires-plugins]
 poetry-plugin-export = "^1.9.0"
 
 [build-system]
-requires = ["poetry-core"]
+requires = ["poetry-core>=2.2.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
 
 [tool.bandit]
@@ -164,9 +179,6 @@ exclude_dirs = [
     "app/extensions/sync/syncers/system_facts/payload.py",  # host-run payload; reads packages via rpm/dpkg-query (literal argv)
 ]
 
-[tool.ty.environment]
-# Target the project's minimum supported Python minor version (matches ruff target-version = "py314").
-python-version = "3.14"
 [tool.ty.src]
 # The checked surface is defined here rather than by a path argument, so that this
 # list and `make typecheck` cannot drift apart: the target passes no path arguments.
@@ -394,7 +406,6 @@ extend-exclude = [
     "tests/app/extensions/apps/framework/golden/**",
 ]
 cache-dir = "build/tmp/.ruff_cache"
-target-version = "py314"
 force-exclude = true
 
 [tool.ruff.per-file-target-version]
@@ -530,12 +541,12 @@ indent-style = "space"
 skip-magic-trailing-comma = false
 line-ending = "lf"
 
-[tool.pytest.ini_options]
+[tool.pytest]
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
 # Guardrail: fail a runaway per-test setup/call/teardown instead of blocking the
 # whole run forever. Uses thread method so xdist workers stay compatible.
-timeout = 120
+timeout = "120"
 timeout_method = "thread"
 markers = [
     "postgres: require a real PostgreSQL service (EXTENSIONS_TEST_POSTGRES_DSN)",
