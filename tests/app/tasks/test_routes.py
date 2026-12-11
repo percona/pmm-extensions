@@ -91,6 +91,7 @@ from app.tasks.models import (
 )
 from app.tasks.periodic.crud import PeriodicTaskManager
 from app.tasks.reference_fence import hold_reference_collection_fence
+from app.tasks.routes import _output_file_path
 from tests.app.advisory_locks import isolate_reference_fence
 from tests.app.core.settings_override.conftest import (
     ALERT_SETTINGS_TOKEN,
@@ -1236,6 +1237,92 @@ async def test_stream_file_success(
     assert response.status_code == status.HTTP_200_OK
     assert response.headers["content-type"] == "application/octet-stream"
     assert response.content == b"file content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "executor_path"),
+    [
+        ("backup.sql", "/output/backup.sql"),
+        ("/backup.sql", "/output/backup.sql"),
+        ("logs/../backup.sql", "/output/backup.sql"),
+        ("dumps/", "/output/dumps"),
+        ("", "/output"),
+    ],
+    ids=["plain", "leading-slash", "dot-dot-inside", "directory", "whole-folder"],
+)
+async def test_stream_file_hands_executor_normalized_path(
+    test_client, mock_executor, created_task_with_history, path, executor_path
+):
+    """Assert a path inside the output folder reaches the executor normalized."""
+
+    async def mock_stream():
+        yield b"file content"
+
+    mock_executor.stream_file = MagicMock(return_value=mock_stream())
+    response = test_client.get(
+        f"/history/{created_task_with_history.id}/file/", params={"path": path}
+    )
+    assert response.status_code == status.HTTP_200_OK
+    assert mock_executor.stream_file.call_args.args[1] == executor_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["../script", "/../script", "logs/../../script", "..", "../output_other/x"],
+    ids=["parent", "leading-slash-parent", "nested-parent", "bare-parent", "sibling"],
+)
+async def test_stream_file_refuses_path_outside_output_folder(
+    test_client, mock_executor, created_task_with_history, path
+):
+    """Assert a path resolving outside the output folder never reaches the executor."""
+    response = test_client.get(
+        f"/history/{created_task_with_history.id}/file/", params={"path": path}
+    )
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    mock_executor.stream_file.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stream_file_refuses_percent_encoded_parent(
+    test_client, mock_executor, created_task_with_history
+):
+    """Assert a percent-encoded ``..`` is refused once the query string is decoded."""
+    response = test_client.get(
+        f"/history/{created_task_with_history.id}/file/?path=%2e%2e%2fscript"
+    )
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    mock_executor.stream_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("output_files_path", "path", "expected"),
+    [
+        ("run_script/local/output_files", "a/b", "run_script/local/output_files/a/b"),
+        ("run_script/local/output_files/", "a", "run_script/local/output_files/a"),
+        ("/", "a", "/a"),
+        (".", "a", "a"),
+        ("/output", "..a", "/output/..a"),
+    ],
+    ids=["relative", "trailing-slash", "root", "current-dir", "dotted-name"],
+)
+def test_output_file_path_contains_whatever_the_folder_is_spelled(
+    output_files_path, path, expected
+):
+    """Assert a path inside the folder is served however the folder is written."""
+    assert _output_file_path(output_files_path, path) == expected
+
+
+@pytest.mark.parametrize(
+    "output_files_path", ["/", ".", "run_script/local/output_files"]
+)
+def test_output_file_path_refuses_leaving_whatever_the_folder_is_spelled(
+    output_files_path,
+):
+    """Assert a parent reference is refused however the folder is written."""
+    with pytest.raises(HTTPBadRequestException):
+        _output_file_path(output_files_path, "a/../../script")
 
 
 @pytest.mark.asyncio
