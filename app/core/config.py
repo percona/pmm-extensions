@@ -43,6 +43,7 @@ from urllib.parse import urlparse
 from cryptography.fernet import Fernet
 from fastapi import APIRouter, FastAPI, params
 from fastapi.applications import AppType
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
 from pydantic import (
@@ -73,6 +74,7 @@ from app import BASE_DIR
 from app.core.celery.config import CeleryOptions
 from app.core.db.config import DatabaseOptions
 from app.core.db.exception_handlers import register_db_capacity_handlers
+from app.core.exceptions import request_validation_exception_handler
 from app.core.middleware.security_headers import (
     SecurityHeadersMiddleware,
     SecurityHeadersOptions,
@@ -1153,7 +1155,8 @@ def create_app(
         it. Defaults to ``""``, which is inert: FastAPI writes the ASGI scope key
         only for a non-empty value, so the unprefixed app is untouched.
     :return: An instance of the FastAPI application, carrying the database
-        capacity handlers every sub-application inherits from here.
+        capacity handlers and the request-validation handler every
+        sub-application inherits from here.
     """
     openapi_kwargs: dict[str, Any] = {}
     if title is not None:
@@ -1176,6 +1179,7 @@ def create_app(
         **openapi_kwargs,
     )
     register_db_capacity_handlers(app)
+    app.exception_handler(RequestValidationError)(request_validation_exception_handler)
     if backend_cors_origins is not None:
         app.add_middleware(
             CORSMiddleware,

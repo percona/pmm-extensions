@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import status
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from app.core.exceptions import HTTPNotFoundException
 from app.extensions.apps.dipper.deps import get_pmm_api
@@ -822,6 +822,49 @@ class TestDipperExecuteEndpoint:
             )
 
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+        mock_task_api_dep.post.assert_not_called()
+
+    def test_execute_422_leaves_out_the_argument_values(
+        self, test_client, mock_task_api_dep, mock_inventory_api_dep
+    ):
+        """Answer a 422 for args the script refuses without any argument's value."""
+        mock_inventory_api_dep.get = AsyncMock(
+            return_value=build_fake_service(service_type=ServiceTypeEnum.MYSQL.value)
+        )
+
+        class _StrictModel(BaseModel):
+            required_field: str
+
+        mock_script = MagicMock()
+        mock_script.get_execution_model.return_value = _StrictModel
+        mock_script.sudo = None
+        canary = "canary-argument-value"
+        mock_pmm = MagicMock()
+        mock_pmm.endpoint = "https://pmm.example.com:8443"
+        mock_pmm.api_key = SecretStr(canary)
+
+        with (
+            patch(
+                "app.extensions.apps.dipper.deps.DipperScript.from_path",
+                new=AsyncMock(return_value=mock_script),
+            ),
+            patch("app.extensions.apps.dipper.deps.settings") as mock_settings,
+        ):
+            mock_settings.PMM = mock_pmm
+            response = test_client.post(
+                f"{API_BASE}/",
+                json={
+                    "service_id": 1,
+                    "collector_type": "pmm",
+                    "executor_host": "node1",
+                },
+            )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+        detail = response.json()["detail"]
+        assert detail, "the args should have failed the script's execution model"
+        assert not any("input" in error for error in detail)
+        assert canary not in response.text
         mock_task_api_dep.post.assert_not_called()
 
     def test_execute_pmm_returns_422_when_no_pmmserver_configured(

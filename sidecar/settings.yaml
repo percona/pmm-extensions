@@ -321,14 +321,17 @@ default:
 
   INVENTORY:
     DATABASE: *shared_database
-    UVICORN_HOST: 0.0.0.0
+    # Only this container's own services call the inventory and tasks APIs
+    # (INVENTORY_ENDPOINT and TASKS_ENDPOINT above), so neither listens beyond
+    # loopback.
+    UVICORN_HOST: 127.0.0.1
     UVICORN_PORT: 9001
     SSL_CERTFILE: null
     SSL_KEYFILE: null
 
   TASKS:
     DATABASE: *shared_database
-    UVICORN_HOST: 0.0.0.0
+    UVICORN_HOST: 127.0.0.1
     UVICORN_PORT: 9002
     # PENDING_ALLOCATION_TIMEOUT_SECONDS: 3600  # Max seconds a RUNNING row may wait for Nomad to place its work or for its allocation to produce TaskStates before escalating to LOST
     NOMAD:

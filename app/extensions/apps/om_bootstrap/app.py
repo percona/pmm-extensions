@@ -33,7 +33,9 @@ drives/polls, no PMM Extensions native page" shape `om_inventory` established.
 first to serve a *generated* artifact rather than a fixed, developer-authored
 file (``dispatch.py``'s module docstring), but the serving mechanism itself
 needs nothing app-specific to support that: it only needs a directory thunk,
-the same as ``dipper``'s static one.
+the same as ``dipper``'s static one. The type is also single-use: a step script
+is downloaded once, by the node that runs it, so the first download claims it
+and the download route then deletes it.
 """
 
 from app.extensions.apps.framework.base import BaseApp
@@ -51,4 +53,5 @@ app = BaseApp(
     schema=om_bootstrap_schema,
     custom_ui=False,
     artifact_base_dirs={ARTIFACT_TYPE: step_scripts_dir},
+    single_use_artifact_types=frozenset({ARTIFACT_TYPE}),
 )
