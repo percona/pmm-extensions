@@ -115,8 +115,8 @@ def test_pyproject_targets_the_reference_minor(minor: str) -> None:
         for classifier in pyproject["project"]["classifiers"]
         if re.fullmatch(r"Programming Language :: Python :: \d+\.\d+", classifier)
     ] == [f"Programming Language :: Python :: {minor}"]
-    assert pyproject["tool"]["ruff"]["target-version"] == f"py{major}{minor_number}"
-    assert pyproject["tool"]["ty"]["environment"]["python-version"] == minor
+    assert "target-version" not in pyproject["tool"]["ruff"]
+    assert "environment" not in pyproject["tool"]["ty"]
     assert pyproject["tool"]["tox"]["env_list"] == [minor]
 
 
