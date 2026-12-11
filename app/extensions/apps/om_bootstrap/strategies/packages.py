@@ -682,10 +682,12 @@ def _mongosh_file(js: str, port: int, uri: str | None = None) -> StepAction:
 
     For JS that embeds a secret: ``--eval`` would put it in mongosh's argv,
     visible in ``ps``. The JS is written through a quoted heredoc to a
-    ``mktemp`` file created under ``umask 077`` and removed on exit, and mongosh
-    reads it with ``--file``. The heredoc delimiter cannot appear inside ``js``
-    as a line of its own because every caller builds ``js`` from ``json.dumps``
-    output, which never contains a raw newline.
+    ``mktemp`` file created under ``umask 077``, and mongosh reads it with
+    ``--file``. The file is removed on exit and on SIGINT, SIGTERM and SIGHUP:
+    dash, Ubuntu's ``sh``, runs no EXIT trap when a signal ends it, as
+    ``timeout`` does to a step that overruns. The heredoc delimiter cannot
+    appear inside ``js`` as a line of its own because every caller builds
+    ``js`` from ``json.dumps`` output, which never contains a raw newline.
 
     :param js: The JavaScript to run.
     :param port: The port mongod listens on. Ignored when ``uri`` is given,
@@ -701,6 +703,7 @@ def _mongosh_file(js: str, port: int, uri: str | None = None) -> StepAction:
         "umask 077\n"
         "js=$(mktemp)\n"
         "trap 'rm -f \"$js\"' EXIT\n"
+        "trap 'rm -f \"$js\"; exit 143' INT TERM HUP\n"
         "cat > \"$js\" <<'OM_BOOTSTRAP_JS'\n"
         f"{js}\n"
         "OM_BOOTSTRAP_JS\n"

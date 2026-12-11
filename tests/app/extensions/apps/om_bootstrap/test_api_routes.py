@@ -27,6 +27,7 @@ mutating routes is asserted by inspection instead
 """
 
 from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -634,6 +635,27 @@ class TestGetBootstrapRun:
         assert response.status_code == status.HTTP_200_OK
         assert response.json()["hosts"][0]["steps"][0]["status"] == "succeeded"
 
+    @pytest.mark.asyncio
+    async def test_sweeps_expired_step_scripts(
+        self,
+        regular_user: CasdoorUser,
+        session: AsyncSession,
+        expired_step_script: Path,
+    ) -> None:
+        """Remove scripts past the download TTL on a read, with no dispatch needed."""
+        run = await self._seed_run(session)
+
+        with patch(
+            "app.extensions.apps.om_bootstrap.api_routes.reconcile_run",
+            AsyncMock(return_value=False),
+        ):
+            response = api_client(regular_user, session, _fake_tasks_api()).get(
+                f"{BASE}/runs/{run.id}"
+            )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert not expired_step_script.exists()
+
 
 class TestDispatchRunStep:
     """Assert POST .../steps/{name}:dispatch validates host/step and dispatches."""
@@ -887,7 +909,10 @@ class TestDispatchRunStep:
     async def test_retries_a_failed_step(
         self, regular_user: CasdoorUser, session: AsyncSession
     ) -> None:
-        """Retry a failed step, which is how the stepper retries."""
+        """Retry a failed step, which is how the stepper retries, as the next attempt.
+
+        The attempt names the retry's script, so it must not reuse the failed one's.
+        """
         prior_attempts = 1
         run = await BootstrapRunManager.save(
             session,
@@ -908,10 +933,11 @@ class TestDispatchRunStep:
                 ),
             ),
         )
+        dispatch_step_mock = AsyncMock(return_value=FAKE_TASK_HISTORY_ID)
 
         with patch(
             "app.extensions.apps.om_bootstrap.api_routes.dispatch_step",
-            AsyncMock(return_value=FAKE_TASK_HISTORY_ID),
+            dispatch_step_mock,
         ):
             response = api_client(regular_user, session, _fake_tasks_api()).post(
                 f"{BASE}/runs/{run.id}/hosts/node00/steps/pre_check:dispatch"
@@ -921,6 +947,7 @@ class TestDispatchRunStep:
         step = response.json()["hosts"][0]["steps"][0]
         assert step["status"] == "running"
         assert step["attempt_count"] == prior_attempts + 1
+        assert dispatch_step_mock.call_args.kwargs["attempt"] == prior_attempts + 1
 
     @pytest.mark.asyncio
     async def test_increments_attempt_count_on_each_dispatch(

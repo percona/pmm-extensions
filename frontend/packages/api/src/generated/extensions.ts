@@ -2052,7 +2052,10 @@ export interface paths {
      *     means PMM's driver always sees a step's real outcome on its very next poll,
      *     not after waiting for a separate schedule to catch up. The run is read under
      *     its row lock, like every writing route (see the module docstring), since a
-     *     reconcile may write it back.
+     *     reconcile may write it back. Every read also sweeps expired step scripts
+     *     (:func:`~app.extensions.apps.om_bootstrap.dispatch.sweep_expired_step_scripts`),
+     *     so a script left by a run that stopped making progress goes once PMM's driver
+     *     polls again, without waiting for another dispatch.
      *
      *     :param run: The path's run, read under its row lock.
      *     :param session: The database session.
