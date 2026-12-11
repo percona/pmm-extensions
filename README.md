@@ -550,11 +550,11 @@
 | app/tasks/periodic/routes.py                                                                                                        |       72 |        2 |       12 |        2 |     95% |171-\>173, 193-196 |
 | app/tasks/periodic/utils.py                                                                                                         |       34 |        0 |        8 |        0 |    100% |           |
 | app/tasks/reference\_fence.py                                                                                                       |       47 |        2 |        2 |        0 |     96% |   157-158 |
-| app/tasks/routes.py                                                                                                                 |      251 |        1 |       46 |        1 |     99% |       291 |
+| app/tasks/routes.py                                                                                                                 |      257 |        1 |       48 |        1 |     99% |       291 |
 | app/tasks/run\_result.py                                                                                                            |       73 |        0 |       18 |        0 |    100% |           |
 | app/tasks/settings/routes.py                                                                                                        |       13 |        0 |        0 |        0 |    100% |           |
 | app/tasks/task\_status.py                                                                                                           |       25 |        0 |        0 |        0 |    100% |           |
-| **TOTAL**                                                                                                                           | **35798** | **1483** | **8670** |  **668** | **95%** |           |
+| **TOTAL**                                                                                                                           | **35804** | **1483** | **8672** |  **668** | **95%** |           |
 
 
 ## Setup coverage badge
