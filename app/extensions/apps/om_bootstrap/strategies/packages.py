@@ -117,15 +117,24 @@ class _RecordEntry(StrEnum):
     REPOSITORIES = "repositories"
     MONGOD_GROUP = "mongod-group"
     DATA_DIRECTORY = "data-directory"
+    PARENTS = "parents"
 
 
 #: Prints the current directory's resolved path, then its device and inode, so another
 #: volume mounted at the same path since the claim does not match.
 _DIRECTORY_IDENTITY = "pwd -P && stat -c '%d:%i' ."
 
+#: Prints, given a path, the device and inode of what it leads to, links followed.
+_IDENTITY = "stat -L -c %d:%i --"
+
 #: Keeps ``apt-get remove`` from also removing every package apt reports unused, which
 #: a host's own ``APT::Get::AutomaticRemove`` would otherwise ask for.
 _APT_REMOVE = "apt-get remove -y --purge -o APT::Get::AutomaticRemove=false"
+
+#: Where ``configure_repository`` installs ``percona-release`` from on Rocky.
+PERCONA_RELEASE_RPM_URL = (
+    "https://repo.percona.com/yum/percona-release-latest.noarch.rpm"
+)
 
 #: Where ``percona-release`` writes its repository files, named ``percona*``.
 PERCONA_REPOSITORY_DIRS = {
@@ -167,15 +176,20 @@ _RPM_NAME = "%{NAME}-%{VERSION}-%{RELEASE}%|ARCH?{.%{ARCH}}|\\n"
 #: Lists every installed rpm, by :data:`_RPM_NAME`.
 _RPM_PACKAGES = f"rpm -qa --qf '{_RPM_NAME}'"
 
-#: Prints, as an awk program, each package ``dnf install --assumeno`` would install, named
-#: as :data:`_RPM_PACKAGES` names it; a name too long for its column has its own line.
-_DNF_PLAN_AWK = """
-/^Installing( dependencies| weak dependencies)?:$/ { on = 1; next }
+#: Prints, as an awk program reading ``planned`` then a dnf plan, each package to install,
+#: or to upgrade under a name.arch ``planned`` lists, named as :data:`_RPM_PACKAGES` does.
+_DNF_PLAN_AWK = r"""
+FILENAME == planned {
+  arch = $0; sub(/.*\./, "", arch); key = $0; sub(/\.[^.]*$/, "", key)
+  sub(/-[^-]*-[^-]*$/, "", key); ours[key "." arch]; next
+}
+/^(Installing( dependencies| weak dependencies)?|Upgrading):$/ { on = 1; up = $1 == "Upgrading:"; next }
 /^[^ ]/ { on = 0 }
 !on || NF == 0 || $1 == "replacing" { next }
 NF == 1 { name = $1; next }
 name == "" { name = $1; $1 = ""; $0 = $0 }
-{ v = $2; sub(/^[0-9]+:/, "", v); print name "-" v "." $1; name = "" }
+!up || ((name "." $1) in ours) { v = $2; sub(/^[0-9]+:/, "", v); print name "-" v "." $1 }
+{ name = "" }
 """
 
 #: Prints, as an awk program, each capability a requirement ``rpm -e --test`` reports
@@ -212,6 +226,24 @@ EXTRA_MONGOD_DIRS = ("/usr/local/bin", "/opt/*/bin")
 
 #: Where ``pre_check`` reads the node's distribution and release from.
 OS_RELEASE_PATH = "/etc/os-release"
+
+#: Where ``remove_data`` reads the mount points it must not remove anything from.
+MOUNTINFO_PATH = "/proc/self/mountinfo"
+
+#: Exits 0, as an awk program over :data:`MOUNTINFO_PATH`, when a mount point lies below
+#: the path ``ENVIRON["d"]`` names, or is it when ``ENVIRON["on"]`` is set.
+_MOUNTED_AWK = r"""
+{
+  m = $5; t = ""
+  while (match(m, /\\[0-7][0-7][0-7]/)) {
+    c = substr(m, RSTART + 1, 1) * 64 + substr(m, RSTART + 2, 1) * 8 + substr(m, RSTART + 3, 1)
+    t = t substr(m, 1, RSTART - 1) sprintf("%c", c); m = substr(m, RSTART + 4)
+  }
+  t = t m
+  if (index(t, ENVIRON["d"] "/") == 1 || (t == ENVIRON["d"] && ENVIRON["on"] != "")) found = 1
+}
+END { exit !found }
+"""
 
 #: The ``tr -d`` argument stripping the quotes ``/etc/os-release`` may put around a value.
 _QUOTES = shlex.quote("\"'")
@@ -895,11 +927,13 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
     where the run's package installs add what they will install.
     ``repositories`` holds a copy of each Percona repository file, a link copied as a
     link; ``mongod-group`` holds the host's own ``mongod`` group, as ``getent`` prints
-    it; and ``data-directory`` holds where a data directory the host already had
-    resolves, links followed, then its device and inode. A dangling link on a path
-    counts as there, so rollback never removes it, and nothing missing below one is
-    recorded, since removing it would follow the link. A failed package listing fails
-    the step before the record or the marker is touched.
+    it; ``data-directory`` holds where a data directory the host already had resolves,
+    links followed, then its device and inode; and ``parents`` holds, for each
+    ``directory`` and ``file`` line, the device and inode of the directory it would be
+    made in, links followed, then its path. A dangling link on a path counts as there,
+    so rollback never removes it, and nothing missing below one is recorded, since
+    removing it would follow the link. A failed package listing fails the step before
+    the record or the marker is touched.
 
     :param spec: The host's bootstrap spec; its OS, data path and log path are read.
     :param run_id: The run claiming the host.
@@ -923,6 +957,7 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
         )
     )
     packages = _record_entry(_RecordEntry.PACKAGES)
+    parents = _record_entry(_RecordEntry.PARENTS)
     if spec.os is OperatingSystem.UBUNTU:
         release = "percona-release"
         listing = _DPKG_PACKAGES
@@ -958,12 +993,21 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
                 '      while [ ! -e "$p" ] && [ ! -L "$p" ]; do'
                 ' top=$p; p=$(dirname "$p"); done'
             ),
-            '      [ -z "$top" ] || [ ! -e "$p" ] || printf \'directory %s\\n\' "$top"',
+            '      if [ -n "$top" ] && [ -e "$p" ]; then',
+            "        printf 'directory %s\\n' \"$top\"",
+            f'        id=$({_IDENTITY} "$p"); printf \'%s %s\\n\' "$id" "$top" >> {parents}',
+            "      fi",
             "    done",
             (
-                f"    [ ! -d {log_directory} ] || [ -e {log_path} ] || [ -L {log_path} ]"
-                f" || printf 'file %s\\n' {log_path}"
+                f"    if [ -d {log_directory} ] && [ ! -e {log_path} ]"
+                f" && [ ! -L {log_path} ]; then"
             ),
+            f"      printf 'file %s\\n' {log_path}",
+            (
+                f"      id=$({_IDENTITY} {log_directory});"
+                f" printf '%s %s\\n' \"$id\" {log_path} >> {parents}"
+            ),
+            "    fi",
             "    getent passwd mongod >/dev/null || echo user mongod",
             "    getent group mongod >/dev/null || echo group mongod",
             f"  }} > {_record_entry(_RecordEntry.CREATED)}",
@@ -981,6 +1025,28 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
             "fi",
         ]
     )
+
+
+def _record_path_refusals(spec: BootstrapSpec) -> list[str]:
+    """Build the lines failing ``pre_check`` for a data or log path at or below the run's own record.
+
+    :param spec: The host's bootstrap spec; its data path and log path are read.
+    :return: A failing line for each of the data path, the log path and the log's
+        directory that is :data:`RUN_RECORD_PATH` or :data:`OWNERSHIP_MARKER_PATH`, or
+        lies below either; none when no path does.
+    """
+    paths = (spec.data_path, spec.log_path, posixpath.dirname(spec.log_path))
+    return [
+        "echo "
+        + shlex.quote(
+            f"pre_check: {path} is at or below {kept},"
+            " where the install keeps its own record"
+        )
+        + " >&2; exit 1"
+        for path in dict.fromkeys(posixpath.normpath(path) for path in paths)
+        for kept in (RUN_RECORD_PATH, OWNERSHIP_MARKER_PATH)
+        if path == kept or path.startswith(f"{kept}/")
+    ]
 
 
 def _os_path(paths: Mapping[OperatingSystem, str], os_: OperatingSystem) -> str:
@@ -1046,7 +1112,10 @@ def _record_plan(os_: OperatingSystem, packages: str) -> str:
     A dry run plans the install first, and each package it would install that the host
     does not have goes to ``planned`` before anything is installed: on Ubuntu by the
     name ``apt-get -s`` gives it, on Rocky by the name :data:`_RPM_PACKAGES` gives it,
-    from ``dnf --assumeno``. A dry run that fails fails the step.
+    from ``dnf --assumeno`` with color off and dnf's default verbosity, whatever the
+    host's ``dnf.conf`` sets, so the table it prints can be read. On Rocky an upgrade of
+    a package ``planned`` already names, as a retry may find, goes there too, since the
+    names differ by version. A dry run that fails fails the step.
 
     :param os_: The host's OS; any but Ubuntu is planned with dnf.
     :param packages: The shell words naming what the install installs.
@@ -1067,15 +1136,62 @@ def _record_plan(os_: OperatingSystem, packages: str) -> str:
         [
             # dnf exits 1 on the dry run's own abort too, which alone prints a summary.
             (
-                f"if ! plan=$(LC_ALL=C dnf install --assumeno {packages} 2>&1)"
+                "if ! plan=$(LC_ALL=C dnf install --assumeno --color=never -d 2"
+                f" {packages} 2>&1)"
                 " && ! printf '%s\\n' \"$plan\" | grep -qx 'Transaction Summary'; then"
             ),
             "  printf '%s\\n' \"$plan\" >&2; exit 1",
             "fi",
             (
-                f"printf '%s\\n' \"$plan\" | awk {shlex.quote(_DNF_PLAN_AWK)}"
-                f" >> {planned}"
+                f"new=$(printf '%s\\n' \"$plan\" | awk -v planned={planned}"
+                f" {shlex.quote(_DNF_PLAN_AWK)} {planned} -)"
             ),
+            f'[ -z "$new" ] || printf \'%s\\n\' "$new" >> {planned}',
+        ]
+    )
+
+
+def _guarded_removal() -> str:
+    """Build the shell functions ``remove_data`` removes what the run created with.
+
+    ``mounted <path> [on]`` succeeds when :data:`MOUNTINFO_PATH` has a mount point below
+    where ``<path>`` resolves, or there too given ``on``, and when it cannot be read.
+    ``remove <path>`` removes a path the run created only while the directory it is in
+    is the one :data:`RUN_RECORD_PATH`'s ``parents`` names, by device and inode, links
+    followed, and ``mounted <path> on`` fails; otherwise it keeps the path and says why
+    on stderr.
+
+    :return: The shell lines.
+    """
+    parents = _record_entry(_RecordEntry.PARENTS)
+    return "\n".join(
+        [
+            "mounted() {",
+            '  d=$(realpath -e -- "$1" 2>/dev/null) || return 1',
+            # An unreadable mount table counts as a mount, so nothing is removed.
+            (
+                f"  d=$d on=${{2-}} awk {shlex.quote(_MOUNTED_AWK)}"
+                f" {shlex.quote(MOUNTINFO_PATH)} || [ $? -gt 1 ]"
+            ),
+            "}",
+            "remove() {",
+            (
+                f'  if ! grep -qxF "$({_IDENTITY} "$(dirname -- "$1")" 2>/dev/null) $1"'
+                f" {parents}; then"
+            ),
+            (
+                '    echo "remove_data: kept $1, as the directory it is in is not the one'
+                ' recorded when the run claimed the host" >&2'
+            ),
+            '  elif mounted "$1" on; then',
+            (
+                '    echo "remove_data: kept $1, as a file system is mounted on it or below'
+                ' it, or the mount table could not be read" >&2'
+            ),
+            "  else",
+            '    rm -rf -- "$1"',
+            "  fi",
+            "}",
         ]
     )
 
@@ -1084,7 +1200,8 @@ def _remove_created_directory(directory: str, otherwise: str) -> str:
     """Build the lines removing the highest directory on ``directory``'s path the run created.
 
     The record is asked about ``directory`` and each of its ancestors in turn, never
-    read for a path, so nothing off that path can be removed.
+    read for a path, so nothing off that path can be removed, and the directory goes
+    through the ``remove`` function :func:`_guarded_removal` defines.
 
     :param directory: A directory below ``/`` the run may have created, with its
         parents; for ``/`` itself the lines would not parse.
@@ -1100,7 +1217,7 @@ def _remove_created_directory(directory: str, otherwise: str) -> str:
     for index, candidate in enumerate(reversed(candidates)):
         keyword = "elif" if index else "if"
         lines.append(f"{keyword} {_recorded(f'directory {candidate}')}; then")
-        lines.append(f"  rm -rf {shlex.quote(candidate)}")
+        lines.append(f"  remove {shlex.quote(candidate)}")
     return "\n".join([*lines, "else", f"  {otherwise}", "fi"])
 
 
@@ -1215,11 +1332,15 @@ class PackagesInstallStrategy:
           which ``configure_repository`` downloads ``percona-release`` with.
         - **Path**: no MongoDB already lives on the host — no ``mongod`` on ``PATH`` or
           in :data:`EXTRA_MONGOD_DIRS`, no :data:`CONFIG_PATH` or :data:`KEY_FILE_PATH`,
-          which ``configure_mongod`` and ``distribute_keyfile`` would overwrite and
-          rollback remove, and ``spec.data_path`` absent or empty. This is also what
-          makes rollback safe: ``configure_repository`` claims the host for its run with
+          not even a dangling link, which ``configure_mongod`` and
+          ``distribute_keyfile`` would overwrite and rollback remove, and
+          ``spec.data_path`` absent or empty. This is also what makes rollback safe:
+          ``configure_repository`` claims the host for its run with
           :data:`OWNERSHIP_MARKER_PATH` only after this passed, and rollback removes
-          nothing unless that marker holds its own run's id.
+          nothing unless that marker holds its own run's id. Neither the data path nor
+          the log path or its directory may be that marker or :data:`RUN_RECORD_PATH`,
+          or lie below either, since the claim writes both before it records what the
+          host lacks and rollback deletes them.
         - **Disk space**: at least :data:`MIN_DATA_DISK_BYTES` free on the
           filesystem ``spec.data_path`` will live on — that of its nearest
           existing ancestor, since on a fresh host the path itself does not
@@ -1255,10 +1376,11 @@ class PackagesInstallStrategy:
                 ),
                 _existing_mongod_check(),
                 *(
-                    f"if [ -e {path} ]; then "
+                    f"if [ -e {path} ] || [ -L {path} ]; then "
                     f'echo "pre_check: {path} already exists" >&2; exit 1; fi'
                     for path in (CONFIG_PATH, KEY_FILE_PATH)
                 ),
+                *_record_path_refusals(spec),
                 (
                     f'if [ -d {data_path} ] && [ -n "$(ls -A {data_path})" ]; then '
                     f'echo "pre_check: "{data_path}" is not empty" >&2; exit 1; fi'
@@ -1320,10 +1442,9 @@ class PackagesInstallStrategy:
                 f"percona-release setup -y {shlex.quote(channel)}"
             )
         elif spec.os is OperatingSystem.ROCKY:
-            release = "https://repo.percona.com/yum/percona-release-latest.noarch.rpm"
             command = (
-                f"{claim}\n{_record_plan(spec.os, release)}\n"
-                f"dnf install -y {release} && "
+                f"{claim}\n{_record_plan(spec.os, PERCONA_RELEASE_RPM_URL)}\n"
+                f"dnf install -y {PERCONA_RELEASE_RPM_URL} && "
                 f"percona-release setup -y {shlex.quote(channel)}"
             )
         else:
@@ -1768,11 +1889,12 @@ class PackagesInstallStrategy:
         the record lists still needs, directly, through another kept package or as any
         operand of a rich dependency, is kept and named on stderr, as dpkg's dry run or
         ``rpm -e --test`` reports it pass after pass, so no recorded package goes. When
-        the record does not list the package tool itself, it does not describe the
-        host, and the step fails before purging anything, as it does when the record or
-        the plan cannot be read. On Ubuntu, dpkg then configures what an interrupted
-        install left unpacked, such as a recorded package it upgraded, whose earlier
-        version is not put back, keeping the host's configuration files.
+        the record does not list the package tool itself, by name, so in any version,
+        it does not describe the host, and the step fails before purging anything, as
+        it does when the record or the plan cannot be read. On Ubuntu, dpkg then
+        configures what an interrupted install left unpacked, such as a recorded package
+        it upgraded, whose earlier version is not put back, keeping the host's
+        configuration files.
 
         Without a package record, ``percona-server-mongodb`` is removed while it is
         installed: apt also purges the PSMDB packages it then reports unused, and dnf
@@ -1782,11 +1904,11 @@ class PackagesInstallStrategy:
 
         A removal that fails, on a held package manager lock for one, fails the step,
         so the record stays for a retry, and so do an autoremove plan apt cannot make
-        and a failed ``userdel``. Then the ``mongod`` user and group go, when the
-        record shows the run created them; a group another account has as its primary
-        group stays. A ``mongod`` group the host had, which ``userdel`` deletes with the
-        user, is created again with its group ID and members, and deleted again when
-        its members cannot be set, so a retry starts over.
+        and a failed ``userdel`` or ``groupdel``. Then the ``mongod`` user and group go,
+        when the record shows the run created them; a group another account has as its
+        primary group stays. A ``mongod`` group the host had, which ``userdel`` deletes
+        with the user, is created again with its group ID and members, and deleted again
+        when its members cannot be set, so a retry starts over.
 
         On Ubuntu it first deletes :data:`APT_DOWNLOAD_PATH`, the .debs a failed
         install downloaded, its dependencies' included.
@@ -1875,7 +1997,10 @@ class PackagesInstallStrategy:
             *native,
             f"  installed=$({listing})",
             f"  added=$(printf '%s\\n' \"$installed\"{compare})",
-            f"  if printf '%s\\n' \"$added\" | grep -qx {shlex.quote(own_pattern)}; then",
+            (
+                f"  if printf '%s\\n' \"$added\" | grep -qx {shlex.quote(own_pattern)}"
+                f" && ! grep -qx {shlex.quote(own_pattern)} {before}; then"
+            ),
             (
                 f'    echo "purge_package: {before} does not list {own},'
                 ' so it does not describe this host" >&2; exit 1'
@@ -1912,9 +2037,10 @@ class PackagesInstallStrategy:
                 " || { groupdel mongod; exit 1; }"
             ),
             "fi",
+            # groupdel exits 8 when the group is another account's primary group.
             (
                 f"if {_recorded('group mongod')} && getent group mongod >/dev/null;"
-                " then groupdel mongod || true; fi"
+                " then groupdel mongod || [ $? -eq 8 ]; fi"
             ),
         ]
         return _owned_step("\n".join(remove), run_id, timeout_s=120)
@@ -1963,12 +2089,15 @@ class PackagesInstallStrategy:
         """Remove what the run wrote under its directories, then its record and marker.
 
         The highest directory on the data path, the log path or the OS's
-        :data:`SERVICE_OUTPUT_DIRS` entry that the run created goes whole. Otherwise the
-        data directory is emptied, as ``pre_check`` found it, and kept, which an
-        existing mount point needs, when it is still the directory the run claimed: the
-        same resolved path, links followed, device and inode; otherwise its contents
-        stay and the step says so on stderr. The log file goes only when the run created
-        it. The marker goes last, so a retried rollback still runs.
+        :data:`SERVICE_OUTPUT_DIRS` entry that the run created goes whole, and the log
+        file goes when the run created it, each only while the directory it was made in
+        is still the one the claim saw and no file system is mounted on it or below it
+        (see :func:`_guarded_removal`). When the run created no directory on the data
+        path, the data directory is emptied, as ``pre_check`` found it, and kept, which
+        an existing mount point needs, when it is still the directory the run claimed,
+        the same resolved path, links followed, device and inode, and no file system is
+        mounted below it. Whatever stays, the step says so on stderr. The marker goes
+        last, so a retried rollback still runs.
 
         :param spec: The host's bootstrap spec; its OS, data path and log path are read.
         :param run_id: The run the rollback belongs to.
@@ -1979,12 +2108,16 @@ class PackagesInstallStrategy:
         resolved = _record_entry(_RecordEntry.DATA_DIRECTORY)
         body = "\n".join(
             [
+                _guarded_removal(),
                 _remove_created_directory(
                     spec.data_path,
                     (
                         f"if [ -s {resolved} ] && cd -P -- {data} 2>/dev/null"
                         f' && [ "$({_DIRECTORY_IDENTITY})" = "$(cat {resolved})" ]; then'
-                        " find . -mindepth 1 -delete; else"
+                        f' if mounted .; then echo "remove_data: kept what is in "{data}",'
+                        " as a file system is mounted below it, or the mount table"
+                        ' could not be read" >&2;'
+                        " else find . -mindepth 1 -delete; fi; else"
                         f' echo "remove_data: kept what is in "{data}", which is not'
                         ' the directory recorded when the run claimed the host" >&2;'
                         " fi; cd /"
@@ -1992,7 +2125,7 @@ class PackagesInstallStrategy:
                 ),
                 _remove_created_directory(
                     posixpath.dirname(spec.log_path),
-                    f"if {_recorded(f'file {spec.log_path}')}; then rm -f {log}; fi",
+                    f"if {_recorded(f'file {spec.log_path}')}; then remove {log}; fi",
                 ),
                 _remove_created_directory(_os_path(SERVICE_OUTPUT_DIRS, spec.os), ":"),
                 f"rm -rf {shlex.quote(RUN_RECORD_PATH)}",

@@ -25,7 +25,7 @@ import signal
 import socket
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from uuid import UUID
 
@@ -45,6 +45,7 @@ from app.extensions.apps.om_bootstrap.strategies.packages import (
     MEMBERS_READY_WAIT_S,
     OWNERSHIP_MARKER_PATH,
     PackagesInstallStrategy,
+    PERCONA_RELEASE_RPM_URL,
     PID_FILE_PATH,
     PMM_MONITORING_USER_ROLES,
     RUN_RECORD_PATH,
@@ -165,8 +166,14 @@ Install  5 Packages
 Upgrade  1 Package
 """
 
-#: Where ``configure_repository`` installs ``percona-release`` from on Rocky.
-_PERCONA_RELEASE_RPM = "https://repo.percona.com/yum/percona-release-latest.noarch.rpm"
+#: What a plan of :data:`_DNF_DRY_RUN` adds, by the names ``rpm -qa`` gives them.
+_DNF_PLANNED = [
+    "percona-server-mongodb-7.0.48-25.el9.x86_64",
+    "percona-server-mongodb-mongos-7.0.48-25.el9.x86_64",
+    "NetworkManager-config-connectivity-redhat-1.54.4-3.el9.noarch",
+    "perl-Time-HiRes-1.9764-462.el9.x86_64",
+    "zstd-1.5.1-2.el9.x86_64",
+]
 
 #: What ``dnf install --assumeno`` prints for ``percona-release``'s .rpm on stdout.
 _DNF_RELEASE_DRY_RUN = """\
@@ -470,7 +477,7 @@ class TestBuildStep:
         )
 
         command = " ".join(action.command)
-        assert "percona-release-latest.noarch.rpm" in command
+        assert PERCONA_RELEASE_RPM_URL in command
         assert "dnf install" in command
         assert "psmdb-80" in command
 
@@ -579,7 +586,7 @@ class TestBuildStep:
         config_files: list[str] | None,
         planned: list[str],
     ) -> None:
-        """Record what the run will add, the packages the host has and the repository files it may change.
+        """Record what the run will add, where it will add it, the packages the host has and the repository files it may change.
 
         On Ubuntu ``percona-release`` is planned by name, and the packages dpkg keeps only
         the configuration files of are recorded apart; on Rocky the fake dry run plans
@@ -597,6 +604,14 @@ class TestBuildStep:
             f"file {tmp_path / 'log' / 'mongod.log'}",
             "user mongod",
             "group mongod",
+        ]
+        parent, log_directory = tmp_path.stat(), (tmp_path / "log").stat()
+        assert (record / "parents").read_text().splitlines() == [
+            f"{parent.st_dev}:{parent.st_ino} {tmp_path / 'data'}",
+            (
+                f"{log_directory.st_dev}:{log_directory.st_ino}"
+                f" {tmp_path / 'log' / 'mongod.log'}"
+            ),
         ]
         assert (record / "packages").read_text().splitlines() == packages_before
         remnants = record / "config-files"
@@ -765,6 +780,7 @@ class TestBuildStep:
         record = tmp_path / "record"
         (record / "repositories").mkdir(parents=True)
         (record / "created").write_text("package percona-release\n")
+        (record / "planned").write_text("")
         (tmp_path / "mongod.om-bootstrap").write_text(f"{RUN_ID}\n")
         (sources / "percona-psmdb-80-release.list").write_text("deb psmdb\n")
         action = PackagesInstallStrategy().build_step(
@@ -810,12 +826,13 @@ class TestBuildStep:
         assert downloads.exists() is (apt_exit != 0)
 
     @pytest.mark.parametrize(
-        ("os_", "step_name", "dry_run", "planned", "calls"),
+        ("os_", "step_name", "dry_run", "earlier", "planned", "calls"),
         [
             (
                 OperatingSystem.UBUNTU,
                 "install_package",
                 _APT_DRY_RUN,
+                ["earlier"],
                 ["libpopt0", "logrotate", "libc6:i386", "percona-server-mongodb"],
                 [
                     "apt-get -s install percona-server-mongodb",
@@ -829,15 +846,21 @@ class TestBuildStep:
                 OperatingSystem.ROCKY,
                 "install_package",
                 _DNF_DRY_RUN,
+                ["earlier"],
+                _DNF_PLANNED,
                 [
-                    "percona-server-mongodb-7.0.48-25.el9.x86_64",
-                    "percona-server-mongodb-mongos-7.0.48-25.el9.x86_64",
-                    "NetworkManager-config-connectivity-redhat-1.54.4-3.el9.noarch",
-                    "perl-Time-HiRes-1.9764-462.el9.x86_64",
-                    "zstd-1.5.1-2.el9.x86_64",
+                    "dnf install --assumeno --color=never -d 2 percona-server-mongodb",
+                    "dnf install -y percona-server-mongodb",
                 ],
+            ),
+            (
+                OperatingSystem.ROCKY,
+                "install_package",
+                _DNF_DRY_RUN,
+                ["openssl-3.0.7-27.el9.x86_64"],
+                [*_DNF_PLANNED[:4], "openssl-3.0.7-28.el9.x86_64", _DNF_PLANNED[4]],
                 [
-                    "dnf install --assumeno percona-server-mongodb",
+                    "dnf install --assumeno --color=never -d 2 percona-server-mongodb",
                     "dnf install -y percona-server-mongodb",
                 ],
             ),
@@ -845,14 +868,15 @@ class TestBuildStep:
                 OperatingSystem.ROCKY,
                 "configure_repository",
                 _DNF_RELEASE_DRY_RUN,
+                ["earlier"],
                 ["percona-release-1.0-34.noarch"],
                 [
-                    f"dnf install --assumeno {_PERCONA_RELEASE_RPM}",
-                    f"dnf install -y {_PERCONA_RELEASE_RPM}",
+                    f"dnf install --assumeno --color=never -d 2 {PERCONA_RELEASE_RPM_URL}",
+                    f"dnf install -y {PERCONA_RELEASE_RPM_URL}",
                 ],
             ),
         ],
-        ids=["ubuntu", "rocky", "rocky-percona-release"],
+        ids=["ubuntu", "rocky", "rocky-upgrade", "rocky-percona-release"],
     )
     def test_records_what_the_install_plans_before_it_starts(
         self,
@@ -861,27 +885,32 @@ class TestBuildStep:
         os_: OperatingSystem,
         step_name: str,
         dry_run: str,
+        earlier: list[str],
         planned: list[str],
         calls: list[str],
     ) -> None:
-        """Add the packages the dry run would install, not those it upgrades, to the plan first.
+        """Add the packages the dry run would install to the plan, on disk before the install starts.
 
-        The install then fails, as on a host where it was killed, and the plan stays. An
-        attempt adds to what an earlier one planned.
+        On Rocky an upgrade goes there only of a package the plan names already, as one
+        an earlier attempt installed. The install then fails, as on a host where it was
+        killed, and the plan stays. An attempt adds to what an earlier one planned.
         """
         _scratch_host(tmp_path, monkeypatch)
         record = tmp_path / "record"
         record.mkdir()
-        (record / "planned").write_text("earlier\n")
+        (record / "planned").write_text("".join(f"{line}\n" for line in earlier))
         (tmp_path / "mongod.om-bootstrap").write_text(f"{RUN_ID}\n")
         monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(tmp_path / "debs"))
         tool = calls[0].split()[0]
+        on_install = tmp_path / "planned-on-install"
         bin_dir = _recording_bin(tmp_path, [], real=("mkdir", "grep"))
         (bin_dir / tool).write_text(
             f'#!/bin/sh\necho "{tool} $*" >> {shlex.quote(str(tmp_path / "calls.log"))}\n'
             f'case " $* " in *" -s "*) printf %s {shlex.quote(dry_run)}; exit 0 ;;\n'
             f'  *" --assumeno "*) printf %s {shlex.quote(dry_run)};'
-            ' echo "Operation aborted." >&2; exit 1 ;;\nesac\nexit 1\n'
+            ' echo "Operation aborted." >&2; exit 1 ;;\nesac\n'
+            f"cat {shlex.quote(str(record / 'planned'))} > {shlex.quote(str(on_install))}\n"
+            "exit 1\n"
         )
         (bin_dir / tool).chmod(0o755)
         action = PackagesInstallStrategy().build_step(step_name, "node00", _spec(os_))
@@ -889,10 +918,55 @@ class TestBuildStep:
         result = _run_step(action, tmp_path, bin_dir)
 
         assert result.returncode == 1, result.stderr
-        assert (record / "planned").read_text().splitlines() == ["earlier", *planned]
+        assert on_install.read_text().splitlines() == [*earlier, *planned]
+        assert (record / "planned").read_text().splitlines() == [*earlier, *planned]
         assert (tmp_path / "calls.log").read_text().splitlines() == [
             call.format(debs=tmp_path / "debs") for call in calls
         ]
+
+    @pytest.mark.parametrize(
+        "host",
+        ["color=1 quiet=", "color= quiet=1"],
+        ids=["color-always", "debuglevel-0"],
+    )
+    def test_plans_the_install_whatever_the_host_s_dnf_conf_sets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str
+    ) -> None:
+        """Plan the same packages when the host's ``dnf.conf`` colors dnf's output or quiets it.
+
+        The fake dnf acts as dnf does on such a host: with ``color=always`` it wraps each
+        package name in escape sequences, and with ``debuglevel=0`` it prints no table,
+        unless the command line sets color or verbosity itself.
+        """
+        _scratch_host(tmp_path, monkeypatch)
+        record = tmp_path / "record"
+        record.mkdir()
+        (record / "planned").write_text("")
+        colored = re.sub(
+            r"(?m)^ (?!Package )([^ \n]+)( *)",
+            lambda row: f" \x1b[1m\x1b[32m{row[1]}{row[2]}\x1b(B\x1b[m ",
+            _DNF_DRY_RUN,
+        )
+        bin_dir = _recording_bin(tmp_path, [], real=("grep",))
+        (bin_dir / "dnf").write_text(
+            '#!/bin/sh\ncase " $* " in *" --assumeno "*) ;; *) exit 0 ;; esac\n'
+            f"{host}\n"
+            'case " $* " in *" --color=never "*) color= ;; esac\n'
+            'case " $* " in *" -d 2 "*) quiet= ;; esac\n'
+            f'if [ -n "$quiet" ]; then :; elif [ -n "$color" ];'
+            f" then printf %s {shlex.quote(colored)};"
+            f" else printf %s {shlex.quote(_DNF_DRY_RUN)}; fi\n"
+            'echo "Operation aborted." >&2; exit 1\n'
+        )
+        (bin_dir / "dnf").chmod(0o755)
+        action = PackagesInstallStrategy().build_step(
+            "install_package", "node00", _spec(OperatingSystem.ROCKY)
+        )
+
+        result = _run_step(action, tmp_path, bin_dir)
+
+        assert result.returncode == 0, result.stderr
+        assert (record / "planned").read_text().splitlines() == _DNF_PLANNED
 
     @pytest.mark.parametrize(
         ("os_", "tool"),
@@ -2589,17 +2663,80 @@ class TestPreCheckCommand:
         )
 
     @pytest.mark.parametrize("name", ["mongod.conf", "mongod.key"])
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda path: path.write_text("net: {}\n"),
+            lambda path: path.symlink_to(path.with_name("gone")),
+        ],
+        ids=["file", "dangling-link"],
+    )
     def test_fails_when_the_config_or_key_file_exists(
-        self, tmp_path: Path, paths: tuple[Path, Path], name: str
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path],
+        name: str,
+        make: Callable[[Path], int | None],
     ) -> None:
-        """Fail when a mongod.conf or keyFile from someone else's install is present."""
+        """Fail when a mongod.conf or keyFile from someone else's install is present, even as a dangling link."""
         present = paths[0].with_name(name)
-        present.write_text("net: {}\n")
+        make(present)
 
         result = self._run(tmp_path)
 
         assert result.returncode != 0
         assert f"{present} already exists" in result.stderr
+
+    @pytest.mark.parametrize(
+        ("data_path", "log_path", "refused"),
+        [
+            (RUN_RECORD_PATH, None, RUN_RECORD_PATH),
+            (f"{RUN_RECORD_PATH}/data", None, f"{RUN_RECORD_PATH}/data"),
+            (None, f"{RUN_RECORD_PATH}/mongod.log", f"{RUN_RECORD_PATH}/mongod.log"),
+            (None, OWNERSHIP_MARKER_PATH, OWNERSHIP_MARKER_PATH),
+        ],
+        ids=[
+            "data-path-is-the-record",
+            "data-path-below-it",
+            "log-in-it",
+            "log-is-the-marker",
+        ],
+    )
+    @pytest.mark.usefixtures("paths")
+    def test_fails_on_a_path_where_the_install_keeps_its_record(
+        self,
+        tmp_path: Path,
+        data_path: str | None,
+        log_path: str | None,
+        refused: str,
+    ) -> None:
+        """Fail before the claim when the data or log path is the run's record or marker, or lies below either."""
+        spec = _spec(OperatingSystem.UBUNTU).model_copy(
+            update={
+                "data_path": data_path or str(tmp_path / "data"),
+                "log_path": log_path or str(tmp_path / "log" / "mongod.log"),
+            }
+        )
+        action = PackagesInstallStrategy().build_step("pre_check", "node00", spec)
+
+        result = _run_step(action, tmp_path, _fake_bin(tmp_path, with_mongod=False))
+
+        assert result.returncode == 1
+        assert f"pre_check: {refused} is " in result.stderr
+
+    @pytest.mark.usefixtures("paths")
+    def test_passes_a_path_beside_where_the_install_keeps_its_record(
+        self, tmp_path: Path
+    ) -> None:
+        """Pass a data path whose name only starts with the run record's."""
+        spec = _spec(OperatingSystem.UBUNTU).model_copy(
+            update={"data_path": f"{RUN_RECORD_PATH}-data"}
+        )
+        action = PackagesInstallStrategy().build_step("pre_check", "node00", spec)
+
+        result = _run_step(action, tmp_path, _fake_bin(tmp_path, with_mongod=False))
+
+        assert result.returncode == 0, result.stderr
 
     def test_fails_when_the_data_directory_is_not_empty(
         self, tmp_path: Path, paths: tuple[Path, Path]
@@ -2902,11 +3039,13 @@ class TestRollbackCommands:
     def paths(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> tuple[Path, Path, Path]:
-        """Point the fixed paths, the keyFile's included, at scratch copies holding a config file and data."""
+        """Point the fixed paths, the keyFile's and the mount table's included, at scratch copies holding a config file and data."""
         config = tmp_path / "mongod.conf"
         data = tmp_path / "data"
         marker = tmp_path / "mongod.om-bootstrap"
         _scratch_host(tmp_path, monkeypatch)
+        (tmp_path / "mountinfo").write_text("")
+        monkeypatch.setattr(packages, "MOUNTINFO_PATH", str(tmp_path / "mountinfo"))
         monkeypatch.setattr(packages, "CONFIG_PATH", str(config))
         monkeypatch.setattr(packages, "KEY_FILE_PATH", str(tmp_path / "mongod.key"))
         monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(tmp_path / "debs"))
@@ -2930,7 +3069,9 @@ class TestRollbackCommands:
         """Write the record ``configure_repository`` and ``install_package`` leave, as these lines say.
 
         :param tmp_path: The test's scratch directory; the record goes in ``record``.
-        :param created: The lines of ``created``, one each.
+        :param created: The lines of ``created``, one each; ``parents`` gets, as the
+            claim writes it, the device and inode of the directory each ``directory``
+            or ``file`` line's path is in, when that directory is there.
         :param packages_before: The body of ``packages``, written even when empty.
         :param config_files: The body of ``config-files``, written even when empty.
         :param planned: The body of ``planned``, written even when empty.
@@ -2943,6 +3084,19 @@ class TestRollbackCommands:
         record = tmp_path / "record"
         (record / "repositories").mkdir(parents=True)
         (record / "created").write_text("".join(f"{line}\n" for line in created))
+        paths = [
+            Path(line.split(" ", 1)[1])
+            for line in created
+            if line.startswith(("directory ", "file "))
+        ]
+        (record / "parents").write_text(
+            "".join(
+                f"{parent.st_dev}:{parent.st_ino} {path}\n"
+                for path in paths
+                if path.parent.exists()
+                for parent in [path.parent.stat()]
+            )
+        )
         (record / "packages").write_text(packages_before)
         (record / "config-files").write_text(config_files)
         (record / "planned").write_text(planned)
@@ -2971,7 +3125,7 @@ class TestRollbackCommands:
                 "getent",
             ],
             outputs,
-            real=("grep", "find", "cp", "cut", "stat", "sed"),
+            real=("grep", "find", "cp", "cut", "stat", "sed", "dirname", "realpath"),
         )
 
     @staticmethod
@@ -3076,10 +3230,11 @@ class TestRollbackCommands:
         os_: OperatingSystem = OperatingSystem.UBUNTU,
         *,
         succeeds: bool = True,
+        data: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         spec = _spec(os_).model_copy(
             update={
-                "data_path": str(tmp_path / "data"),
+                "data_path": str(data or tmp_path / "data"),
                 "log_path": str(tmp_path / "log" / "mongod.log"),
             }
         )
@@ -3403,6 +3558,194 @@ class TestRollbackCommands:
         ]
 
     @pytest.mark.parametrize(
+        ("mount_point", "kept"),
+        [("service", True), ("service/shared", True), ("service-old", False)],
+        ids=["on-it", "below-it", "beside-it"],
+    )
+    def test_keeps_a_directory_a_file_system_is_mounted_on_or_below(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        mount_point: str,
+        *,
+        kept: bool,
+    ) -> None:
+        """Keep a directory the run created, and say so, once a file system is mounted on it or below it, but not beside it."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        service = tmp_path / "service"
+        (service / "shared").mkdir()
+        (service / "shared" / "keep").write_text("")
+        self._record(tmp_path, f"directory {service}")
+        (tmp_path / "mountinfo").write_text(
+            f"36 25 0:32 / {tmp_path / mount_point} rw shared:1 - tmpfs tmpfs rw\n"
+        )
+
+        result = self._run(tmp_path, "remove_data")
+
+        assert (service / "shared" / "keep").exists() is kept
+        assert (
+            f"kept {service}, as a file system is mounted on it or below it"
+            in result.stderr
+        ) is kept
+
+    def test_reads_a_mount_point_the_mount_table_escapes(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Keep a directory whose resolved path has a space, which the mount table writes as an octal escape."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        volume = tmp_path / "a volume"
+        (volume / "service" / "shared").mkdir(parents=True)
+        (tmp_path / "link").symlink_to(volume)
+        service = tmp_path / "link" / "service"
+        monkeypatch.setattr(
+            packages, "SERVICE_OUTPUT_DIRS", dict.fromkeys(SUPPORTED_OSES, str(service))
+        )
+        self._record(tmp_path, f"directory {service}")
+        escaped = str(volume / "service" / "shared").replace(" ", "\\040")
+        (tmp_path / "mountinfo").write_text(
+            f"36 25 0:32 / {escaped} rw shared:1 - tmpfs tmpfs rw\n"
+        )
+
+        result = self._run(tmp_path, "remove_data")
+
+        assert (volume / "service" / "shared").exists()
+        assert f"kept {service}, as a file system is mounted on it or below it" in (
+            result.stderr
+        )
+
+    def test_keeps_a_log_file_a_file_system_is_mounted_on(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Keep the log file the run created, and say so, once a file system is mounted on it."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        log = tmp_path / "log" / "mongod.log"
+        self._record(tmp_path, f"file {log}")
+        (tmp_path / "mountinfo").write_text(
+            f"36 25 0:32 /mongod.log {log} rw shared:1 - ext4 /dev/sdb rw\n"
+        )
+
+        result = self._run(tmp_path, "remove_data")
+
+        assert log.exists()
+        assert f"kept {log}, as a file system is mounted on it or below it" in (
+            result.stderr
+        )
+
+    def test_keeps_what_the_run_created_when_the_mount_table_cannot_be_read(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Keep a directory the run created, and say why, when the mount table cannot be read."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        service = tmp_path / "service"
+        (service / "mongod.stdout").write_text("")
+        self._record(tmp_path, f"directory {service}")
+        monkeypatch.setattr(packages, "MOUNTINFO_PATH", str(tmp_path / "missing"))
+
+        result = self._run(tmp_path, "remove_data")
+
+        assert (service / "mongod.stdout").exists()
+        assert (
+            f"kept {service}, as a file system is mounted on it or below it,"
+            " or the mount table could not be read" in result.stderr
+        )
+
+    @pytest.mark.parametrize(
+        ("mount_points", "kept"),
+        [(["data"], []), (["data", "data/shared"], ["WiredTiger", "shared"])],
+        ids=["on-it", "below-it"],
+    )
+    def test_keeps_what_is_in_a_data_directory_a_file_system_is_mounted_below(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        mount_points: list[str],
+        kept: list[str],
+    ) -> None:
+        """Empty a data directory the host had as a mount point, but not once a file system is mounted below it."""
+        _config, data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        (data / "shared").mkdir()
+        self._record(tmp_path, data_directory=data)
+        (tmp_path / "mountinfo").write_text(
+            "".join(
+                f"{36 + index} 25 0:32 / {tmp_path / mount_point} rw - ext4 /dev/sdb rw\n"
+                for index, mount_point in enumerate(mount_points)
+            )
+        )
+
+        result = self._run(tmp_path, "remove_data")
+
+        assert sorted(path.name for path in data.iterdir()) == kept
+        assert (
+            f"kept what is in {data}, as a file system is mounted below it"
+            in result.stderr
+        ) is bool(kept)
+
+    @pytest.mark.parametrize(
+        ("leads_to", "kept"),
+        [("claimed", False), ("replacement", True)],
+        ids=["same-directory", "moved"],
+    )
+    def test_keeps_a_directory_made_where_a_link_led_before_it_was_moved(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        leads_to: str,
+        *,
+        kept: bool,
+    ) -> None:
+        """Remove a directory the run made below a link, unless the link now leads to another directory."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        for target in ("claimed", "replacement"):
+            (tmp_path / target / "db").mkdir(parents=True)
+            (tmp_path / target / "db" / "keep").write_text("")
+        link = tmp_path / "volume"
+        link.symlink_to(tmp_path / "claimed")
+        self._record(tmp_path, f"directory {link / 'db'}")
+        link.unlink()
+        link.symlink_to(tmp_path / leads_to)
+
+        result = self._run(tmp_path, "remove_data", data=link / "db")
+
+        assert (tmp_path / leads_to / "db").exists() is kept
+        assert (
+            f"kept {link / 'db'}, as the directory it is in is not the one"
+            in result.stderr
+        ) is kept
+
+    def test_keeps_a_log_file_made_where_a_link_led_before_it_was_moved(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Keep the log file the run made in a directory a link led to, once the link leads elsewhere."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        shutil.rmtree(tmp_path / "log")
+        claimed, replacement = tmp_path / "claimed-log", tmp_path / "replacement-log"
+        claimed.mkdir()
+        replacement.mkdir()
+        (replacement / "mongod.log").write_text("")
+        (tmp_path / "log").symlink_to(claimed)
+        self._record(tmp_path, f"file {tmp_path / 'log' / 'mongod.log'}")
+        (tmp_path / "log").unlink()
+        (tmp_path / "log").symlink_to(replacement)
+
+        result = self._run(tmp_path, "remove_data")
+
+        assert (replacement / "mongod.log").exists()
+        assert "as the directory it is in is not the one" in result.stderr
+
+    @pytest.mark.parametrize(
         ("os_", "created", "removal"),
         [
             (
@@ -3586,8 +3929,9 @@ class TestRollbackCommands:
         [
             ("apt-get", '[ "$1" != -s ] || exit 100', "apt-get -s autoremove"),
             ("userdel", "exit 8", "userdel mongod"),
+            ("groupdel", "exit 10", "groupdel mongod"),
         ],
-        ids=["autoremove-plan", "userdel"],
+        ids=["autoremove-plan", "userdel", "groupdel"],
     )
     def test_fails_when_a_later_removal_fails(
         self,
@@ -3597,7 +3941,7 @@ class TestRollbackCommands:
         body: str,
         last_call: str,
     ) -> None:
-        """Fail the step when apt cannot plan the autoremove or ``userdel`` fails."""
+        """Fail the step when apt cannot plan the autoremove, or ``userdel`` or ``groupdel`` fails."""
         _config, _data, marker = paths
         marker.write_text(f"{RUN_ID}\n")
         self._record(tmp_path, "user mongod", "group mongod")
@@ -3607,6 +3951,22 @@ class TestRollbackCommands:
         self._run(tmp_path, "purge_package", succeeds=False)
 
         assert (tmp_path / "calls.log").read_text().splitlines()[-1] == last_call
+
+    def test_keeps_a_mongod_group_that_is_another_account_s_primary_group(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Succeed when ``groupdel`` refuses the run's group as another account's primary group."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, "user mongod", "group mongod")
+        self._bin(tmp_path)
+        self._fail(tmp_path, "groupdel", 8)
+
+        self._run(tmp_path, "purge_package")
+
+        assert (tmp_path / "calls.log").read_text().splitlines()[
+            -1
+        ] == "groupdel mongod"
 
     def test_skips_a_mongod_user_a_retry_finds_gone(
         self, tmp_path: Path, paths: tuple[Path, Path, Path]
@@ -4026,6 +4386,32 @@ class TestRollbackCommands:
 
         assert (tmp_path / "calls.log").read_text().splitlines() == [
             "rpm -e kernel-core-5.14.0-570.12.1.el9_6.x86_64"
+        ]
+
+    def test_purges_after_rpm_itself_was_upgraded(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Purge what the run planned when ``rpm`` has another version than the record lists."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(
+            tmp_path,
+            packages_before="curl-7.76.1-26.el9.x86_64\nrpm-4.16.1.3-29.el9.x86_64\n",
+            planned="logrotate-3.18.0-8.el9.x86_64\n",
+        )
+        self._bin(tmp_path)
+        self._packages(
+            tmp_path,
+            OperatingSystem.ROCKY,
+            "curl-7.76.1-26.el9.x86_64",
+            "rpm-4.16.1.3-30.el9.x86_64",
+            "logrotate-3.18.0-8.el9.x86_64",
+        )
+
+        self._run(tmp_path, "purge_package", OperatingSystem.ROCKY)
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == [
+            "rpm -e logrotate-3.18.0-8.el9.x86_64"
         ]
 
     @pytest.mark.parametrize(
