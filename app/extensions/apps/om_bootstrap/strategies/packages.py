@@ -39,10 +39,12 @@ that already has one (:data:`CONFIG_PATH`, :data:`KEY_FILE_PATH`, a non-empty
 ``configure_repository`` then records the host's state in :data:`RUN_RECORD_PATH` and
 writes this run's id to :data:`OWNERSHIP_MARKER_PATH` before changing anything, and
 every rollback step is a no-op on a host whose marker does not hold this run's id. The
-rollback steps that purge packages, remove directories and accounts, and restore
-repository files read that record, so what the host already had stays. The marker
-outlives a successful run, so a later run that fails ``pre_check`` on the same host and
-rolls back leaves the earlier run's MongoDB intact.
+run's package installs first add to that record what they will install. The rollback
+steps that purge packages, remove directories and accounts, and restore repository files
+read that record, so what the host already had stays, and so does a package installed by
+other means while the run was under way, unless the run planned it too or, on Rocky, it
+is a signing key. The marker outlives a successful run, so a later run that fails
+``pre_check`` on the same host and rolls back leaves the earlier run's MongoDB intact.
 """
 
 import base64
@@ -101,6 +103,8 @@ class _RecordEntry(StrEnum):
 
     CREATED = "created"
     PACKAGES = "packages"
+    CONFIG_FILES = "config-files"
+    PLANNED = "planned"
     REPOSITORIES = "repositories"
     MONGOD_GROUP = "mongod-group"
     DATA_DIRECTORY = "data-directory"
@@ -143,11 +147,40 @@ _DPKG_PACKAGES = (
 #: even in part, rather than not installed or reduced to its configuration files.
 _DPKG_INSTALLED = "$1 ~ /^.[^nc]/"
 
-#: Lists every installed rpm by name and architecture, and an imported key, which has
-#: no architecture, by name, version and release.
-_RPM_PACKAGES = (
-    "rpm -qa --qf '%|ARCH?{%{NAME}.%{ARCH}}:{%{NAME}-%{VERSION}-%{RELEASE}}|\\n'"
-)
+#: Matches, as an awk pattern, a line of :data:`_DPKG_PACKAGES` for a package reduced to
+#: its configuration files, as a purge stopped part-way leaves one.
+_DPKG_CONFIG_FILES = "$1 ~ /^.c/"
+
+#: Names an rpm, as an ``rpm --qf`` format, ``name-version-release.arch`` so parallel
+#: versions differ, and an archless key ``name-version-release``.
+_RPM_NAME = "%{NAME}-%{VERSION}-%{RELEASE}%|ARCH?{.%{ARCH}}|\\n"
+
+#: Lists every installed rpm, by :data:`_RPM_NAME`.
+_RPM_PACKAGES = f"rpm -qa --qf '{_RPM_NAME}'"
+
+#: Prints, as an awk program, each package ``dnf install --assumeno`` would install, named
+#: as :data:`_RPM_PACKAGES` names it; a name too long for its column has its own line.
+_DNF_PLAN_AWK = """
+/^Installing( dependencies| weak dependencies)?:$/ { on = 1; next }
+/^[^ ]/ { on = 0 }
+!on || NF == 0 || $1 == "replacing" { next }
+NF == 1 { name = $1; next }
+name == "" { name = $1; $1 = ""; $0 = $0 }
+{ v = $2; sub(/^[0-9]+:/, "", v); print name "-" v "." $1; name = "" }
+"""
+
+#: Prints, as an awk program, each capability a requirement ``rpm -e --test`` reports
+#: names, every operand of a rich one such as ``(a or b)``, without operators or versions.
+_RPM_CAPABILITIES_AWK = r"""
+{
+  for (i = 1; i <= NF; i++) {
+    c = $i; sub(/^\(+/, "", c)
+    while (c ~ /\)$/ && gsub(/\)/, ")", c) > gsub(/\(/, "(", c)) sub(/\)$/, "", c)
+    if (c !~ /^(and|or|if|else|with|without|unless|[<>=]+)$/ && $(i - 1) !~ /^[<>=]+$/)
+      print c
+  }
+}
+"""
 
 #: Where apt downloads the .debs ``install_package`` installs, in place of its
 #: shared cache, so that exactly what this install fetched can be deleted.
@@ -820,13 +853,16 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
     package, and ``created`` counts ``percona-release`` missing when that list lacks it:
     on Ubuntu each package dpkg has installed, held ones included, by the name dpkg
     gives it, ``name:arch`` for a ``Multi-Arch: same`` package or another
-    architecture's; on Rocky each rpm by ``name.arch``, and an imported key by
-    ``gpg-pubkey-<version>-<release>``. ``repositories`` holds a copy of each Percona
-    repository file; ``mongod-group`` holds the host's own ``mongod`` group, as
-    ``getent`` prints it; and ``data-directory`` holds where a data directory the host
-    already had resolves, links followed, then its device and inode. A dangling link on
-    a path counts as there, so rollback never removes it, and nothing missing below one
-    is recorded, since removing it would follow the link. A failed package listing fails
+    architecture's, and ``config-files`` each package dpkg has reduced to its
+    configuration files; on Rocky each rpm by ``name-version-release.arch``, and an
+    imported key by ``gpg-pubkey-<version>-<release>``. ``planned``, empty here, is
+    where the run's package installs add what they will install.
+    ``repositories`` holds a copy of each Percona repository file, a link copied as a
+    link; ``mongod-group`` holds the host's own ``mongod`` group, as ``getent`` prints
+    it; and ``data-directory`` holds where a data directory the host already had
+    resolves, links followed, then its device and inode. A dangling link on a path
+    counts as there, so rollback never removes it, and nothing missing below one is
+    recorded, since removing it would follow the link. A failed package listing fails
     the step before the record or the marker is touched.
 
     :param spec: The host's bootstrap spec; its OS, data path and log path are read.
@@ -855,10 +891,17 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
         release = "percona-release"
         listing = _DPKG_PACKAGES
         names = f" | awk '{_DPKG_INSTALLED} {{ print $3 }}'"
+        remnants = [
+            (
+                f"  printf '%s\\n' \"$inventory\" | awk '{_DPKG_CONFIG_FILES} {{ print $3 }}'"
+                f" > {_record_entry(_RecordEntry.CONFIG_FILES)}"
+            )
+        ]
     else:
-        release = "percona-release\\..*"
+        release = "percona-release-[^-]*-[^-]*"
         listing = _RPM_PACKAGES
         names = ""
+        remnants = []
     return "\n".join(
         [
             f"if ! {_marker_holds(run_id)}; then",
@@ -866,6 +909,8 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
             f"  rm -rf {record}",
             f"  mkdir -p -m 0700 {repositories}",
             f"  printf '%s\\n' \"$inventory\"{names} > {packages}",
+            *remnants,
+            f"  : > {_record_entry(_RecordEntry.PLANNED)}",
             "  {",
             (
                 f"    grep -qx {shlex.quote(release)} {packages}"
@@ -894,7 +939,7 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
                 f" > {_record_entry(_RecordEntry.DATA_DIRECTORY)}; fi"
             ),
             f"  for f in {_percona_repository_files(spec.os)}; do",
-            f'    if [ -e "$f" ]; then cp -p "$f" {repositories}/; fi',
+            f"    {_copy_entry(repositories)}",
             "  done",
             f"  printf '%s\\n' {shlex.quote(run_id)} > {marker}",
             "fi",
@@ -928,6 +973,18 @@ def _percona_repository_files(os_: OperatingSystem) -> str:
     )
 
 
+def _copy_entry(destination: str) -> str:
+    """Build the line copying the directory entry ``$f`` into ``destination``, as it is.
+
+    A link is copied as a link, even one that leads nowhere, and a missing entry is
+    skipped.
+
+    :param destination: The shell-quoted directory to copy into.
+    :return: The shell line.
+    """
+    return f'if [ -e "$f" ] || [ -L "$f" ]; then cp -P -p "$f" {destination}/; fi'
+
+
 def _record_entry(name: _RecordEntry) -> str:
     """Return the shell-quoted path of the entry ``name`` in :data:`RUN_RECORD_PATH`.
 
@@ -945,6 +1002,46 @@ def _recorded(entry: str) -> str:
     """
     created = _record_entry(_RecordEntry.CREATED)
     return f"grep -qxF {shlex.quote(entry)} {created} 2>/dev/null"
+
+
+def _record_plan(os_: OperatingSystem, packages: str) -> str:
+    """Build the lines adding to :data:`RUN_RECORD_PATH`'s ``planned`` what installing ``packages`` adds.
+
+    A dry run plans the install first, and each package it would install that the host
+    does not have goes to ``planned`` before anything is installed: on Ubuntu by the
+    name ``apt-get -s`` gives it, on Rocky by the name :data:`_RPM_PACKAGES` gives it,
+    from ``dnf --assumeno``. A dry run that fails fails the step.
+
+    :param os_: The host's OS; any but Ubuntu is planned with dnf.
+    :param packages: The shell words naming what the install installs.
+    :return: The shell lines.
+    """
+    planned = _record_entry(_RecordEntry.PLANNED)
+    if os_ is OperatingSystem.UBUNTU:
+        return "\n".join(
+            [
+                f"plan=$(apt-get -s install {packages})",
+                (
+                    "printf '%s\\n' \"$plan\""
+                    f" | awk '$1 == \"Inst\" && $3 !~ /^\\[/ {{ print $2 }}' >> {planned}"
+                ),
+            ]
+        )
+    return "\n".join(
+        [
+            # dnf exits 1 on the dry run's own abort too, which alone prints a summary.
+            (
+                f"if ! plan=$(LC_ALL=C dnf install --assumeno {packages} 2>&1)"
+                " && ! printf '%s\\n' \"$plan\" | grep -qx 'Transaction Summary'; then"
+            ),
+            "  printf '%s\\n' \"$plan\" >&2; exit 1",
+            "fi",
+            (
+                f"printf '%s\\n' \"$plan\" | awk {shlex.quote(_DNF_PLAN_AWK)}"
+                f" >> {planned}"
+            ),
+        ]
+    )
 
 
 def _remove_created_directory(directory: str, otherwise: str) -> str:
@@ -1157,7 +1254,9 @@ class PackagesInstallStrategy:
         The claim records the host's state first (see :func:`_record_and_claim`),
         so rollback can put back what ``percona-release setup`` changes: it
         disables every other Percona repository on the host before enabling the
-        channel.
+        channel. What installing ``percona-release`` adds is then planned: by name on
+        Ubuntu, where ``dpkg -i`` installs no other package, and by a dry run on Rocky
+        (see :func:`_record_plan`).
 
         On Ubuntu its .deb is downloaded to a ``mktemp`` file removed when the step
         exits, failed, timed out or not, since no rollback step looks for it.
@@ -1173,6 +1272,7 @@ class PackagesInstallStrategy:
         if spec.os is OperatingSystem.UBUNTU:
             command = (
                 f"{claim}\n"
+                f"printf '%s\\n' percona-release >> {_record_entry(_RecordEntry.PLANNED)}\n"
                 "pkg=\n"
                 'trap \'[ -z "$pkg" ] || rm -f "$pkg"\' EXIT\n'
                 # sh runs no EXIT trap when a signal kills it, as the step timeout does.
@@ -1184,10 +1284,10 @@ class PackagesInstallStrategy:
                 f"percona-release setup -y {shlex.quote(channel)}"
             )
         elif spec.os is OperatingSystem.ROCKY:
+            release = "https://repo.percona.com/yum/percona-release-latest.noarch.rpm"
             command = (
-                f"{claim}\n"
-                "dnf install -y "
-                "https://repo.percona.com/yum/percona-release-latest.noarch.rpm && "
+                f"{claim}\n{_record_plan(spec.os, release)}\n"
+                f"dnf install -y {release} && "
                 f"percona-release setup -y {shlex.quote(channel)}"
             )
         else:
@@ -1197,9 +1297,10 @@ class PackagesInstallStrategy:
     def _install_package(self, spec: BootstrapSpec) -> StepAction:
         """Install ``percona-server-mongodb``.
 
-        ``configure_repository`` has already claimed the host, so a rollback of a
-        half-finished install still cleans up. On Ubuntu, apt downloads into
-        :data:`APT_DOWNLOAD_PATH`, deleted once the install succeeds; a failed
+        ``configure_repository`` has already claimed the host, and a dry run plans the
+        install before it starts (see :func:`_record_plan`), so a rollback of a
+        half-finished install still purges what it installed. On Ubuntu, apt downloads
+        into :data:`APT_DOWNLOAD_PATH`, deleted once the install succeeds; a failed
         attempt leaves it for the retry to reuse and for ``purge_package`` to delete.
 
         :param spec: The host's bootstrap spec; its OS is read.
@@ -1217,7 +1318,10 @@ class PackagesInstallStrategy:
             )
         else:
             install = "dnf install -y percona-server-mongodb"
-        return _shell_step(install, timeout_s=300)
+        return _shell_step(
+            f"{_record_plan(spec.os, 'percona-server-mongodb')}\n{install}",
+            timeout_s=300,
+        )
 
     def _configure_mongod(self, spec: BootstrapSpec, host: str) -> StepAction:
         """Write ``mongod.conf`` enabling replication, with authorization left off.
@@ -1731,22 +1835,27 @@ class PackagesInstallStrategy:
     def _rollback_purge_package(self, spec: BootstrapSpec, run_id: str) -> StepAction:
         """Purge the packages the run installed, and the ``mongod`` account the run created.
 
-        Every package installed now that :data:`RUN_RECORD_PATH` does not list as
-        installed before the run is purged, configuration files included, in one call:
-        ``dpkg --purge`` on Ubuntu, ``rpm -e`` on Rocky. That takes what
-        ``install_package`` installed, ``percona-release`` when the run installed it,
-        and on Rocky a key the install imported, whether the install finished, failed
-        or was killed part-way, and a package the host installed while the run was
-        under way. dpkg reads its own journal, which apt does not, so a package an
-        interrupted install left unpacked goes too, even one dpkg wants reinstalled
-        first. A package that a package the record lists still needs, directly or
-        through another kept package, is kept and named on stderr, as dpkg's dry run or
+        Every package the run's installs planned (see :func:`_record_plan`) that is
+        installed now and that :data:`RUN_RECORD_PATH` does not list as installed before
+        the run is purged, configuration files included, in one call: ``dpkg --purge``
+        on Ubuntu, ``rpm -e`` on Rocky. That takes what ``configure_repository`` and
+        ``install_package`` installed, whether the install finished, failed or was
+        killed part-way, while a package installed by other means as the run went on
+        stays, unless the run's own install planned it as well. On Rocky each version of
+        a package counts on its own, so one installed beside a version the host had
+        goes, and so does every key imported since the claim, since rpm does not record
+        which transaction imported a key. dpkg reads its own journal, which apt does not,
+        so a package an interrupted install left unpacked goes too, even one dpkg wants
+        reinstalled first, and so does one an earlier attempt's purge left with only its
+        configuration files, unless the host had it that way. A package that a package
+        the record lists still needs, directly, through another kept package or as any
+        operand of a rich dependency, is kept and named on stderr, as dpkg's dry run or
         ``rpm -e --test`` reports it pass after pass, so no recorded package goes. When
         the record does not list the package tool itself, it does not describe the
-        host, and the step fails before purging anything. On Ubuntu, dpkg then
-        configures what an interrupted install left unpacked, such as a recorded
-        package it upgraded, whose earlier version is not put back, keeping the host's
-        configuration files.
+        host, and the step fails before purging anything, as it does when the record or
+        the plan cannot be read. On Ubuntu, dpkg then configures what an interrupted
+        install left unpacked, such as a recorded package it upgraded, whose earlier
+        version is not put back, keeping the host's configuration files.
 
         Without a package record, ``percona-server-mongodb`` is removed while it is
         installed: apt also purges the PSMDB packages it then reports unused, and dnf
@@ -1771,17 +1880,29 @@ class PackagesInstallStrategy:
         """
         pkg_manager = self._require_package_manager(spec.os)
         before = _record_entry(_RecordEntry.PACKAGES)
+        planned = _record_entry(_RecordEntry.PLANNED)
         kept_group = _record_entry(_RecordEntry.MONGOD_GROUP)
         if pkg_manager == "apt-get":
             # First, so a purge stuck past its timeout cannot keep it.
             remove = [f"rm -rf {APT_DOWNLOAD_PATH}"]
+            native = ["  arch=$(dpkg --print-architecture)"]
             listing = _DPKG_PACKAGES
+            remnants = _record_entry(_RecordEntry.CONFIG_FILES)
             # A native package recorded by its plain name matches once dpkg qualifies it.
             compare = (
-                ' | awk -v arch="$(dpkg --print-architecture)"'
-                f" 'NR == FNR {{ had[$0]; next }} {_DPKG_INSTALLED}"
-                ' && !($3 in had) && !($2 in had && $3 == $2 ":" arch)'
-                f" {{ print $3 }}' {before} -"
+                f' | awk -v arch="$arch" -v before={before} -v remnants={remnants}'
+                " 'FILENAME == before { had[$0]; next }"
+                " FILENAME == remnants { rc[$0]; next }"
+                ' { plain = $3 == $2 ":" arch } $3 in had || plain && $2 in had { next }'
+                f" {_DPKG_INSTALLED} || {_DPKG_CONFIG_FILES}"
+                " && !($3 in rc || plain && $2 in rc) { print $3 }'"
+                f" {before} {remnants} -"
+            )
+            ours = (
+                f' | awk -v arch="$arch" -v planned={planned}'
+                " 'FILENAME == planned { p[$0]; next }"
+                ' { n = $0; sub(":" arch "$", "", n) } $0 in p || n in p\''
+                f" {planned} -"
             )
             own, own_pattern = "dpkg", "dpkg"
             purge = "dpkg --purge --force-remove-reinstreq"
@@ -1805,17 +1926,24 @@ class PackagesInstallStrategy:
             ]
         else:
             remove: list[str] = []
+            native: list[str] = []
             listing = _RPM_PACKAGES
-            compare = f" | grep -vxF -f {before} || true"
-            own, own_pattern = "rpm", "rpm\\..*"
+            compare = f" | {{ grep -vxF -f {before} || [ $? -eq 1 ]; }}"
+            # rpm records no transaction that imported a key, so every key added counts.
+            ours = (
+                f" | awk -v planned={planned} 'FILENAME == planned {{ p[$0]; next }}"
+                f" $0 in p || /^gpg-pubkey-/' {planned} -"
+            )
+            own, own_pattern = "rpm", "rpm-[^-]*-[^-]*"
             purge = "rpm -e"
             # rpm names the capability a package outside the set needs, not its provider.
             refused = (
                 "LC_ALL=C rpm -e --test $left 2>&1 | sed -n"
                 " 's/^\\t\\(.*\\) is needed by (installed) .*/\\1/p'"
-                " | while IFS= read -r cap; do cap=${cap#\\(};"
-                " rpm -q --whatprovides --qf '%{NAME}.%{ARCH}\\n' \"${cap%% *}\" || true;"
-                " done"
+                f" | awk {shlex.quote(_RPM_CAPABILITIES_AWK)}"
+                " | while IFS= read -r cap; do"
+                f" rpm -q --whatprovides --qf '{_RPM_NAME}'"
+                ' "$cap" || true; done'
             )
             settle: list[str] = []
             without_record = [
@@ -1827,6 +1955,7 @@ class PackagesInstallStrategy:
             ]
         remove += [
             f"if [ -s {before} ]; then",
+            *native,
             f"  installed=$({listing})",
             f"  added=$(printf '%s\\n' \"$installed\"{compare})",
             f"  if printf '%s\\n' \"$added\" | grep -qx {shlex.quote(own_pattern)}; then",
@@ -1836,7 +1965,7 @@ class PackagesInstallStrategy:
             ),
             "  fi",
             # Each pass keeps what a package outside the set needs, until none does.
-            '  left=$added; needed=""',
+            f'  left=$(printf \'%s\\n\' "$added"{ours}); needed=""',
             (
                 f'  while [ -n "$left" ] && more=$({refused} | grep -xF "$left"'
                 " | awk '!seen[$0]++' || true) && [ -n \"$more\" ]; do"
@@ -1881,9 +2010,9 @@ class PackagesInstallStrategy:
         Removes ``percona-release`` first when the run installed it, it is still there
         and the record lists no packages, so ``purge_package`` could not purge it,
         failing the step when that removal fails, then every Percona repository file,
-        enabled or ``.bak``, and copies the recorded ones back. A host without a record
-        keeps its repository files as they are. The package manager sees the restored
-        repositories at its next index refresh.
+        enabled or ``.bak``, and copies the recorded ones back, a link as a link. A host
+        without a record keeps its repository files as they are. The package manager
+        sees the restored repositories at its next index refresh.
 
         :param spec: The host's bootstrap spec; only its OS is read.
         :param run_id: The run the rollback belongs to.
@@ -1907,7 +2036,7 @@ class PackagesInstallStrategy:
                 ),
                 f"rm -f {_percona_repository_files(spec.os)}",
                 f"for f in {recorded}/*; do",
-                f'  if [ -e "$f" ]; then cp -p "$f" {shlex.quote(repository_dir)}/; fi',
+                f"  {_copy_entry(shlex.quote(repository_dir))}",
                 "done",
             ]
         )
