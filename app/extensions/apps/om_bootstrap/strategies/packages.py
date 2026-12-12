@@ -142,6 +142,22 @@ SERVICE_OUTPUT_DIRS = {
 #: with no record of the host's packages purges only the PSMDB packages in it.
 _PSMDB_PACKAGES_ERE = "^percona-(server-mongodb-|mongodb-mongosh$|telemetry-agent$)"
 
+#: Lists every package dpkg knows by status, name and the name dpkg qualifies by
+#: architecture, including one an interrupted install left unpacked, unseen by apt.
+_DPKG_PACKAGES = (
+    "dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${binary:Package}\\n'"
+)
+
+#: Matches, as an awk pattern, a line of :data:`_DPKG_PACKAGES` for a package installed
+#: even in part, rather than not installed or reduced to its configuration files.
+_DPKG_INSTALLED = "$1 ~ /^.[^nc]/"
+
+#: Lists every installed rpm by name and architecture, and an imported key, which has
+#: no architecture, by name, version and release.
+_RPM_PACKAGES = (
+    "rpm -qa --qf '%|ARCH?{%{NAME}.%{ARCH}}:{%{NAME}-%{VERSION}-%{RELEASE}}|\\n'"
+)
+
 #: Where apt downloads the .debs ``install_package`` installs, in place of its
 #: shared cache, so that exactly what this install fetched can be deleted.
 APT_DOWNLOAD_PATH = "/var/cache/om-bootstrap"
@@ -836,16 +852,18 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
     lacks, one ``<kind> <name>`` line each: ``package percona-release``, the highest
     missing ``directory`` on the data and log paths and on the OS's
     :data:`SERVICE_OUTPUT_DIRS` entry, the log ``file`` when its directory is there, and
-    the ``user`` and ``group`` named ``mongod``. ``packages`` lists every Ubuntu package
-    dpkg has installed, held ones included, each by name and, where dpkg qualifies it,
-    by ``name:arch`` too, the form apt uses for another architecture's package;
-    ``repositories`` holds a copy of each Percona repository file; ``mongod-group``
-    holds the host's own ``mongod`` group, as ``getent`` prints it; and
-    ``data-directory`` holds where a data directory the host already had resolves, links
-    followed, then its device and inode. A dangling link on a path counts as there, so
-    rollback never removes it, and nothing missing below one is recorded, since removing
-    it would follow the link. A failed package listing fails the step before the record
-    or the marker is touched.
+    the ``user`` and ``group`` named ``mongod``. ``packages`` lists every installed
+    package, and ``created`` counts ``percona-release`` missing when that list lacks it:
+    on Ubuntu each package dpkg has installed, held ones included, by the name dpkg
+    gives it, ``name:arch`` for a ``Multi-Arch: same`` package or another
+    architecture's; on Rocky each rpm by ``name.arch``, and an imported key by
+    ``gpg-pubkey-<version>-<release>``. ``repositories`` holds a copy of each Percona
+    repository file; ``mongod-group`` holds the host's own ``mongod`` group, as
+    ``getent`` prints it; and ``data-directory`` holds where a data directory the host
+    already had resolves, links followed, then its device and inode. A dangling link on
+    a path counts as there, so rollback never removes it, and nothing missing below one
+    is recorded, since removing it would follow the link. A failed package listing fails
+    the step before the record or the marker is touched.
 
     :param spec: The host's bootstrap spec; its OS, data path and log path are read.
     :param run_id: The run claiming the host.
@@ -868,31 +886,27 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
             )
         )
     )
+    packages = _record_entry(_RecordEntry.PACKAGES)
     if spec.os is OperatingSystem.UBUNTU:
-        status = (
-            "dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${binary:Package}\\n'"
-        )
-        installed = f"{status} percona-release 2>/dev/null | grep -q '^.[^nc]'"
-        listing = [f"  inventory=$({status})"]
-        packages = [
-            (
-                "  printf '%s\\n' \"$inventory\" | awk '$1 ~ /^.[^nc]/"
-                " { print $2; if (NF > 2 && $3 != $2) print $3 }'"
-                f" > {_record_entry(_RecordEntry.PACKAGES)}"
-            ),
-        ]
+        release = "percona-release"
+        listing = _DPKG_PACKAGES
+        names = f" | awk '{_DPKG_INSTALLED} {{ print $3 }}'"
     else:
-        installed = "rpm -q percona-release >/dev/null 2>&1"
-        listing: list[str] = []
-        packages: list[str] = []
+        release = "percona-release\\..*"
+        listing = _RPM_PACKAGES
+        names = ""
     return "\n".join(
         [
             f"if ! {_marker_holds(run_id)}; then",
-            *listing,
+            f"  inventory=$({listing})",
             f"  rm -rf {record}",
             f"  mkdir -p -m 0700 {repositories}",
+            f"  printf '%s\\n' \"$inventory\"{names} > {packages}",
             "  {",
-            f"    {installed} || echo 'package percona-release'",
+            (
+                f"    grep -qx {shlex.quote(release)} {packages}"
+                " || echo 'package percona-release'"
+            ),
             f"    for p in {directories}; do",
             "      top=''",
             (
@@ -908,7 +922,6 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
             "    getent passwd mongod >/dev/null || echo user mongod",
             "    getent group mongod >/dev/null || echo group mongod",
             f"  }} > {_record_entry(_RecordEntry.CREATED)}",
-            *packages,
             (
                 f"  getent group mongod > {_record_entry(_RecordEntry.MONGOD_GROUP)} || true"
             ),
@@ -1633,28 +1646,38 @@ class PackagesInstallStrategy:
         return _owned_step(f"rm -f {KEY_FILE_PATH}", run_id)
 
     def _rollback_purge_package(self, spec: BootstrapSpec, run_id: str) -> StepAction:
-        """Purge what ``install_package`` installed, and the ``mongod`` account the run created.
+        """Purge the packages the run installed, and the ``mongod`` account the run created.
 
-        Tolerant of the install itself having failed part-way: the marker is
-        planted before any package manager runs, so a host whose
-        ``install_package`` failed still rolls back, and the purge tolerates a
-        package that never landed.
+        Every package installed now that :data:`RUN_RECORD_PATH` does not list as
+        installed before the run is purged, configuration files included, in one call:
+        ``dpkg --purge`` on Ubuntu, ``rpm -e`` on Rocky. That takes what
+        ``install_package`` installed, ``percona-release`` when the run installed it,
+        and on Rocky a key the install imported, whether the install finished, failed
+        or was killed part-way, and a package the host installed while the run was
+        under way. dpkg reads its own journal, which apt does not, so a package an
+        interrupted install left unpacked goes too, even one dpkg wants reinstalled
+        first. A package that a package the record lists still needs, directly or
+        through another kept package, is kept and named on stderr, as dpkg's dry run or
+        ``rpm -e --test`` reports it pass after pass, so no recorded package goes. When
+        the record does not list the package tool itself, it does not describe the
+        host, and the step fails before purging anything. On Ubuntu, dpkg then
+        configures what an interrupted install left unpacked, such as a recorded
+        package it upgraded, whose earlier version is not put back, keeping the host's
+        configuration files.
 
-        ``percona-server-mongodb`` is a metapackage: removing it with apt leaves
-        mongod, mongos, the tools and mongosh installed, so apt also purges those
-        it then reports unused and :data:`RUN_RECORD_PATH` does not list as
-        installed before the run; without that list, only the PSMDB packages
-        among them. dnf removes every dependency only the install needed itself,
-        with ``clean_requirements_on_remove``, set here so the host's ``dnf.conf``
-        cannot turn it off. The metapackage is removed only while it is installed.
-        A removal that fails, on a held package manager lock for one, fails the
-        step, so the record stays for a retry, and so do an autoremove plan apt
-        cannot make and a failed ``userdel``. Then the ``mongod`` user and group
-        go, when the record shows the run created them; a group another account
-        has as its primary group stays. A ``mongod`` group the host had, which
-        ``userdel`` deletes with the user, is created again with its group ID and
-        members, and deleted again when its members cannot be set, so a retry
-        starts over.
+        Without a package record, ``percona-server-mongodb`` is removed while it is
+        installed: apt also purges the PSMDB packages it then reports unused, and dnf
+        every dependency only the install needed itself, with
+        ``clean_requirements_on_remove``, set here so the host's ``dnf.conf`` cannot
+        turn it off.
+
+        A removal that fails, on a held package manager lock for one, fails the step,
+        so the record stays for a retry, and so do an autoremove plan apt cannot make
+        and a failed ``userdel``. Then the ``mongod`` user and group go, when the
+        record shows the run created them; a group another account has as its primary
+        group stays. A ``mongod`` group the host had, which ``userdel`` deletes with the
+        user, is created again with its group ID and members, and deleted again when
+        its members cannot be set, so a retry starts over.
 
         On Ubuntu it first deletes :data:`APT_DOWNLOAD_PATH`, the .debs a failed
         install downloaded, its dependencies' included.
@@ -1667,37 +1690,86 @@ class PackagesInstallStrategy:
         before = _record_entry(_RecordEntry.PACKAGES)
         kept_group = _record_entry(_RecordEntry.MONGOD_GROUP)
         if pkg_manager == "apt-get":
-            remove = [
-                # First, so a purge stuck past its timeout cannot keep it.
-                f"rm -rf {APT_DOWNLOAD_PATH}",
+            # First, so a purge stuck past its timeout cannot keep it.
+            remove = [f"rm -rf {APT_DOWNLOAD_PATH}"]
+            listing = _DPKG_PACKAGES
+            # A native package recorded by its plain name matches once dpkg qualifies it.
+            compare = (
+                ' | awk -v arch="$(dpkg --print-architecture)"'
+                f" 'NR == FNR {{ had[$0]; next }} {_DPKG_INSTALLED}"
+                ' && !($3 in had) && !($2 in had && $3 == $2 ":" arch)'
+                f" {{ print $3 }}' {before} -"
+            )
+            own, own_pattern = "dpkg", "dpkg"
+            purge = "dpkg --purge --force-remove-reinstreq"
+            refused = (
+                f"LC_ALL=C {purge} --no-act $left 2>&1 | sed -n"
+                " 's/^dpkg: dependency problems prevent removal of \\(.*\\):$/\\1/p'"
+            )
+            settle = ["  dpkg --configure -a --force-confdef --force-confold"]
+            without_record = [
                 (
-                    "if dpkg -s percona-server-mongodb >/dev/null 2>&1; then"
+                    "  if dpkg -s percona-server-mongodb >/dev/null 2>&1; then"
                     f" {_APT_REMOVE} percona-server-mongodb; fi"
                 ),
-                "plan=$(apt-get -s autoremove)",
+                "  plan=$(apt-get -s autoremove)",
                 (
-                    "unused=$(printf '%s\\n' \"$plan\""
-                    ' | awk \'$1 == "Remv" || $1 == "Purg" { print $2 }\')'
-                ),
-                f"if [ -s {before} ]; then",
-                f"  unused=$(printf '%s\\n' $unused | grep -vxF -f {before} || true)",
-                "else",
-                (
-                    "  unused=$(printf '%s\\n' $unused"
+                    "  unused=$(printf '%s\\n' \"$plan\""
+                    ' | awk \'$1 == "Remv" || $1 == "Purg" { print $2 }\''
                     f" | awk -v re={shlex.quote(_PSMDB_PACKAGES_ERE)} '$0 ~ re')"
                 ),
-                "fi",
-                f'[ -z "$unused" ] || {_APT_REMOVE} $unused',
+                f'  [ -z "$unused" ] || {_APT_REMOVE} $unused',
             ]
         else:
-            remove = [
+            remove: list[str] = []
+            listing = _RPM_PACKAGES
+            compare = f" | grep -vxF -f {before} || true"
+            own, own_pattern = "rpm", "rpm\\..*"
+            purge = "rpm -e"
+            # rpm names the capability a package outside the set needs, not its provider.
+            refused = (
+                "LC_ALL=C rpm -e --test $left 2>&1 | sed -n"
+                " 's/^\\t\\(.*\\) is needed by (installed) .*/\\1/p'"
+                " | while IFS= read -r cap; do cap=${cap#\\(};"
+                " rpm -q --whatprovides --qf '%{NAME}.%{ARCH}\\n' \"${cap%% *}\" || true;"
+                " done"
+            )
+            settle: list[str] = []
+            without_record = [
                 (
-                    "if rpm -q percona-server-mongodb >/dev/null 2>&1; then"
+                    "  if rpm -q percona-server-mongodb >/dev/null 2>&1; then"
                     " dnf remove -y --setopt=clean_requirements_on_remove=True"
                     " percona-server-mongodb; fi"
                 )
             ]
         remove += [
+            f"if [ -s {before} ]; then",
+            f"  installed=$({listing})",
+            f"  added=$(printf '%s\\n' \"$installed\"{compare})",
+            f"  if printf '%s\\n' \"$added\" | grep -qx {shlex.quote(own_pattern)}; then",
+            (
+                f'    echo "purge_package: {before} does not list {own},'
+                ' so it does not describe this host" >&2; exit 1'
+            ),
+            "  fi",
+            # Each pass keeps what a package outside the set needs, until none does.
+            '  left=$added; needed=""',
+            (
+                f'  while [ -n "$left" ] && more=$({refused} | grep -xF "$left"'
+                " | awk '!seen[$0]++' || true) && [ -n \"$more\" ]; do"
+            ),
+            "    needed=$(printf '%s\\n' $needed $more)",
+            "    left=$(printf '%s\\n' $left | grep -vxF \"$more\" || true)",
+            "  done",
+            (
+                '  [ -z "$needed" ] || printf \'purge_package: kept %s, which a package'
+                " the host had still needs\\n' $needed >&2"
+            ),
+            f'  [ -z "$left" ] || {purge} $left',
+            *settle,
+            "else",
+            *without_record,
+            "fi",
             (
                 f"if {_recorded('user mongod')} && getent passwd mongod >/dev/null;"
                 " then userdel mongod; fi"
@@ -1723,11 +1795,12 @@ class PackagesInstallStrategy:
     ) -> StepAction:
         """Put the Percona repository files back as ``configure_repository`` recorded them.
 
-        Removes ``percona-release`` first when the run installed it and it is still
-        there, failing the step when that removal fails, then every Percona
-        repository file, enabled or ``.bak``, and copies the recorded ones back. A
-        host without a record keeps its repository files as they are. The package
-        manager sees the restored repositories at its next index refresh.
+        Removes ``percona-release`` first when the run installed it, it is still there
+        and the record lists no packages, so ``purge_package`` could not purge it,
+        failing the step when that removal fails, then every Percona repository file,
+        enabled or ``.bak``, and copies the recorded ones back. A host without a record
+        keeps its repository files as they are. The package manager sees the restored
+        repositories at its next index refresh.
 
         :param spec: The host's bootstrap spec; only its OS is read.
         :param run_id: The run the rollback belongs to.
@@ -1745,7 +1818,8 @@ class PackagesInstallStrategy:
             [
                 f"[ -d {recorded} ] || exit 0",
                 (
-                    f"if {_recorded('package percona-release')} && {installed}; then"
+                    f"if [ ! -s {_record_entry(_RecordEntry.PACKAGES)} ]"
+                    f" && {_recorded('package percona-release')} && {installed}; then"
                     f" {remove}; fi"
                 ),
                 f"rm -f {_percona_repository_files(spec.os)}",
