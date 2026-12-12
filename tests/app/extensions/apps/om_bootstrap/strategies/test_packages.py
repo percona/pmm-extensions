@@ -25,6 +25,7 @@ import signal
 import socket
 import subprocess
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from uuid import UUID
 
@@ -205,10 +206,11 @@ def _claim_host(
     :param os_: The host's OS.
     :param data_path: The run's data path; the log goes in ``log`` under ``tmp_path``.
     :param getent: The body of the fake ``getent``.
-    :param listing_exit: What ``dpkg-query`` exits with after listing the packages; any
-        value but 0 makes the step's failure, not its success, the expected outcome.
+    :param listing_exit: What the package listing, ``dpkg-query``'s or ``rpm``'s, exits
+        with after printing; any value but 0 makes the step's failure, not its success,
+        the expected outcome.
     :param percona_release: The dpkg status of the host's own ``percona-release``, such
-        as ``hi`` for a held one; on Rocky any value makes ``rpm -q`` find it.
+        as ``hi`` for a held one; on Rocky any value makes ``rpm -qa`` list it.
     :return: The record the step left.
     """
     if not (tmp_path / "log").is_symlink():
@@ -227,17 +229,22 @@ def _claim_host(
         ["curl", "dpkg", "dnf", "percona-release"],
         real=("mkdir", "dirname", "grep", "cp", "mktemp", "stat"),
     )
-    release = (
-        "exit 1"
+    dpkg_release, rpm_release = (
+        ("", "")
         if percona_release is None
-        else f"echo '{percona_release}  percona-release percona-release'; exit 0"
+        else (
+            f"{percona_release}  percona-release percona-release\\n",
+            "percona-release.noarch\\n",
+        )
     )
     for tool, script in {
-        "dpkg-query": f'[ "$4" = percona-release ] && {{ {release}; }}\n'
-        "printf 'ii  curl curl\\nrc  gone gone\\nii  libc6 libc6:i386\\n"
-        "ii  logrotate logrotate\\nhi  held held\\n'"
+        "dpkg-query": "printf 'ii  curl curl\\nrc  gone gone\\nii  libc6 libc6:i386\\n"
+        f"ii  logrotate logrotate\\nhi  held held\\n{dpkg_release}'"
         f"\nexit {listing_exit}",
-        "rpm": "exit 1" if percona_release is None else "exit 0",
+        "rpm": (
+            "printf 'curl.x86_64\\ngpg-pubkey-350d275d-6279464b\\n"
+            f"{rpm_release}'\nexit {listing_exit}"
+        ),
         "getent": getent,
     }.items():
         (bin_dir / tool).write_text(f"#!/bin/sh\n{script}\n")
@@ -480,9 +487,12 @@ class TestBuildStep:
         [
             (
                 OperatingSystem.UBUNTU,
-                ["curl", "libc6", "libc6:i386", "logrotate", "held"],
+                ["curl", "libc6:i386", "logrotate", "held"],
             ),
-            (OperatingSystem.ROCKY, None),
+            (
+                OperatingSystem.ROCKY,
+                ["curl.x86_64", "gpg-pubkey-350d275d-6279464b"],
+            ),
         ],
         ids=["ubuntu", "rocky"],
     )
@@ -491,13 +501,9 @@ class TestBuildStep:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         os_: OperatingSystem,
-        packages_before: list[str] | None,
+        packages_before: list[str],
     ) -> None:
-        """Record what the run will add and the repository files it may change.
-
-        Only Ubuntu's record lists the installed packages: dnf itself tells the
-        dependencies an install pulled in from what the host had.
-        """
+        """Record what the run will add, the packages the host has and the repository files it may change."""
         sources = _scratch_host(tmp_path, monkeypatch)
         (sources / "percona-pmm3-client-release.list").write_text("deb pmm3\n")
         (sources / "ubuntu.list").write_text("deb ubuntu\n")
@@ -511,10 +517,7 @@ class TestBuildStep:
             "user mongod",
             "group mongod",
         ]
-        packages = record / "packages"
-        assert (
-            packages.read_text().splitlines() if packages.exists() else None
-        ) == packages_before
+        assert (record / "packages").read_text().splitlines() == packages_before
         saved = list((record / "repositories").iterdir())
         assert [path.name for path in saved] == ["percona-pmm3-client-release.list"]
         assert saved[0].read_text() == "deb pmm3\n"
@@ -587,10 +590,11 @@ class TestBuildStep:
         assert not (record / "data-directory").exists()
         assert link.is_symlink()
 
+    @pytest.mark.parametrize("os_", SUPPORTED_OSES)
     def test_configure_repository_fails_on_a_package_listing_that_fails(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, os_: OperatingSystem
     ) -> None:
-        """Leave an earlier run's record and marker, and change nothing, when dpkg-query fails."""
+        """Leave an earlier run's record and marker, and change nothing, when the package listing fails."""
         _scratch_host(tmp_path, monkeypatch)
         record = tmp_path / "record"
         (record / "repositories").mkdir(parents=True)
@@ -598,7 +602,7 @@ class TestBuildStep:
         marker = tmp_path / "mongod.om-bootstrap"
         marker.write_text(f"{OTHER_RUN_ID}\n")
 
-        _claim_host(tmp_path, OperatingSystem.UBUNTU, tmp_path / "data", listing_exit=2)
+        _claim_host(tmp_path, os_, tmp_path / "data", listing_exit=2)
 
         assert (record / "created").read_text() == "directory /srv/earlier\n"
         assert marker.read_text() == f"{OTHER_RUN_ID}\n"
@@ -1938,16 +1942,16 @@ class TestBuildRollbackStep:
                 "install_package", "node00", _spec(OperatingSystem.UBUNTU)
             )
 
-    def test_purge_package_uses_apt_get_on_ubuntu(self) -> None:
-        """Purge the package through apt-get, not dnf, when rolling back Ubuntu."""
+    def test_purge_package_without_a_record_uses_apt_get_on_ubuntu(self) -> None:
+        """Purge the package through apt-get, not dnf, when Ubuntu's record lists no packages."""
         action = PackagesInstallStrategy().build_rollback_step(
             "purge_package", "node00", _spec(OperatingSystem.UBUNTU)
         )
 
         assert f"{APT_REMOVE} percona-server-mongodb" in " ".join(action.command)
 
-    def test_purge_package_uses_dnf_on_rocky(self) -> None:
-        """Purge the package through dnf, not apt-get, when rolling back Rocky."""
+    def test_purge_package_without_a_record_uses_dnf_on_rocky(self) -> None:
+        """Purge the package through dnf, not apt-get, when Rocky's record lists no packages."""
         action = PackagesInstallStrategy().build_rollback_step(
             "purge_package", "node00", _spec(OperatingSystem.ROCKY)
         )
@@ -2611,7 +2615,7 @@ class TestRollbackCommands:
                 "getent",
             ],
             outputs,
-            real=("grep", "find", "cp", "cut", "stat"),
+            real=("grep", "find", "cp", "cut", "stat", "sed"),
         )
 
     @staticmethod
@@ -2625,6 +2629,81 @@ class TestRollbackCommands:
     def _fail(self, tmp_path: Path, fake: str, code: int) -> None:
         """Make the fake ``fake`` :meth:`_bin` built log its call and exit ``code``."""
         self._script(tmp_path, fake, f"exit {code}")
+
+    @staticmethod
+    def _packages(
+        tmp_path: Path,
+        os_: OperatingSystem,
+        *installed: str,
+        requires: Sequence[tuple[str, str]] = (),
+        listing_exit: int = 0,
+        purge_exit: int = 0,
+    ) -> None:
+        """Make the OS's package tools list ``installed`` and find no package by name.
+
+        The listing, ``dpkg-query``'s or ``rpm -qa``'s, prints a line per entry and
+        exits ``listing_exit``. For each ``(dependent, dependency)`` pair in
+        ``requires`` whose dependency the dry run is given and whose dependent it is
+        not, dpkg's dry run refuses the dependency, and ``rpm -e --test`` names a
+        capability of it, a soname for the first pair and a rich dependency for the
+        next, alternating, which ``rpm -q --whatprovides`` maps back.
+        ``dpkg -s`` and ``rpm -q`` exit 1, ``dpkg --purge`` and ``rpm -e`` exit
+        ``purge_exit``, and only the calls that change the host are logged.
+
+        :param tmp_path: The test's scratch directory, where :meth:`_bin` built ``bin``.
+        :param os_: The host's OS.
+        :param installed: The listing's lines.
+        :param requires: The ``(dependent, dependency)`` pairs the dry runs check.
+        :param listing_exit: What the listing exits with.
+        :param purge_exit: What the purge exits with.
+        """
+        log = shlex.quote(str(tmp_path / "calls.log"))
+        lines = " ".join(shlex.quote(line) for line in installed)
+        listing = f"printf '%s\\n' {lines}\nexit {listing_exit}"
+        tool = "dpkg" if os_ is OperatingSystem.UBUNTU else "rpm"
+        answers = (
+            f'echo "{tool} $*" >> {log}\n'
+            f'case "$1" in -s|-q) exit 1 ;; esac\nexit {purge_exit}'
+        )
+        if os_ is OperatingSystem.UBUNTU:
+            report = "".join(
+                f'  case " $* " in *" {dependency} "*) case " $* " in *" {dependent} "*) ;;'
+                f' *) echo "dpkg: dependency problems prevent removal of {dependency}:"'
+                " ;; esac ;; esac\n"
+                for dependent, dependency in requires
+            )
+            scripts = {
+                "dpkg-query": listing,
+                "dpkg": (
+                    'case "$1" in --print-architecture) echo amd64; exit 0 ;; esac\n'
+                    'case " $* " in *" --no-act "*)\n'
+                    f"{report}  exit 1 ;;\nesac\n{answers}"
+                ),
+            }
+        else:
+            forms = ("lib%s.so.1()(64bit)", "(cap(%s) if other)")
+            report = "".join(
+                f'  case " $* " in *" {dependency} "*) case " $* " in *" {dependent} "*) ;;'
+                f" *) printf '\\t{forms[index % 2]} is needed by (installed) %s\\n'"
+                f" {dependency} {dependent} ;; esac ;; esac\n"
+                for index, (dependent, dependency) in enumerate(requires)
+            )
+            scripts = {
+                "rpm": (
+                    f'if [ "$1" = -qa ]; then\n{listing}\nfi\n'
+                    'if [ "$1 $2" = "-e --test" ]; then\n'
+                    f"{report}  exit 1\nfi\n"
+                    'if [ "$1 $2" = "-q --whatprovides" ]; then\n'
+                    "  for cap; do :; done\n"
+                    "  printf '%s\\n' \"$cap\" | sed 's/^cap(\\(.*\\))$/\\1/;"
+                    " s/^lib\\(.*\\)\\.so\\.1()(64bit)$/\\1/'; exit 0\n"
+                    f"fi\n{answers}"
+                )
+            }
+        for name, script in scripts.items():
+            path = tmp_path / "bin" / name
+            path.write_text(f"#!/bin/sh\n{script}\n")
+            path.chmod(0o755)
 
     def _run(
         self,
@@ -2772,27 +2851,33 @@ class TestRollbackCommands:
             sources / "percona-pmm3-client-release.list.bak"
         )
         (sources / "percona-psmdb-80-release.list").write_text("deb psmdb\n")
-        self._bin(
+        self._bin(tmp_path)
+        self._packages(
             tmp_path,
-            {
-                "apt-get -s autoremove": "Purg curl\nPurg held\nPurg percona-mongodb-mongosh\n"
-            },
+            OperatingSystem.UBUNTU,
+            "ii  curl curl",
+            "rc  gone gone",
+            "ii  libc6 libc6:i386",
+            "ii  logrotate logrotate",
+            "hi  held held",
+            "ii  percona-release percona-release",
+            "ii  percona-server-mongodb percona-server-mongodb",
+            "ii  percona-mongodb-mongosh percona-mongodb-mongosh",
         )
 
         calls = self._run_all(tmp_path)
 
         assert calls == [
             "systemctl disable --now mongod",
-            "dpkg -s percona-server-mongodb",
-            f"{APT_REMOVE} percona-server-mongodb",
-            "apt-get -s autoremove",
-            f"{APT_REMOVE} percona-mongodb-mongosh",
+            (
+                "dpkg --purge --force-remove-reinstreq percona-release"
+                " percona-server-mongodb percona-mongodb-mongosh"
+            ),
+            "dpkg --configure -a --force-confdef --force-confold",
             "getent passwd mongod",
             "userdel mongod",
             "getent group mongod",
             "groupdel mongod",
-            "dpkg -s percona-release",
-            f"{APT_REMOVE} percona-release",
         ]
         assert not data.exists()
         assert not key.exists()
@@ -3160,9 +3245,279 @@ class TestRollbackCommands:
 
         assert not downloads.exists()
 
-    @staticmethod
-    def _autoremove(verb: str) -> str:
-        return "".join(
+    @pytest.mark.parametrize(
+        ("os_", "packages_before", "installed", "calls"),
+        [
+            (
+                OperatingSystem.UBUNTU,
+                "curl\nlibc6\nlibc6:i386\nheld\nzlib1g\n",
+                [
+                    "ii  curl curl",
+                    "ii  libc6 libc6:i386",
+                    "ii  zlib1g zlib1g:amd64",
+                    "ii  zlib1g zlib1g:i386",
+                    "hi  held held",
+                    "rc  gone gone",
+                    "iU  libpopt0 libpopt0:amd64",
+                    "iU  logrotate logrotate",
+                    "iHR percona-mongodb-mongosh percona-mongodb-mongosh",
+                ],
+                [
+                    (
+                        "dpkg --purge --force-remove-reinstreq zlib1g:i386"
+                        " libpopt0:amd64 logrotate percona-mongodb-mongosh"
+                    ),
+                    "dpkg --configure -a --force-confdef --force-confold",
+                ],
+            ),
+            (
+                OperatingSystem.ROCKY,
+                "curl.x86_64\ngpg-pubkey-350d275d-6279464b\n",
+                [
+                    "curl.x86_64",
+                    "gpg-pubkey-350d275d-6279464b",
+                    "logrotate.x86_64",
+                    "percona-mongodb-mongosh.x86_64",
+                    "gpg-pubkey-8507efa5-5b02c2fb",
+                ],
+                [
+                    (
+                        "rpm -e logrotate.x86_64 percona-mongodb-mongosh.x86_64"
+                        " gpg-pubkey-8507efa5-5b02c2fb"
+                    )
+                ],
+            ),
+        ],
+        ids=["ubuntu", "rocky"],
+    )
+    def test_purges_the_packages_the_host_did_not_have(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        os_: OperatingSystem,
+        packages_before: str,
+        installed: list[str],
+        calls: list[str],
+    ) -> None:
+        """Purge every installed package the record does not list, and only those.
+
+        The install was stopped before ``percona-server-mongodb`` landed: on Ubuntu
+        dpkg left its dependencies unpacked, one needing a reinstall, which apt does
+        not see, and on Rocky rpm had installed some of them and imported a key. On
+        Ubuntu a package the host had stays when dpkg now qualifies its name, while
+        another architecture's copy of it goes, and dpkg then configures what the
+        install left unpacked.
+        """
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, packages_before=packages_before)
+        self._bin(tmp_path)
+        self._packages(tmp_path, os_, *installed)
+
+        self._run(tmp_path, "purge_package", os_)
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == calls
+
+    @pytest.mark.parametrize(
+        ("os_", "installed", "listing_exit", "purge_exit", "expected"),
+        [
+            (OperatingSystem.UBUNTU, "ii  logrotate logrotate", 2, 0, []),
+            (
+                OperatingSystem.UBUNTU,
+                "ii  logrotate logrotate",
+                0,
+                1,
+                ["dpkg --purge --force-remove-reinstreq logrotate"],
+            ),
+            (OperatingSystem.ROCKY, "logrotate.x86_64", 1, 0, []),
+            (
+                OperatingSystem.ROCKY,
+                "logrotate.x86_64",
+                0,
+                1,
+                ["rpm -e logrotate.x86_64"],
+            ),
+        ],
+        ids=["ubuntu-listing", "ubuntu-purge", "rocky-listing", "rocky-purge"],
+    )
+    def test_fails_when_the_packages_cannot_be_listed_or_purged(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        os_: OperatingSystem,
+        installed: str,
+        listing_exit: int,
+        purge_exit: int,
+        expected: list[str],
+    ) -> None:
+        """Fail the step before the run's account goes, so the record stays for a retry.
+
+        dpkg and rpm refuse to remove a package that one the record lists depends on.
+        """
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, "user mongod", packages_before="curl\n")
+        self._bin(tmp_path)
+        self._packages(
+            tmp_path, os_, installed, listing_exit=listing_exit, purge_exit=purge_exit
+        )
+
+        self._run(tmp_path, "purge_package", os_, succeeds=False)
+
+        calls = tmp_path / "calls.log"
+        assert (calls.read_text().splitlines() if calls.exists() else []) == expected
+
+    @pytest.mark.parametrize(
+        ("os_", "packages_before", "installed", "calls", "requires"),
+        [
+            (
+                OperatingSystem.UBUNTU,
+                "curl\nvim\n",
+                [
+                    "ii  curl curl",
+                    "ii  vim vim",
+                    "ii  libgpm2 libgpm2:amd64",
+                    "ii  vim-common vim-common",
+                    "ii  zip zip",
+                ],
+                [
+                    "dpkg --purge --force-remove-reinstreq zip",
+                    "dpkg --configure -a --force-confdef --force-confold",
+                ],
+                [("vim", "vim-common"), ("vim-common", "libgpm2:amd64")],
+            ),
+            (
+                OperatingSystem.ROCKY,
+                "curl.x86_64\nvim-enhanced.x86_64\n",
+                [
+                    "curl.x86_64",
+                    "vim-enhanced.x86_64",
+                    "vim-common.x86_64",
+                    "vim-filesystem.noarch",
+                    "zip.x86_64",
+                ],
+                ["rpm -e zip.x86_64"],
+                [
+                    ("vim-enhanced.x86_64", "vim-common.x86_64"),
+                    ("vim-common.x86_64", "vim-filesystem.noarch"),
+                ],
+            ),
+        ],
+        ids=["ubuntu", "rocky"],
+    )
+    def test_keeps_what_a_package_the_host_had_depends_on(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        os_: OperatingSystem,
+        packages_before: str,
+        installed: list[str],
+        calls: list[str],
+        requires: list[tuple[str, str]],
+    ) -> None:
+        """Keep and name each added package a recorded one needs, and purge the rest.
+
+        The recorded package needs one of them only through the other, which on Ubuntu
+        sorts first; Rocky names one need by soname and the other by rich dependency.
+        """
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(tmp_path, packages_before=packages_before)
+        self._bin(tmp_path)
+        self._packages(
+            tmp_path,
+            os_,
+            *installed,
+            requires=requires,
+        )
+
+        result = self._run(tmp_path, "purge_package", os_)
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == calls
+        assert result.stderr.splitlines() == [
+            f"purge_package: kept {dependency}, which a package the host had still needs"
+            for _dependent, dependency in requires
+        ]
+
+    @pytest.mark.parametrize(
+        ("os_", "installed", "calls"),
+        [
+            (
+                OperatingSystem.UBUNTU,
+                ["ii  curl curl", "rc  gone gone"],
+                ["dpkg --configure -a --force-confdef --force-confold"],
+            ),
+            (OperatingSystem.ROCKY, ["curl.x86_64"], []),
+        ],
+        ids=["ubuntu", "rocky"],
+    )
+    def test_purges_nothing_on_a_host_with_only_what_the_record_lists(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        os_: OperatingSystem,
+        installed: list[str],
+        calls: list[str],
+    ) -> None:
+        """Succeed without a purge, as a retry after an earlier attempt purged everything does."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(
+            tmp_path, "user mongod", packages_before=f"{installed[0].split()[-1]}\n"
+        )
+        self._bin(tmp_path)
+        self._packages(tmp_path, os_, *installed)
+
+        self._run(tmp_path, "purge_package", os_)
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == [
+            *calls,
+            "getent passwd mongod",
+            "userdel mongod",
+        ]
+
+    @pytest.mark.parametrize(
+        ("os_", "installed"),
+        [
+            (OperatingSystem.UBUNTU, ["ii  curl curl", "ii  dpkg dpkg"]),
+            (OperatingSystem.ROCKY, ["curl.x86_64", "rpm.x86_64"]),
+        ],
+        ids=["ubuntu", "rocky"],
+    )
+    def test_fails_on_a_record_that_does_not_list_the_package_tool(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        os_: OperatingSystem,
+        installed: list[str],
+    ) -> None:
+        """Purge nothing when the record cannot be this host's, since every package would look added."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(
+            tmp_path, "user mongod", packages_before=f"{installed[0].split()[-1]}\n"
+        )
+        self._bin(tmp_path)
+        self._packages(tmp_path, os_, *installed)
+
+        result = self._run(tmp_path, "purge_package", os_, succeeds=False)
+
+        assert not (tmp_path / "calls.log").exists()
+        assert "does not describe this host" in result.stderr
+
+    @pytest.mark.parametrize("verb", ["Remv", "Purg"])
+    def test_purges_only_the_psmdb_packages_without_a_record(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path], verb: str
+    ) -> None:
+        """Purge mongod and the rest of the metapackage's packages, nothing else.
+
+        Without a record, an unused package outside the PSMDB family may predate
+        the run, so it stays. apt says ``Purg`` rather than ``Remv`` on a host that
+        sets ``APT::Get::Purge``.
+        """
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        autoremove = "".join(
             f"{verb} {line}\n"
             for line in [
                 "percona-server-mongodb-mongos [8.0.4-2.noble]",
@@ -3175,48 +3530,7 @@ class TestRollbackCommands:
                 "libc6:i386 [2.39-0ubuntu8]",
             ]
         )
-
-    @pytest.mark.parametrize("verb", ["Remv", "Purg"])
-    def test_purges_the_unused_packages_the_host_did_not_have(
-        self, tmp_path: Path, paths: tuple[Path, Path, Path], verb: str
-    ) -> None:
-        """Purge every package apt no longer needs that the host did not have before.
-
-        apt says ``Purg`` rather than ``Remv`` on a host that sets
-        ``APT::Get::Purge``.
-        """
-        _config, _data, marker = paths
-        marker.write_text(f"{RUN_ID}\n")
-        self._record(
-            tmp_path,
-            packages_before="curl\nlibc6\nlibc6:i386\npercona-backup-mongodb\n",
-        )
-        self._bin(tmp_path, {"apt-get -s autoremove": self._autoremove(verb)})
-
-        self._run(tmp_path, "purge_package")
-
-        assert (tmp_path / "calls.log").read_text().splitlines() == [
-            "dpkg -s percona-server-mongodb",
-            f"{APT_REMOVE} percona-server-mongodb",
-            "apt-get -s autoremove",
-            (
-                f"{APT_REMOVE} percona-server-mongodb-mongos"
-                " percona-server-mongodb-server percona-telemetry-agent logrotate"
-                " percona-mongodb-mongosh percona-server-mongodb-tools"
-            ),
-        ]
-
-    def test_purges_only_the_psmdb_packages_without_a_record(
-        self, tmp_path: Path, paths: tuple[Path, Path, Path]
-    ) -> None:
-        """Purge mongod and the rest of the metapackage's packages, nothing else.
-
-        Without a record, an unused package outside the PSMDB family may predate
-        the run, so it stays.
-        """
-        _config, _data, marker = paths
-        marker.write_text(f"{RUN_ID}\n")
-        self._bin(tmp_path, {"apt-get -s autoremove": self._autoremove("Remv")})
+        self._bin(tmp_path, {"apt-get -s autoremove": autoremove})
 
         self._run(tmp_path, "purge_package")
 
