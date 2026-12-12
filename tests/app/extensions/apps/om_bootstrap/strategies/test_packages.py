@@ -25,7 +25,7 @@ import signal
 import socket
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from uuid import UUID
 
@@ -123,6 +123,65 @@ _INITIATE_PARAMS = {
 _SH = shutil.which("sh") or "/bin/sh"
 #: Seconds a test waits for a step's shell to start; only a failing run gets near it.
 _STEP_START_TIMEOUT = 10
+
+#: What ``apt-get -s install percona-server-mongodb`` prints: new packages, an upgraded
+#: one with its old version in brackets, and another architecture's package.
+_APT_DRY_RUN = """\
+NOTE: This is only a simulation!
+Reading package lists...
+Inst libpopt0 (1.19+dfsg-1ubuntu0.1 Ubuntu:24.04/noble-updates [amd64])
+Inst logrotate (3.21.0-2build1 Ubuntu:24.04/noble [amd64])
+Inst libsasl2-2 [2.1.28+dfsg1-5ubuntu3.1] (2.1.28+dfsg1-5ubuntu3.2 Ubuntu:24.04 [amd64])
+Inst libc6:i386 (2.39-0ubuntu8 Ubuntu:24.04/noble [i386])
+Inst percona-server-mongodb (7.0.48-25.noble percona:1.0/stable [amd64])
+Conf libpopt0 (1.19+dfsg-1ubuntu0.1 Ubuntu:24.04/noble-updates [amd64])
+Conf percona-server-mongodb (7.0.48-25.noble percona:1.0/stable [amd64])
+"""
+
+#: What ``dnf install --assumeno percona-server-mongodb`` prints on stdout: a name too
+#: long for its column on a line of its own, epochs, an obsoleted package and an upgrade.
+_DNF_DRY_RUN = """\
+Last metadata expiration check: 0:05:41 ago on Sat Dec 12 19:40:46 2026.
+Dependencies resolved.
+================================================================================
+ Package                        Arch    Version          Repository        Size
+================================================================================
+Installing:
+ percona-server-mongodb         x86_64  7.0.48-25.el9    psmdb-70-release 8.2 k
+Installing dependencies:
+ percona-server-mongodb-mongos  x86_64  7.0.48-25.el9    psmdb-70-release  25 M
+ NetworkManager-config-connectivity-redhat
+                                noarch  1:1.54.4-3.el9   appstream         15 k
+ perl-Time-HiRes                x86_64  4:1.9764-462.el9 appstream         57 k
+     replacing  perl-Time-HiRes-compat.x86_64 1.9-1.el9
+Upgrading:
+ openssl                        x86_64  1:3.0.7-28.el9   baseos           1.2 M
+Installing weak dependencies:
+ zstd                           x86_64  1.5.1-2.el9      baseos           546 k
+
+Transaction Summary
+================================================================================
+Install  5 Packages
+Upgrade  1 Package
+"""
+
+#: Where ``configure_repository`` installs ``percona-release`` from on Rocky.
+_PERCONA_RELEASE_RPM = "https://repo.percona.com/yum/percona-release-latest.noarch.rpm"
+
+#: What ``dnf install --assumeno`` prints for ``percona-release``'s .rpm on stdout.
+_DNF_RELEASE_DRY_RUN = """\
+percona-release-latest.noarch.rpm               216 kB/s |  29 kB     00:00
+Dependencies resolved.
+================================================================================
+ Package               Arch        Version        Repository              Size
+================================================================================
+Installing:
+ percona-release       noarch      1.0-34         @commandline            29 k
+
+Transaction Summary
+================================================================================
+Install  1 Package
+"""
 
 _REFUSED = "MongoNetworkError: connect ECONNREFUSED 127.0.0.1:27017"
 #: Which ping the stand-in mongod first answers in the readiness-wait tests.
@@ -245,7 +304,7 @@ def _claim_host(
         if percona_release is None
         else (
             f"{percona_release}  percona-release percona-release\\n",
-            "percona-release.noarch\\n",
+            "percona-release-1.0-34.noarch\\n",
         )
     )
     for tool, script in {
@@ -253,7 +312,7 @@ def _claim_host(
         f"ii  logrotate logrotate\\nhi  held held\\n{dpkg_release}'"
         f"\nexit {listing_exit}",
         "rpm": (
-            "printf 'curl.x86_64\\ngpg-pubkey-350d275d-6279464b\\n"
+            "printf 'curl-7.76.1-26.el9.x86_64\\ngpg-pubkey-350d275d-6279464b\\n"
             f"{rpm_release}'\nexit {listing_exit}"
         ),
         "getent": getent,
@@ -494,15 +553,19 @@ class TestBuildStep:
             )
 
     @pytest.mark.parametrize(
-        ("os_", "packages_before"),
+        ("os_", "packages_before", "config_files", "planned"),
         [
             (
                 OperatingSystem.UBUNTU,
                 ["curl", "libc6:i386", "logrotate", "held"],
+                ["gone"],
+                ["percona-release"],
             ),
             (
                 OperatingSystem.ROCKY,
-                ["curl.x86_64", "gpg-pubkey-350d275d-6279464b"],
+                ["curl-7.76.1-26.el9.x86_64", "gpg-pubkey-350d275d-6279464b"],
+                None,
+                [],
             ),
         ],
         ids=["ubuntu", "rocky"],
@@ -513,8 +576,15 @@ class TestBuildStep:
         monkeypatch: pytest.MonkeyPatch,
         os_: OperatingSystem,
         packages_before: list[str],
+        config_files: list[str] | None,
+        planned: list[str],
     ) -> None:
-        """Record what the run will add, the packages the host has and the repository files it may change."""
+        """Record what the run will add, the packages the host has and the repository files it may change.
+
+        On Ubuntu ``percona-release`` is planned by name, and the packages dpkg keeps only
+        the configuration files of are recorded apart; on Rocky the fake dry run plans
+        nothing.
+        """
         sources = _scratch_host(tmp_path, monkeypatch)
         (sources / "percona-pmm3-client-release.list").write_text("deb pmm3\n")
         (sources / "ubuntu.list").write_text("deb ubuntu\n")
@@ -529,6 +599,11 @@ class TestBuildStep:
             "group mongod",
         ]
         assert (record / "packages").read_text().splitlines() == packages_before
+        remnants = record / "config-files"
+        assert (
+            remnants.read_text().splitlines() if remnants.exists() else None
+        ) == config_files
+        assert (record / "planned").read_text().splitlines() == planned
         saved = list((record / "repositories").iterdir())
         assert [path.name for path in saved] == ["percona-pmm3-client-release.list"]
         assert saved[0].read_text() == "deb pmm3\n"
@@ -716,6 +791,8 @@ class TestBuildStep:
         After a failure the retry reuses them, and ``purge_package`` deletes them.
         """
         downloads = tmp_path / "debs"
+        _scratch_host(tmp_path, monkeypatch)
+        (tmp_path / "record").mkdir()
         monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(downloads))
         action = PackagesInstallStrategy().build_step(
             "install_package", "node00", _spec(OperatingSystem.UBUNTU)
@@ -723,14 +800,131 @@ class TestBuildStep:
         bin_dir = _recording_bin(tmp_path, ["apt-get"], real=("mkdir",))
         apt = bin_dir / "apt-get"
         apt.write_text(
-            f"#!/bin/sh\n: > {shlex.quote(str(downloads / 'mongod.deb'))}\n"
-            f"exit {apt_exit}\n"
+            '#!/bin/sh\n[ "$1" != -s ] || exit 0\n'
+            f": > {shlex.quote(str(downloads / 'mongod.deb'))}\nexit {apt_exit}\n"
         )
 
         result = _run_step(action, tmp_path, bin_dir)
 
         assert result.returncode == apt_exit, result.stderr
         assert downloads.exists() is (apt_exit != 0)
+
+    @pytest.mark.parametrize(
+        ("os_", "step_name", "dry_run", "planned", "calls"),
+        [
+            (
+                OperatingSystem.UBUNTU,
+                "install_package",
+                _APT_DRY_RUN,
+                ["libpopt0", "logrotate", "libc6:i386", "percona-server-mongodb"],
+                [
+                    "apt-get -s install percona-server-mongodb",
+                    (
+                        "apt-get install -y -o Dir::Cache::Archives={debs}"
+                        " percona-server-mongodb"
+                    ),
+                ],
+            ),
+            (
+                OperatingSystem.ROCKY,
+                "install_package",
+                _DNF_DRY_RUN,
+                [
+                    "percona-server-mongodb-7.0.48-25.el9.x86_64",
+                    "percona-server-mongodb-mongos-7.0.48-25.el9.x86_64",
+                    "NetworkManager-config-connectivity-redhat-1.54.4-3.el9.noarch",
+                    "perl-Time-HiRes-1.9764-462.el9.x86_64",
+                    "zstd-1.5.1-2.el9.x86_64",
+                ],
+                [
+                    "dnf install --assumeno percona-server-mongodb",
+                    "dnf install -y percona-server-mongodb",
+                ],
+            ),
+            (
+                OperatingSystem.ROCKY,
+                "configure_repository",
+                _DNF_RELEASE_DRY_RUN,
+                ["percona-release-1.0-34.noarch"],
+                [
+                    f"dnf install --assumeno {_PERCONA_RELEASE_RPM}",
+                    f"dnf install -y {_PERCONA_RELEASE_RPM}",
+                ],
+            ),
+        ],
+        ids=["ubuntu", "rocky", "rocky-percona-release"],
+    )
+    def test_records_what_the_install_plans_before_it_starts(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        os_: OperatingSystem,
+        step_name: str,
+        dry_run: str,
+        planned: list[str],
+        calls: list[str],
+    ) -> None:
+        """Add the packages the dry run would install, not those it upgrades, to the plan first.
+
+        The install then fails, as on a host where it was killed, and the plan stays. An
+        attempt adds to what an earlier one planned.
+        """
+        _scratch_host(tmp_path, monkeypatch)
+        record = tmp_path / "record"
+        record.mkdir()
+        (record / "planned").write_text("earlier\n")
+        (tmp_path / "mongod.om-bootstrap").write_text(f"{RUN_ID}\n")
+        monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(tmp_path / "debs"))
+        tool = calls[0].split()[0]
+        bin_dir = _recording_bin(tmp_path, [], real=("mkdir", "grep"))
+        (bin_dir / tool).write_text(
+            f'#!/bin/sh\necho "{tool} $*" >> {shlex.quote(str(tmp_path / "calls.log"))}\n'
+            f'case " $* " in *" -s "*) printf %s {shlex.quote(dry_run)}; exit 0 ;;\n'
+            f'  *" --assumeno "*) printf %s {shlex.quote(dry_run)};'
+            ' echo "Operation aborted." >&2; exit 1 ;;\nesac\nexit 1\n'
+        )
+        (bin_dir / tool).chmod(0o755)
+        action = PackagesInstallStrategy().build_step(step_name, "node00", _spec(os_))
+
+        result = _run_step(action, tmp_path, bin_dir)
+
+        assert result.returncode == 1, result.stderr
+        assert (record / "planned").read_text().splitlines() == ["earlier", *planned]
+        assert (tmp_path / "calls.log").read_text().splitlines() == [
+            call.format(debs=tmp_path / "debs") for call in calls
+        ]
+
+    @pytest.mark.parametrize(
+        ("os_", "tool"),
+        [(OperatingSystem.UBUNTU, "apt-get"), (OperatingSystem.ROCKY, "dnf")],
+        ids=["ubuntu", "rocky"],
+    )
+    def test_install_package_fails_on_a_dry_run_that_fails(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        os_: OperatingSystem,
+        tool: str,
+    ) -> None:
+        """Install nothing, and say why, when the dry run cannot plan the install."""
+        _scratch_host(tmp_path, monkeypatch)
+        (tmp_path / "record").mkdir()
+        bin_dir = _recording_bin(tmp_path, [], real=("grep",))
+        (bin_dir / tool).write_text(
+            f'#!/bin/sh\necho "{tool} $*" >> {shlex.quote(str(tmp_path / "calls.log"))}\n'
+            'echo "Unable to locate package percona-server-mongodb" >&2; exit 100\n'
+        )
+        (bin_dir / tool).chmod(0o755)
+        action = PackagesInstallStrategy().build_step(
+            "install_package", "node00", _spec(os_)
+        )
+
+        result = _run_step(action, tmp_path, bin_dir)
+
+        assert result.returncode != 0
+        assert "Unable to locate package percona-server-mongodb" in result.stderr
+        assert len((tmp_path / "calls.log").read_text().splitlines()) == 1
+        assert not (tmp_path / "record" / "planned").exists()
 
     def test_install_package_uses_dnf_on_rocky(self) -> None:
         """Install the package through dnf, not apt-get, on Rocky."""
@@ -2728,14 +2922,18 @@ class TestRollbackCommands:
         tmp_path: Path,
         *created: str,
         packages_before: str = "",
+        config_files: str = "",
+        planned: str = "",
         mongod_group: str = "",
         data_directory: Path | None = None,
     ) -> Path:
-        """Write the record ``configure_repository`` leaves, as these lines say.
+        """Write the record ``configure_repository`` and ``install_package`` leave, as these lines say.
 
         :param tmp_path: The test's scratch directory; the record goes in ``record``.
         :param created: The lines of ``created``, one each.
         :param packages_before: The body of ``packages``, written even when empty.
+        :param config_files: The body of ``config-files``, written even when empty.
+        :param planned: The body of ``planned``, written even when empty.
         :param mongod_group: The body of ``mongod-group``, written even when empty.
         :param data_directory: The data directory the claim saw, recorded by its
             resolved path, device and inode; ``None`` leaves ``data-directory`` out,
@@ -2746,6 +2944,8 @@ class TestRollbackCommands:
         (record / "repositories").mkdir(parents=True)
         (record / "created").write_text("".join(f"{line}\n" for line in created))
         (record / "packages").write_text(packages_before)
+        (record / "config-files").write_text(config_files)
+        (record / "planned").write_text(planned)
         (record / "mongod-group").write_text(mongod_group)
         if data_directory is not None:
             identity = data_directory.stat()
@@ -2792,24 +2992,26 @@ class TestRollbackCommands:
         os_: OperatingSystem,
         *installed: str,
         requires: Sequence[tuple[str, str]] = (),
+        provides: Mapping[str, str] | None = None,
         listing_exit: int = 0,
         purge_exit: int = 0,
     ) -> None:
         """Make the OS's package tools list ``installed`` and find no package by name.
 
         The listing, ``dpkg-query``'s or ``rpm -qa``'s, prints a line per entry and
-        exits ``listing_exit``. For each ``(dependent, dependency)`` pair in
-        ``requires`` whose dependency the dry run is given and whose dependent it is
-        not, dpkg's dry run refuses the dependency, and ``rpm -e --test`` names a
-        capability of it, a soname for the first pair and a rich dependency for the
-        next, alternating, which ``rpm -q --whatprovides`` maps back.
-        ``dpkg -s`` and ``rpm -q`` exit 1, ``dpkg --purge`` and ``rpm -e`` exit
-        ``purge_exit``, and only the calls that change the host are logged.
+        exits ``listing_exit``. Each ``(dependent, requirement)`` pair in ``requires`` is
+        reported by a dry run given a package that satisfies the requirement but not
+        the dependent: dpkg's names the requirement, a package, and ``rpm -e --test``
+        prints it, a capability or rich dependency, when given a package ``provides``
+        maps one of its capabilities to. ``rpm -q --whatprovides`` answers from
+        ``provides`` alone. ``dpkg -s`` and ``rpm -q`` exit 1 and are not logged, and
+        ``dpkg --purge`` and ``rpm -e`` are logged and exit ``purge_exit``.
 
         :param tmp_path: The test's scratch directory, where :meth:`_bin` built ``bin``.
         :param os_: The host's OS.
         :param installed: The listing's lines.
-        :param requires: The ``(dependent, dependency)`` pairs the dry runs check.
+        :param requires: The ``(dependent, requirement)`` pairs the dry runs check.
+        :param provides: The package providing each capability, on Rocky.
         :param listing_exit: What the listing exits with.
         :param purge_exit: What the purge exits with.
         """
@@ -2818,8 +3020,8 @@ class TestRollbackCommands:
         listing = f"printf '%s\\n' {lines}\nexit {listing_exit}"
         tool = "dpkg" if os_ is OperatingSystem.UBUNTU else "rpm"
         answers = (
-            f'echo "{tool} $*" >> {log}\n'
-            f'case "$1" in -s|-q) exit 1 ;; esac\nexit {purge_exit}'
+            f'case "$1" in -s|-q) exit 1 ;; esac\necho "{tool} $*" >> {log}\n'
+            f"exit {purge_exit}"
         )
         if os_ is OperatingSystem.UBUNTU:
             report = "".join(
@@ -2837,12 +3039,18 @@ class TestRollbackCommands:
                 ),
             }
         else:
-            forms = ("lib%s.so.1()(64bit)", "(cap(%s) if other)")
+            providers = provides or {}
             report = "".join(
-                f'  case " $* " in *" {dependency} "*) case " $* " in *" {dependent} "*) ;;'
-                f" *) printf '\\t{forms[index % 2]} is needed by (installed) %s\\n'"
-                f" {dependency} {dependent} ;; esac ;; esac\n"
-                for index, (dependent, dependency) in enumerate(requires)
+                f'  case " $* " in *" {provider} "*) case " $* " in *" {dependent} "*) ;;'
+                f" *) printf '\\t%s is needed by (installed) %s\\n'"
+                f" {shlex.quote(requirement)} {dependent} ;; esac ;; esac\n"
+                for dependent, requirement in requires
+                for capability, provider in providers.items()
+                if re.search(rf"(^|[ (]){re.escape(capability)}($|[ )])", requirement)
+            )
+            whatprovides = "".join(
+                f"    {shlex.quote(capability)}) echo {provider}; exit 0 ;;\n"
+                for capability, provider in providers.items()
             )
             scripts = {
                 "rpm": (
@@ -2850,9 +3058,9 @@ class TestRollbackCommands:
                     'if [ "$1 $2" = "-e --test" ]; then\n'
                     f"{report}  exit 1\nfi\n"
                     'if [ "$1 $2" = "-q --whatprovides" ]; then\n'
-                    "  for cap; do :; done\n"
-                    "  printf '%s\\n' \"$cap\" | sed 's/^cap(\\(.*\\))$/\\1/;"
-                    " s/^lib\\(.*\\)\\.so\\.1()(64bit)$/\\1/'; exit 0\n"
+                    '  for cap; do :; done\n  case "$cap" in\n'
+                    f"{whatprovides}  esac\n"
+                    '  echo "no package provides $cap"; exit 1\n'
                     f"fi\n{answers}"
                 )
             }
@@ -2989,7 +3197,11 @@ class TestRollbackCommands:
     def test_rolls_back_against_the_record_configure_repository_wrote(
         self, tmp_path: Path, paths: tuple[Path, Path, Path]
     ) -> None:
-        """Remove what the run added by the record the claim itself left, not one written here."""
+        """Remove what the run added by the record its own steps left, not one written here.
+
+        The install is killed after its dry run, and ``jq``, installed by other means
+        meanwhile, stays.
+        """
         _config, data, marker = paths
         log = tmp_path / "log" / "mongod.log"
         sources = tmp_path / "sources"
@@ -2998,6 +3210,18 @@ class TestRollbackCommands:
         (sources / "percona-pmm3-client-release.list").write_text("deb pmm3\n")
         record = _claim_host(tmp_path, OperatingSystem.UBUNTU, data)
         shutil.rmtree(tmp_path / "bin")
+        bin_dir = _recording_bin(tmp_path, [], real=("mkdir",))
+        (bin_dir / "apt-get").write_text(
+            '#!/bin/sh\n[ "$1" = -s ] || exit 1\n'
+            "echo 'Inst percona-mongodb-mongosh (2.5.10.noble percona [amd64])'\n"
+            "echo 'Inst percona-server-mongodb (7.0.48-25.noble percona [amd64])'\n"
+        )
+        (bin_dir / "apt-get").chmod(0o755)
+        install = PackagesInstallStrategy().build_step(
+            "install_package", "node00", _spec(OperatingSystem.UBUNTU)
+        )
+        assert _run_step(install, tmp_path, bin_dir).returncode == 1
+        shutil.rmtree(bin_dir)
         (tmp_path / "calls.log").unlink(missing_ok=True)
         (data / "journal").mkdir(parents=True)
         log.write_text("")
@@ -3019,6 +3243,7 @@ class TestRollbackCommands:
             "ii  percona-release percona-release",
             "ii  percona-server-mongodb percona-server-mongodb",
             "ii  percona-mongodb-mongosh percona-mongodb-mongosh",
+            "ii  jq jq",
         )
 
         calls = self._run_all(tmp_path)
@@ -3227,6 +3452,34 @@ class TestRollbackCommands:
         ]
         assert (sources / "percona-pmm3-client-release.repo").read_text() == "pmm3\n"
 
+    def test_restores_a_linked_repository_file_as_a_link(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Put back each repository file that was a link as the same link, one that leads nowhere too."""
+        _config, data, marker = paths
+        sources = tmp_path / "sources"
+        shared = tmp_path / "shared.list"
+        shared.write_text("deb pmm3\n")
+        (sources / "percona-pmm3-client-release.list").symlink_to(shared)
+        (sources / "percona-tools-release.list").symlink_to(tmp_path / "gone.list")
+        _claim_host(tmp_path, OperatingSystem.UBUNTU, data / "db")
+        shutil.rmtree(tmp_path / "bin")
+        for link in sources.iterdir():
+            link.rename(sources / f"{link.name}.bak")
+        (sources / "percona-psmdb-80-release.list").write_text("deb psmdb\n")
+
+        self._run(tmp_path, "restore_repository")
+
+        assert sorted(path.name for path in sources.iterdir()) == [
+            "percona-pmm3-client-release.list",
+            "percona-tools-release.list",
+        ]
+        assert (sources / "percona-pmm3-client-release.list").readlink() == shared
+        assert (sources / "percona-tools-release.list").readlink() == (
+            tmp_path / "gone.list"
+        )
+        assert marker.exists()
+
     def test_fails_when_percona_release_cannot_be_removed(
         self, tmp_path: Path, paths: tuple[Path, Path, Path]
     ) -> None:
@@ -3402,11 +3655,15 @@ class TestRollbackCommands:
         assert not downloads.exists()
 
     @pytest.mark.parametrize(
-        ("os_", "packages_before", "installed", "calls"),
+        ("os_", "packages_before", "planned", "installed", "calls"),
         [
             (
                 OperatingSystem.UBUNTU,
                 "curl\nlibc6\nlibc6:i386\nheld\nzlib1g\n",
+                (
+                    "zlib1g:i386\nlibpopt0\nlogrotate\npercona-mongodb-mongosh\n"
+                    "percona-server-mongodb\n"
+                ),
                 [
                     "ii  curl curl",
                     "ii  libc6 libc6:i386",
@@ -3417,6 +3674,7 @@ class TestRollbackCommands:
                     "iU  libpopt0 libpopt0:amd64",
                     "iU  logrotate logrotate",
                     "iHR percona-mongodb-mongosh percona-mongodb-mongosh",
+                    "ii  jq jq",
                 ],
                 [
                     (
@@ -3428,17 +3686,24 @@ class TestRollbackCommands:
             ),
             (
                 OperatingSystem.ROCKY,
-                "curl.x86_64\ngpg-pubkey-350d275d-6279464b\n",
+                "curl-7.76.1-26.el9.x86_64\ngpg-pubkey-350d275d-6279464b\n",
+                (
+                    "logrotate-3.18.0-8.el9.x86_64\n"
+                    "percona-mongodb-mongosh-2.5.10-1.el9.x86_64\n"
+                    "percona-server-mongodb-7.0.48-25.el9.x86_64\n"
+                ),
                 [
-                    "curl.x86_64",
+                    "curl-7.76.1-26.el9.x86_64",
                     "gpg-pubkey-350d275d-6279464b",
-                    "logrotate.x86_64",
-                    "percona-mongodb-mongosh.x86_64",
+                    "logrotate-3.18.0-8.el9.x86_64",
+                    "percona-mongodb-mongosh-2.5.10-1.el9.x86_64",
                     "gpg-pubkey-8507efa5-5b02c2fb",
+                    "jq-1.6-17.el9.x86_64",
                 ],
                 [
                     (
-                        "rpm -e logrotate.x86_64 percona-mongodb-mongosh.x86_64"
+                        "rpm -e logrotate-3.18.0-8.el9.x86_64"
+                        " percona-mongodb-mongosh-2.5.10-1.el9.x86_64"
                         " gpg-pubkey-8507efa5-5b02c2fb"
                     )
                 ],
@@ -3452,21 +3717,23 @@ class TestRollbackCommands:
         paths: tuple[Path, Path, Path],
         os_: OperatingSystem,
         packages_before: str,
+        planned: str,
         installed: list[str],
         calls: list[str],
     ) -> None:
-        """Purge every installed package the record does not list, and only those.
+        """Purge every installed package the run planned and the record does not list, and only those.
 
         The install was stopped before ``percona-server-mongodb`` landed: on Ubuntu
         dpkg left its dependencies unpacked, one needing a reinstall, which apt does
-        not see, and on Rocky rpm had installed some of them and imported a key. On
-        Ubuntu a package the host had stays when dpkg now qualifies its name, while
-        another architecture's copy of it goes, and dpkg then configures what the
+        not see, and on Rocky rpm had installed some of them and imported a key, which
+        no plan lists. ``jq``, installed by other means while the run was under way,
+        stays. On Ubuntu a package the host had stays when dpkg now qualifies its name,
+        while another architecture's copy of it goes, and dpkg then configures what the
         install left unpacked.
         """
         _config, _data, marker = paths
         marker.write_text(f"{RUN_ID}\n")
-        self._record(tmp_path, packages_before=packages_before)
+        self._record(tmp_path, packages_before=packages_before, planned=planned)
         self._bin(tmp_path)
         self._packages(tmp_path, os_, *installed)
 
@@ -3485,13 +3752,13 @@ class TestRollbackCommands:
                 1,
                 ["dpkg --purge --force-remove-reinstreq logrotate"],
             ),
-            (OperatingSystem.ROCKY, "logrotate.x86_64", 1, 0, []),
+            (OperatingSystem.ROCKY, "logrotate-3.18.0-8.el9.x86_64", 1, 0, []),
             (
                 OperatingSystem.ROCKY,
-                "logrotate.x86_64",
+                "logrotate-3.18.0-8.el9.x86_64",
                 0,
                 1,
-                ["rpm -e logrotate.x86_64"],
+                ["rpm -e logrotate-3.18.0-8.el9.x86_64"],
             ),
         ],
         ids=["ubuntu-listing", "ubuntu-purge", "rocky-listing", "rocky-purge"],
@@ -3512,7 +3779,12 @@ class TestRollbackCommands:
         """
         _config, _data, marker = paths
         marker.write_text(f"{RUN_ID}\n")
-        self._record(tmp_path, "user mongod", packages_before="curl\n")
+        self._record(
+            tmp_path,
+            "user mongod",
+            packages_before="curl\n",
+            planned=f"{installed.rsplit(maxsplit=1)[-1]}\n",
+        )
         self._bin(tmp_path)
         self._packages(
             tmp_path, os_, installed, listing_exit=listing_exit, purge_exit=purge_exit
@@ -3524,7 +3796,15 @@ class TestRollbackCommands:
         assert (calls.read_text().splitlines() if calls.exists() else []) == expected
 
     @pytest.mark.parametrize(
-        ("os_", "packages_before", "installed", "calls", "requires"),
+        (
+            "os_",
+            "packages_before",
+            "installed",
+            "calls",
+            "requires",
+            "provides",
+            "kept",
+        ),
         [
             (
                 OperatingSystem.UBUNTU,
@@ -3541,21 +3821,37 @@ class TestRollbackCommands:
                     "dpkg --configure -a --force-confdef --force-confold",
                 ],
                 [("vim", "vim-common"), ("vim-common", "libgpm2:amd64")],
+                {},
+                ["vim-common", "libgpm2:amd64"],
             ),
             (
                 OperatingSystem.ROCKY,
-                "curl.x86_64\nvim-enhanced.x86_64\n",
+                "curl-7.76.1-26.el9.x86_64\nvim-enhanced-8.2.2637-21.el9.x86_64\n",
                 [
-                    "curl.x86_64",
-                    "vim-enhanced.x86_64",
-                    "vim-common.x86_64",
-                    "vim-filesystem.noarch",
-                    "zip.x86_64",
+                    "curl-7.76.1-26.el9.x86_64",
+                    "vim-enhanced-8.2.2637-21.el9.x86_64",
+                    "vim-common-8.2.2637-21.el9.x86_64",
+                    "vim-filesystem-8.2.2637-21.el9.noarch",
+                    "zip-3.0-35.el9.x86_64",
                 ],
-                ["rpm -e zip.x86_64"],
+                ["rpm -e zip-3.0-35.el9.x86_64"],
                 [
-                    ("vim-enhanced.x86_64", "vim-common.x86_64"),
-                    ("vim-common.x86_64", "vim-filesystem.noarch"),
+                    (
+                        "vim-enhanced-8.2.2637-21.el9.x86_64",
+                        "libvimcommon.so.1()(64bit)",
+                    ),
+                    (
+                        "vim-common-8.2.2637-21.el9.x86_64",
+                        "(vim-legacy-filesystem or vim-filesystem)",
+                    ),
+                ],
+                {
+                    "libvimcommon.so.1()(64bit)": "vim-common-8.2.2637-21.el9.x86_64",
+                    "vim-filesystem": "vim-filesystem-8.2.2637-21.el9.noarch",
+                },
+                [
+                    "vim-common-8.2.2637-21.el9.x86_64",
+                    "vim-filesystem-8.2.2637-21.el9.noarch",
                 ],
             ),
         ],
@@ -3570,29 +3866,31 @@ class TestRollbackCommands:
         installed: list[str],
         calls: list[str],
         requires: list[tuple[str, str]],
+        provides: dict[str, str],
+        kept: list[str],
     ) -> None:
         """Keep and name each added package a recorded one needs, and purge the rest.
 
         The recorded package needs one of them only through the other, which on Ubuntu
-        sorts first; Rocky names one need by soname and the other by rich dependency.
+        sorts first. Rocky names one need by soname and the other by a rich dependency
+        whose second operand alone has a provider.
         """
         _config, _data, marker = paths
         marker.write_text(f"{RUN_ID}\n")
-        self._record(tmp_path, packages_before=packages_before)
-        self._bin(tmp_path)
-        self._packages(
+        self._record(
             tmp_path,
-            os_,
-            *installed,
-            requires=requires,
+            packages_before=packages_before,
+            planned="".join(f"{line.split()[-1]}\n" for line in installed),
         )
+        self._bin(tmp_path)
+        self._packages(tmp_path, os_, *installed, requires=requires, provides=provides)
 
         result = self._run(tmp_path, "purge_package", os_)
 
         assert (tmp_path / "calls.log").read_text().splitlines() == calls
         assert result.stderr.splitlines() == [
-            f"purge_package: kept {dependency}, which a package the host had still needs"
-            for _dependent, dependency in requires
+            f"purge_package: kept {package}, which a package the host had still needs"
+            for package in kept
         ]
 
     @pytest.mark.parametrize(
@@ -3603,7 +3901,7 @@ class TestRollbackCommands:
                 ["ii  curl curl", "rc  gone gone"],
                 ["dpkg --configure -a --force-confdef --force-confold"],
             ),
-            (OperatingSystem.ROCKY, ["curl.x86_64"], []),
+            (OperatingSystem.ROCKY, ["curl-7.76.1-26.el9.x86_64"], []),
         ],
         ids=["ubuntu", "rocky"],
     )
@@ -3636,7 +3934,10 @@ class TestRollbackCommands:
         ("os_", "installed"),
         [
             (OperatingSystem.UBUNTU, ["ii  curl curl", "ii  dpkg dpkg"]),
-            (OperatingSystem.ROCKY, ["curl.x86_64", "rpm.x86_64"]),
+            (
+                OperatingSystem.ROCKY,
+                ["curl-7.76.1-26.el9.x86_64", "rpm-4.16.1.3-29.el9.x86_64"],
+            ),
         ],
         ids=["ubuntu", "rocky"],
     )
@@ -3660,6 +3961,103 @@ class TestRollbackCommands:
 
         assert not (tmp_path / "calls.log").exists()
         assert "does not describe this host" in result.stderr
+
+    def test_purges_what_an_earlier_purge_left_as_configuration_files(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Purge a planned package dpkg keeps only the configuration files of, unless the host had it so.
+
+        A purge stopped between removing a package and deleting its configuration
+        files leaves it so, for the retry to finish.
+        """
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(
+            tmp_path,
+            packages_before="curl\n",
+            config_files="gone\n",
+            planned="gone\nlogrotate\nzip\n",
+        )
+        self._bin(tmp_path)
+        self._packages(
+            tmp_path,
+            OperatingSystem.UBUNTU,
+            "ii  curl curl",
+            "rc  gone gone",
+            "rc  logrotate logrotate",
+            "pc  zip zip:amd64",
+            "rc  jq jq",
+        )
+
+        self._run(tmp_path, "purge_package")
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == [
+            "dpkg --purge --force-remove-reinstreq logrotate zip:amd64",
+            "dpkg --configure -a --force-confdef --force-confold",
+        ]
+
+    def test_purges_a_version_installed_beside_the_host_s_own(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Purge the kernel version the run installed next to the host's, and keep a package it upgraded.
+
+        Each shares a name and architecture with a package the host had, so only the
+        full version tells them apart.
+        """
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        self._record(
+            tmp_path,
+            packages_before=(
+                "kernel-core-5.14.0-427.13.1.el9_4.x86_64\nopenssl-3.0.7-27.el9.x86_64\n"
+            ),
+            planned="kernel-core-5.14.0-570.12.1.el9_6.x86_64\n",
+        )
+        self._bin(tmp_path)
+        self._packages(
+            tmp_path,
+            OperatingSystem.ROCKY,
+            "kernel-core-5.14.0-427.13.1.el9_4.x86_64",
+            "kernel-core-5.14.0-570.12.1.el9_6.x86_64",
+            "openssl-3.0.7-28.el9.x86_64",
+        )
+
+        self._run(tmp_path, "purge_package", OperatingSystem.ROCKY)
+
+        assert (tmp_path / "calls.log").read_text().splitlines() == [
+            "rpm -e kernel-core-5.14.0-570.12.1.el9_6.x86_64"
+        ]
+
+    @pytest.mark.parametrize(
+        ("os_", "installed"),
+        [
+            (OperatingSystem.UBUNTU, ["ii  dpkg dpkg", "ii  logrotate logrotate"]),
+            (
+                OperatingSystem.ROCKY,
+                ["rpm-4.16.1.3-29.el9.x86_64", "logrotate-3.18.0-8.el9.x86_64"],
+            ),
+        ],
+        ids=["ubuntu", "rocky"],
+    )
+    def test_fails_on_a_record_it_cannot_read(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        os_: OperatingSystem,
+        installed: list[str],
+    ) -> None:
+        """Purge nothing, and fail, when the record of the host's packages cannot be read."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        record = self._record(tmp_path, planned=f"{installed[1].split()[-1]}\n")
+        (record / "packages").unlink()
+        (record / "packages" / "unreadable").mkdir(parents=True)
+        self._bin(tmp_path)
+        self._packages(tmp_path, os_, *installed)
+
+        self._run(tmp_path, "purge_package", os_, succeeds=False)
+
+        assert not (tmp_path / "calls.log").exists()
 
     @pytest.mark.parametrize("verb", ["Remv", "Purg"])
     def test_purges_only_the_psmdb_packages_without_a_record(
