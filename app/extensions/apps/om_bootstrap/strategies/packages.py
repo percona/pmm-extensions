@@ -99,7 +99,7 @@ RUN_RECORD_PATH = "/var/lib/om-bootstrap"
 
 
 class _RecordEntry(StrEnum):
-    """Name the entries of :data:`RUN_RECORD_PATH`; :func:`_record_and_claim` says what each holds."""
+    """Name the entries of :data:`RUN_RECORD_PATH`; :func:`_record_and_claim` says what the others hold."""
 
     CREATED = "created"
     PACKAGES = "packages"
@@ -109,6 +109,8 @@ class _RecordEntry(StrEnum):
     MONGOD_GROUP = "mongod-group"
     DATA_DIRECTORY = "data-directory"
     PARENTS = "parents"
+    #: Written by ``install_package`` once it found the data path empty, before it installs.
+    INSTALL_STARTED = "install-started"
 
 
 #: Prints the current directory's resolved path, then its device and inode, so another
@@ -991,6 +993,20 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
     )
 
 
+def _unempty_data_refusal(step: str, data_path: str) -> str:
+    """Build the line failing ``step`` when ``data_path`` is a directory with anything in it.
+
+    :param step: The step the message names.
+    :param data_path: The data path; a link to a directory counts as that directory.
+    :return: The shell line.
+    """
+    quoted = shlex.quote(data_path)
+    return (
+        f'if [ -d {quoted} ] && [ -n "$(ls -A {quoted})" ]; then '
+        f'echo "{step}: "{quoted}" is not empty" >&2; exit 1; fi'
+    )
+
+
 def _record_path_refusals(spec: BootstrapSpec) -> list[str]:
     """Build the lines failing ``pre_check`` for a data or log path at or below the run's own record.
 
@@ -1345,10 +1361,7 @@ class PackagesInstallStrategy:
                     for path in (CONFIG_PATH, KEY_FILE_PATH)
                 ),
                 *_record_path_refusals(spec),
-                (
-                    f'if [ -d {data_path} ] && [ -n "$(ls -A {data_path})" ]; then '
-                    f'echo "pre_check: "{data_path}" is not empty" >&2; exit 1; fi'
-                ),
+                _unempty_data_refusal(PRE_CHECK, spec.data_path),
                 f"target={data_path}",
                 'while [ ! -d "$target" ]; do target="$(dirname "$target")"; done',
                 'avail=$(df --output=avail -B1 "$target" | tail -1)',
@@ -1420,15 +1433,27 @@ class PackagesInstallStrategy:
 
         ``configure_repository`` has already claimed the host, and a dry run plans the
         install before it starts (see :func:`_record_plan`), so a rollback of a
-        half-finished install still purges what it installed. On Ubuntu, apt downloads
-        into :data:`APT_DOWNLOAD_PATH`, deleted once the install succeeds; a failed
-        attempt leaves it for the retry to reuse and for ``purge_package`` to delete.
+        half-finished install still purges what it installed. The first attempt fails
+        before that when the data directory has anything in it, and otherwise writes
+        ``install-started`` to :data:`RUN_RECORD_PATH`, without which ``remove_data``
+        removes nothing under the run's paths. On Ubuntu, apt downloads into
+        :data:`APT_DOWNLOAD_PATH`, deleted once the install succeeds; a failed attempt
+        leaves it for the retry to reuse and for ``purge_package`` to delete.
 
-        :param spec: The host's bootstrap spec; its OS is read.
+        :param spec: The host's bootstrap spec; its OS and data path are read.
         :return: The step action.
         :raises ValueError: If ``spec.os`` is not a supported :class:`OperatingSystem`.
         """
         pkg_manager = self._require_package_manager(spec.os)
+        started = _record_entry(_RecordEntry.INSTALL_STARTED)
+        start = "\n".join(
+            [
+                f"if [ ! -e {started} ]; then",
+                f"  {_unempty_data_refusal(INSTALL_PACKAGE, spec.data_path)}",
+                f"  : > {started}",
+                "fi",
+            ]
+        )
         if pkg_manager == "apt-get":
             install = (
                 # apt's _apt user downloads into partial, whatever the step's umask.
@@ -1440,7 +1465,7 @@ class PackagesInstallStrategy:
         else:
             install = "dnf install -y percona-server-mongodb"
         return _shell_step(
-            f"{_record_plan(spec.os, 'percona-server-mongodb')}\n{install}",
+            f"{start}\n{_record_plan(spec.os, 'percona-server-mongodb')}\n{install}",
             timeout_s=300,
         )
 
@@ -2175,12 +2200,14 @@ class PackagesInstallStrategy:
         :data:`SERVICE_OUTPUT_DIRS` entry that the run created goes whole, and the log
         file goes when the run created it, each only while the directory it was made in
         is still the one the claim saw and no file system is mounted on it or below it
-        (see :func:`_guarded_removal`). When the run created no directory on the data
-        path, the data directory is emptied, as ``pre_check`` found it, and kept, which
-        an existing mount point needs, when it is still the directory the run claimed,
-        the same resolved path, links followed, device and inode, and no file system is
-        mounted below it. Whatever stays, the step says so on stderr. The marker goes
-        last, so a retried rollback still runs.
+        (see :func:`_guarded_removal`); a directory now at the log path stays. When the
+        run created no directory on the data path, the data directory is emptied, as
+        ``install_package`` found it, and kept, which an existing mount point needs, when
+        it is still the directory the run claimed, the same resolved path, links
+        followed, device and inode, and no file system is mounted below it. Whatever
+        stays, the step says so on stderr. None of this happens unless the record holds
+        ``install-started``, as the run writes nothing under these paths before
+        ``install_package``. The marker goes last, so a retried rollback still runs.
 
         :param spec: The host's bootstrap spec; its OS, data path and log path are read.
         :param run_id: The run the rollback belongs to.
@@ -2192,6 +2219,7 @@ class PackagesInstallStrategy:
         body = "\n".join(
             [
                 _guarded_removal(),
+                f"if [ -e {_record_entry(_RecordEntry.INSTALL_STARTED)} ]; then",
                 _remove_created_directory(
                     spec.data_path,
                     (
@@ -2208,9 +2236,14 @@ class PackagesInstallStrategy:
                 ),
                 _remove_created_directory(
                     posixpath.dirname(spec.log_path),
-                    f"if {_recorded(f'file {spec.log_path}')}; then remove {log}; fi",
+                    (
+                        f"if {_recorded(f'file {spec.log_path}')}; then"
+                        f' if [ -d {log} ]; then echo "remove_data: kept "{log}",'
+                        f' which is now a directory" >&2; else remove {log}; fi; fi'
+                    ),
                 ),
                 _remove_created_directory(_os_path(SERVICE_OUTPUT_DIRS, spec.os), ":"),
+                "fi",
                 f"rm -rf {shlex.quote(RUN_RECORD_PATH)}",
                 f"rm -f {OWNERSHIP_MARKER_PATH}",
             ]

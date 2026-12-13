@@ -393,6 +393,8 @@ class TestBuildStep:
         No rollback step looks for it.
         """
         _scratch_host(tmp_path, monkeypatch)
+        (tmp_path / "record").mkdir()
+        (tmp_path / "record" / "planned").write_text("")
         (tmp_path / "mongod.om-bootstrap").write_text(f"{RUN_ID}\n")
         action = PackagesInstallStrategy().build_step(
             "configure_repository", "node00", _spec(OperatingSystem.UBUNTU)
@@ -405,12 +407,13 @@ class TestBuildStep:
         scratch.mkdir()
 
         result = subprocess.run(
-            [_SH, "-c", _body(action.command)],
+            [_SH, "-euc", _body(action.command)],
             env={"PATH": str(bin_dir), "TMPDIR": str(scratch)},
             check=False,
         )
 
         assert result.returncode == setup_exit
+        assert (tmp_path / "record" / "planned").read_text() == "percona-release\n"
         curl, dpkg = (tmp_path / "calls.log").read_text().splitlines()
         deb = dpkg.removeprefix("dpkg -i ")
         assert Path(deb).parent == scratch
@@ -426,6 +429,8 @@ class TestBuildStep:
         when a signal kills it.
         """
         _scratch_host(tmp_path, monkeypatch)
+        (tmp_path / "record").mkdir()
+        (tmp_path / "record" / "planned").write_text("")
         (tmp_path / "mongod.om-bootstrap").write_text(f"{RUN_ID}\n")
         action = PackagesInstallStrategy().build_step(
             "configure_repository", "node00", _spec(OperatingSystem.UBUNTU)
@@ -438,7 +443,7 @@ class TestBuildStep:
         scratch = tmp_path / "tmp"
         scratch.mkdir()
         step = subprocess.Popen(
-            [_SH, "-c", _body(action.command)],
+            [_SH, "-euc", _body(action.command)],
             env={"PATH": str(bin_dir), "TMPDIR": str(scratch)},
             start_new_session=True,
         )
@@ -799,9 +804,10 @@ class TestBuildStep:
         _scratch_host(tmp_path, monkeypatch)
         (tmp_path / "record").mkdir()
         monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(downloads))
-        action = PackagesInstallStrategy().build_step(
-            "install_package", "node00", _spec(OperatingSystem.UBUNTU)
+        spec = _spec(OperatingSystem.UBUNTU).model_copy(
+            update={"data_path": str(tmp_path / "data")}
         )
+        action = PackagesInstallStrategy().build_step("install_package", "node00", spec)
         bin_dir = _recording_bin(tmp_path, ["apt-get"], real=("mkdir",))
         apt = bin_dir / "apt-get"
         apt.write_text(
@@ -902,7 +908,8 @@ class TestBuildStep:
             "exit 1\n"
         )
         (bin_dir / tool).chmod(0o755)
-        action = PackagesInstallStrategy().build_step(step_name, "node00", _spec(os_))
+        spec = _spec(os_).model_copy(update={"data_path": str(tmp_path / "data")})
+        action = PackagesInstallStrategy().build_step(step_name, "node00", spec)
 
         result = _run_step(action, tmp_path, bin_dir)
 
@@ -912,6 +919,49 @@ class TestBuildStep:
         assert (tmp_path / "calls.log").read_text().splitlines() == [
             call.format(debs=tmp_path / "debs") for call in calls
         ]
+
+    @pytest.mark.parametrize(
+        ("in_data", "earlier", "installs"),
+        [
+            ([], False, True),
+            (["WiredTiger"], False, False),
+            (["WiredTiger"], True, True),
+        ],
+        ids=["empty", "written-to", "retry"],
+    )
+    def test_starts_the_install_only_on_an_empty_data_directory(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        in_data: list[str],
+        *,
+        earlier: bool,
+        installs: bool,
+    ) -> None:
+        """Fail a first attempt, before writing ``install-started``, once the data directory has something in it."""
+        _scratch_host(tmp_path, monkeypatch)
+        record = tmp_path / "record"
+        record.mkdir()
+        (record / "planned").write_text("")
+        if earlier:
+            (record / "install-started").write_text("")
+        data = tmp_path / "data"
+        data.mkdir()
+        for name in in_data:
+            (data / name).write_text("")
+        monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(tmp_path / "debs"))
+        bin_dir = _recording_bin(tmp_path, ["apt-get"], real=("mkdir", "ls"))
+        spec = _spec(OperatingSystem.UBUNTU).model_copy(update={"data_path": str(data)})
+        action = PackagesInstallStrategy().build_step("install_package", "node00", spec)
+
+        result = _run_step(action, tmp_path, bin_dir)
+
+        assert (result.returncode == 0) is installs, result.stderr
+        assert (record / "install-started").exists() is installs
+        assert (tmp_path / "calls.log").exists() is installs
+        assert (
+            f"install_package: {data} is not empty" in result.stderr
+        ) is not installs
 
     @pytest.mark.parametrize(
         "host",
@@ -2909,6 +2959,7 @@ class TestRollbackCommands:
         planned: str = "",
         mongod_group: str = "",
         data_directory: Path | None = None,
+        started: bool = True,
     ) -> Path:
         """Write the record ``configure_repository`` and ``install_package`` leave, as these lines say.
 
@@ -2923,6 +2974,8 @@ class TestRollbackCommands:
         :param data_directory: The data directory the claim saw, recorded by its
             resolved path, device and inode; ``None`` leaves ``data-directory`` out,
             as for a data path the host did not have.
+        :param started: Whether ``install-started`` is there, as ``install_package``
+            leaves it.
         :return: The record directory.
         """
         record = tmp_path / "record"
@@ -2945,6 +2998,8 @@ class TestRollbackCommands:
         (record / "config-files").write_text(config_files)
         (record / "planned").write_text(planned)
         (record / "mongod-group").write_text(mongod_group)
+        if started:
+            (record / "install-started").write_text("")
         if data_directory is not None:
             identity = data_directory.stat()
             (record / "data-directory").write_text(
@@ -3217,7 +3272,9 @@ class TestRollbackCommands:
         )
         (bin_dir / "apt-get").chmod(0o755)
         install = PackagesInstallStrategy().build_step(
-            "install_package", "node00", _spec(OperatingSystem.UBUNTU)
+            "install_package",
+            "node00",
+            _spec(OperatingSystem.UBUNTU).model_copy(update={"data_path": str(data)}),
         )
         assert _run_step(install, tmp_path, bin_dir).returncode == 1
         shutil.rmtree(bin_dir)
@@ -3291,6 +3348,31 @@ class TestRollbackCommands:
         assert list(data.iterdir()) == []
         assert log.exists()
         assert other.exists()
+
+    @pytest.mark.parametrize("started", [True, False], ids=["started", "not-started"])
+    def test_removes_nothing_below_the_run_s_paths_before_the_install_started(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path], *, started: bool
+    ) -> None:
+        """Leave the data, log and service output paths alone when ``install_package`` never started."""
+        _config, data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        log = tmp_path / "log" / "mongod.log"
+        (tmp_path / "service" / "mongod.stdout").write_text("")
+        record = self._record(
+            tmp_path,
+            f"directory {tmp_path / 'service'}",
+            f"file {log}",
+            data_directory=data,
+            started=started,
+        )
+
+        self._run(tmp_path, "remove_data")
+
+        assert bool(list(data.iterdir())) is not started
+        assert log.exists() is not started
+        assert (tmp_path / "service").exists() is not started
+        assert not record.exists()
+        assert not marker.exists()
 
     def test_empties_a_data_directory_reached_through_a_link(
         self, tmp_path: Path, paths: tuple[Path, Path, Path]
@@ -3371,6 +3453,23 @@ class TestRollbackCommands:
         self._run(tmp_path, "remove_data")
 
         assert [path.name for path in (tmp_path / "log").iterdir()] == ["other.log"]
+
+    def test_keeps_a_directory_now_at_the_log_path(
+        self, tmp_path: Path, paths: tuple[Path, Path, Path]
+    ) -> None:
+        """Keep, and name, a directory found where the run created its log file."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        log = tmp_path / "log" / "mongod.log"
+        log.unlink()
+        log.mkdir()
+        (log / "keep").write_text("")
+        self._record(tmp_path, f"file {log}")
+
+        result = self._run(tmp_path, "remove_data")
+
+        assert (log / "keep").exists()
+        assert f"remove_data: kept {log}, which is now a directory" in result.stderr
 
     @pytest.mark.parametrize("os_", SUPPORTED_OSES)
     def test_removes_a_service_output_directory_the_run_created(
