@@ -132,37 +132,6 @@ pipeline {
 			}
 		}
 
-		// TODO: remove once the agent image ships podman and buildah
-		// (percona/pmm build/packer/ansible/agent-aws.yml). Until then this
-		// installs them on each fresh agent, and is a no-op where they exist.
-		stage('Install podman and buildah') {
-			options {
-				timeout(time: 10, unit: 'MINUTES')
-			}
-
-			steps {
-				sh '''
-					set -o errexit
-					set -o pipefail
-
-					if ! command -v podman > /dev/null 2>&1 || ! command -v buildah > /dev/null 2>&1; then
-						sudo dnf install -y podman buildah
-					fi
-
-					# Rootless builds need subordinate UIDs and GIDs for the agent user.
-					user="$(id -un)"
-					if ! grep -q "^${user}:" /etc/subuid || ! grep -q "^${user}:" /etc/subgid; then
-						sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "${user}"
-						podman system migrate
-					fi
-
-					podman --version
-					buildah --version
-					podman info --format 'rootless={{.Host.Security.Rootless}} cgroups={{.Host.CgroupsVersion}}/{{.Host.CgroupManager}} runtime={{.Host.OCIRuntime.Name}} storage={{.Store.GraphDriverName}}'
-				'''
-			}
-		}
-
 		stage('Build base image') {
 			options {
 				timeout(time: 10, unit: 'MINUTES')
