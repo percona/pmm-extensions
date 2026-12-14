@@ -106,9 +106,7 @@ async def download_artifact(token: str) -> FileResponse:
     ``GET`` only, so a ``HEAD`` cannot consume the file.
 
     :param token: A signed token encoding the artifact type, filename, and MD5 digest.
-    :type token: str
     :return: The artifact file as a streaming response.
-    :rtype: FileResponse
     :raises HTTPBadRequestException: If the token is expired, tampered, or references
         an invalid artifact type or a path outside the permitted base directory.
     :raises HTTPNotFoundException: If the resolved file does not exist, or another

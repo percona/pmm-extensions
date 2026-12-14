@@ -32,7 +32,6 @@ from app.tasks.execution_request_secrets import (
     ARGS_LEAF,
     CONFIG_LEAF,
     decrypt_request_leaves,
-    DOWNLOAD_REFERENCE_META_KEYS,
     encrypt_request_leaves,
     ENCRYPTED_LEAVES,
     ENCRYPTED_META_KEYS,
@@ -482,7 +481,8 @@ class TestWithholdDownloadReference:
 
         published = withhold_download_reference(document)
 
-        assert not set(DOWNLOAD_REFERENCE_META_KEYS) & published["meta"].keys()
+        assert "snippet_source" not in published["meta"]
+        assert "md5_checksum" not in published["meta"]
         assert published["meta"]["_snippet_filename"] == "step.sh"
         assert published["meta"]["args"] == EXECUTION_REQUEST_ARGS
         assert published["payload"] == EXECUTION_REQUEST_PAYLOAD
@@ -493,7 +493,7 @@ class TestWithholdDownloadReference:
 
         withhold_download_reference(document)
 
-        assert set(DOWNLOAD_REFERENCE_META_KEYS) <= document["meta"].keys()
+        assert document == self._document()
 
     @pytest.mark.parametrize(
         "document",

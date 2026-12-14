@@ -70,7 +70,6 @@ from app.tasks.execution.executors.nomad.steps import (
 )
 from app.tasks.execution.models import BaseExecutor, TerminalRunHook
 from app.tasks.execution_request_secrets import (
-    DOWNLOAD_REFERENCE_META_KEYS,
     MASKED_ARGS_META_KEY,
     PAYLOAD_LEAF,
     WITHHELD_ARGS_PLACEHOLDER,
@@ -4109,7 +4108,8 @@ class TestExecutionRequestEncryptionOverHTTP:
         body = response.json()
         meta = (body["items"][0] if path else body)["execution_request"]["meta"]
         assert meta["_snippet_filename"] == "step.sh"
-        assert not set(DOWNLOAD_REFERENCE_META_KEYS) & meta.keys()
+        assert "snippet_source" not in meta
+        assert "md5_checksum" not in meta
 
     @pytest.mark.asyncio
     async def test_execute_route_stores_the_submitted_leaves_encrypted(
