@@ -3,7 +3,7 @@
 pipeline {
 	agent {
 		node {
-			label 'stream9'
+			label 'agent-amd64-ondemand'
 		}
 	}
 
@@ -44,6 +44,14 @@ pipeline {
 	stages {
 		stage('Prepare workspace') {
 			steps {
+				script {
+					// Refuse everything that is not a release tag: the picker falls back to
+					// its default when the tag list cannot be loaded, and an empty value
+					// would let the checkout below pick any ref in the repository.
+					if (!((params.releaseTag ?: '') ==~ /^v\d+\.\d+\.\d+[A-Za-z0-9.-]*$/)) {
+						error("releaseTag must be a release tag such as v3.12.0 or v3.12.0rc1, got '${params.releaseTag}'")
+					}
+				}
 				checkout scmGit(
 					branches: [
 						[
@@ -55,7 +63,6 @@ pipeline {
 					],
 					userRemoteConfigs: [
 						[
-							credentialsId: '9024f3ea-4c7e-46a6-acf5-4b2c768f0930',
 							url: 'https://github.com/percona/pmm-extensions.git'
 						]
 					]
@@ -79,7 +86,7 @@ pipeline {
 
 	post {
 		always {
-			cleanWs()
+			deleteDir()
 		}
 	}
 }
