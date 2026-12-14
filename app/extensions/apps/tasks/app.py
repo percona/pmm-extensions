@@ -31,6 +31,7 @@ app = BaseApp(
     display_name="Task Manager",
     uri_path="/tasks",
     css_class="tasks",
+    custom_ui=True,
     nav_order=1,
     react_route="/tasks",
     nav_icon=NavIcon.ASSIGNMENT,
