@@ -579,6 +579,7 @@ env = [
 relative_files = true
 branch = true
 source = ["app"]
+patch = ["subprocess"]
 omit = [
     "__init__.py",
     # Apps the scaffolder tests generate under the real source tree and delete
