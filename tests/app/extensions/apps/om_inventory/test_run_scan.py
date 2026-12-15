@@ -566,6 +566,47 @@ class TestRunScan:
         assert kept["agent.user"] == "pmm-agent"
 
     @pytest.mark.asyncio
+    async def test_folds_in_the_agent_elevation_for_a_fix_elevation_check(
+        self, session: AsyncSession
+    ) -> None:
+        """Carry only the member agent's elevation and username, not its service record.
+
+        A fix-elevation check reads host-wide elevation, so the member's service record
+        is not folded in: a member whose mongod answered still contributes only agent
+        facts.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.FIX_ELEVATION_CHECK,
+                subjects=[_subject("m-1", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={
+                "capability_report": "nnp=0\neuid=1000\nsudo_any=1\nsudo_all=1\n"
+                "user=pmm-agent\n",
+            },
+            records={"svc-m-1": {"database": {"set_name": "rs0", "state": 1}}},
+        )
+        service = SimpleNamespace(name="rs0-svc", port=27017)
+
+        async with _patched(session, {"host-a": result}, service=service) as ingest:
+            await run_scan(run.id)
+
+        kwargs = ingest.await_args.kwargs
+        assert kwargs["profile"] is ScanProfile.FIX_ELEVATION_CHECK
+        probe_facts = kwargs["probe_facts"]
+        assert probe_facts is not None
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["agent.elevation"] == AgentElevation.SUDO_ALL.value
+        assert kept["agent.user"] == "pmm-agent"
+        assert "database.set_name" not in kept
+
+    @pytest.mark.asyncio
     async def test_folds_in_removal_facts_for_an_uninstall_check(
         self, session: AsyncSession
     ) -> None:
