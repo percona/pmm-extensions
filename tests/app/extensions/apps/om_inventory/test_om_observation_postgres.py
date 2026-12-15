@@ -213,6 +213,29 @@ async def test_the_composite_fk_refuses_a_cross_profile_run(
     await observation_session.rollback()
 
 
+async def test_a_release_check_run_and_observation_store(
+    observation_session: AsyncSession,
+) -> None:
+    """Store a release_check run and an observation citing it, which the widened CHECKs admit."""
+    run = await _seed_run(observation_session, ScanProfile.RELEASE_CHECK)
+    applied = await ingest_observation(
+        observation_session,
+        subject_kind=ObservationSubjectKind.MEMBER,
+        subject_key="m1",
+        profile=ScanProfile.RELEASE_CHECK,
+        scan_id=run.id,
+        collected_at=utc_now(),
+        facts={"agent.elevation": "root"},
+        classes={"agent.elevation": FactClass.PUBLIC},
+    )
+    await observation_session.commit()
+    assert applied is True
+
+    stored = await _stored(observation_session, "m1")
+    assert stored.profile is ScanProfile.RELEASE_CHECK
+    assert stored.facts == {"agent.elevation": "root"}
+
+
 async def test_ingest_collected_parses_and_stores_scan_output(
     observation_session: AsyncSession,
 ) -> None:

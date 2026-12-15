@@ -200,7 +200,7 @@ class ScanProfile(StrEnum):
     document each subject's facts land in, so one subject's facts under different
     profiles never overwrite each other. ``MONITORED`` is the estate sweep, which
     writes :class:`OmHost`/:class:`OmService` and never an observation; the other
-    four write :class:`OmObservation`.
+    five write :class:`OmObservation`.
     """
 
     MONITORED = "monitored"
@@ -208,6 +208,7 @@ class ScanProfile(StrEnum):
     MANAGED = "managed"
     INSTALL_CHECK = "install_check"
     UNINSTALL_CHECK = "uninstall_check"
+    RELEASE_CHECK = "release_check"
 
     @classmethod
     def observation_profiles(cls) -> frozenset[ScanProfile]:
