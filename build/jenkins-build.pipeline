@@ -124,8 +124,6 @@ pipeline {
 						echo "Using custom image tag: ${customTag}"
 					}
 
-					// Only a stable release tag publishes to percona. Release candidates,
-					// custom tags and untagged commits go to perconalab, as PMM's own images do.
 					env.DOCKER_HUB_ORG = stableRelease ? 'percona' : 'perconalab'
 					env.DOCKER_HUB_CREDENTIALS_ID = stableRelease ? 'PMM_EXTENSIONS_DOCKER_HUB_WRITE_TOKEN' : 'PMM_EXTENSIONS_PERCONALAB_DOCKER_HUB_WRITE_TOKEN'
 				}
