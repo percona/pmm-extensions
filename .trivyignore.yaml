@@ -80,6 +80,38 @@ vulnerabilities:
       upstream fix (fixed in SQLite 3.54.0). Remove when Debian ships one, or if
       PMM Extensions starts applying SQLite changesets.
     expired_at: 2027-02-19
+  - id: CVE-2026-119586
+    purls:
+      - pkg:deb/debian/libsqlite3-0
+    statement: >-
+      libsqlite3-0. Command injection in the sqlite3 command-line shell's
+      .recover command, CVSS 7.8 AV:L/AC:L/PR:N/UI:R: the shell emits
+      dot-commands planted in a crafted database's sqlite_schema verbatim, and
+      they run when that output is piped back into sqlite3. The defect is in
+      the shell, not in the library API: the slim base image ships no sqlite3
+      CLI (absent from the published 3.12.0 image), CPython's sqlite3 module
+      binds no recovery API, and nothing in the tree runs .recover. Trivy
+      reports it against libsqlite3-0 because Debian builds both from the
+      sqlite3 source package. No upstream fix. Remove when Debian ships one, or
+      if the image ever installs the sqlite3 CLI.
+    expired_at: 2027-02-19
+
+  # --- dpkg ---------------------------------------------------------------------
+  - id: CVE-2026-91094
+    purls:
+      - pkg:deb/debian/dpkg
+    statement: >-
+      dpkg. Directory traversal when unpacking a 3.0 (quilt) source package,
+      CVSS 7.1 AV:L/AC:L/PR:N/UI:R: symlinks in a crafted packaging tarball's
+      .pc directory let the backup-restore step modify or remove the files they
+      point to. Only dpkg-source unpacks source packages, and it ships in
+      dpkg-dev, which the image does not install (dpkg-source is absent from
+      the published 3.12.0 image). dpkg itself installs binary packages at
+      image build only, and the image runs as the unprivileged extensions
+      user. No upstream fix; dpkg is Debian's essential package manager and
+      cannot be removed. Remove when Debian ships one, or if the image ever
+      installs dpkg-dev.
+    expired_at: 2027-02-19
 
   # --- ncurses (libtinfo6) ----------------------------------------------------
   - id: CVE-2025-69720
