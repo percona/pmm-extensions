@@ -2102,7 +2102,7 @@ export interface paths {
      *     :param body: ``params`` this step needs — see :class:`DispatchStepRequest`.
      *     :raises HTTPNotFoundException: When there is no such run, host, or finalize step.
      *     :raises HTTPConflictException: When the step is running, succeeded, or
-     *         skipped.
+     *         skipped, or the run was created with a data or log path new runs reject.
      *     :return: The run, with the dispatched finalize step now ``running``.
      */
     post: operations['om_bootstrap_dispatch_finalize_step_api_apps_om_bootstrap_runs__run_id__hosts__host__finalize__step_name__dispatch_post'];
@@ -2150,7 +2150,7 @@ export interface paths {
      *     :param tasks_client: See :func:`dispatch_run_step`.
      *     :raises HTTPNotFoundException: When there is no such run, host, or rollback step.
      *     :raises HTTPConflictException: When the step is running, succeeded, or
-     *         skipped.
+     *         skipped, or the run was created with a data or log path new runs reject.
      *     :return: The run, with the dispatched rollback step now ``running``, or
      *         ``skipped``.
      */
@@ -2194,7 +2194,7 @@ export interface paths {
      *     :param body: ``params`` this step needs — see :class:`DispatchStepRequest`.
      *     :raises HTTPNotFoundException: When there is no such run, host, or step.
      *     :raises HTTPConflictException: When the step is running, succeeded, or
-     *         skipped.
+     *         skipped, or the run was created with a data or log path new runs reject.
      *     :return: The run, with the dispatched step now ``running``.
      */
     post: operations['om_bootstrap_dispatch_run_step_api_apps_om_bootstrap_runs__run_id__hosts__host__steps__step_name__dispatch_post'];
@@ -2236,7 +2236,7 @@ export interface paths {
      *     :raises HTTPNotFoundException: When there is no such run, run-level step, or
      *         the run has no hosts to target.
      *     :raises HTTPConflictException: When the step is running, succeeded, or
-     *         skipped.
+     *         skipped, or the run was created with a data or log path new runs reject.
      *     :return: The run, with the dispatched run-level step now ``running``.
      */
     post: operations['om_bootstrap_dispatch_run_run_step_api_apps_om_bootstrap_runs__run_id__run_steps__step_name__dispatch_post'];
@@ -11022,12 +11022,13 @@ export interface components {
      *         as ``major.minor`` or ``major.minor.patch`` (e.g. ``"8.0"``, ``"8.0.4"``).
      *     :param replica_set_name: The replica set every host joins: 1-64 letters,
      *         digits, ``_`` or ``-``.
-     *     :param data_path: Where mongod stores its data on every host. Defaults to
+     *     :param data_path: Where mongod stores its data on every host: an absolute
+     *         path of at least two segments, none of them ``.`` or ``..``. Defaults to
      *         the same value the column behind it carries
      *         (``migrations/versions/..._add_run_config_fields.py``), so a caller
      *         that omits it gets the path the fixed-path contract used.
-     *     :param log_path: Where mongod writes its log file on every host. Same
-     *         default story as ``data_path``.
+     *     :param log_path: Where mongod writes its log file on every host. Same shape
+     *         and default story as ``data_path``.
      *     :param port: The port mongod listens on, on every host. Same default
      *         story as ``data_path``.
      *     :param bind_ip: The interface(s) mongod listens on, on every host.

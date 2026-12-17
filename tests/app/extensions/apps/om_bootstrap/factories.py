@@ -13,9 +13,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Define the DB-model factories for the Operations Bootstrap app's tests."""
+"""Define the model factories for the Operations Bootstrap app's tests."""
 
 from polyfactory import Use
+from polyfactory.factories.pydantic_factory import ModelFactory
 from polyfactory.factories.sqlalchemy_factory import SQLAlchemyFactory
 
 from app.core.utils.date_time import utc_now
@@ -24,6 +25,15 @@ from app.extensions.apps.om_bootstrap.models import (
     BootstrapRunStatus,
     InstallMethod,
     OperatingSystem,
+)
+from app.extensions.apps.om_bootstrap.strategy import (
+    BootstrapSpec,
+)
+from app.extensions.apps.om_bootstrap.strategy import (
+    InstallMethod as StrategyInstallMethod,
+)
+from app.extensions.apps.om_bootstrap.strategy import (
+    OperatingSystem as StrategyOperatingSystem,
 )
 
 
@@ -54,3 +64,25 @@ class BootstrapRunFactory(SQLAlchemyFactory[BootstrapRun]):
     bind_ip = "127.0.0.1"
     member_configs = Use(dict)
     cancel_requested = False
+
+
+class BootstrapSpecFactory(ModelFactory[BootstrapSpec]):
+    """Define factory for BootstrapSpec instances.
+
+    Pinned to a one-host packages install on Ubuntu with the run defaults
+    :class:`BootstrapRunFactory` uses, and no run id, member settings or
+    administrator, so a test only spells out the fields it is about.
+    """
+
+    install_method = StrategyInstallMethod.PACKAGES
+    os = StrategyOperatingSystem.UBUNTU
+    mongodb_version = "8.0"
+    replica_set_name = "rs-test"
+    run_id = None
+    data_path = "/var/lib/mongo"
+    log_path = "/var/log/mongodb/mongod.log"
+    port = 27017
+    bind_ip = "127.0.0.1"
+    member_configs = Use(dict)
+    create_admin_user = False
+    hosts = Use(lambda: ["node00"])
