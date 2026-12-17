@@ -274,18 +274,34 @@ default:
     # makes var/ writable for the bundles a diagnostics send stages.
     ATW:
       bundle_dir: var/atw-bundles
+    # ENABLED sets an app's first state: the startup seed writes it for an entry
+    # with no app-state row yet, and never changes a row that exists. So a new
+    # entry takes that state in every PMM on the first start of the image that
+    # ships it. Add a new entry with ENABLED: false unless it is meant to start
+    # enabled in every PMM -- headless apps (no menu entry; sidebar=False in
+    # their app definition) that pmm-managed calls from the first start
+    # included, which is why om_inventory and om_bootstrap are ENABLED: true on
+    # purpose. Every entry the startup seed
+    # initializes states ENABLED explicitly; inventory is protected, always on
+    # and never seeded, so it carries none. The apps that start enabled are
+    # pinned by IMAGE_APPS_STARTING_ENABLED in
+    # tests/sidecar/test_embedded_settings.py: starting another app enabled
+    # means adding its key there too.
     APPS:
       - MODULE_NAME: inventory
         # PMM owns the embedded inventory UI; this app is API-only here.
         SIDEBAR: false
       - MODULE_NAME: atw
+        ENABLED: true
       - MODULE_NAME: mysql_backups
+        ENABLED: true
       # OM's on-host half. It sweeps the MongoDB estate over Nomad for the facts
       # no metric carries and serves them at /api/apps/om_inventory/services,
       # which pmm-managed pulls. The topology and health half is in pmm-managed,
       # so a PMM that ships this app also needs a build carrying
       # managed/services/om.
       - MODULE_NAME: om_inventory
+        ENABLED: true
       # OM's bootstrap half: drives MongoDB replica-set bootstrap runs
       # dispatched from the PMM Hosts page. Ships in the same
       # image as om_inventory since both are OM apps; without this entry the
@@ -293,6 +309,7 @@ default:
       # om_bootstrap package and pmm-managed's bootstrap dispatch 404s -
       # confirmed against a built image with this entry missing.
       - MODULE_NAME: om_bootstrap
+        ENABLED: true
     SYNCERS:
       - SYNCER: PMMSyncer
         STALE_RUN_AFTER: 3600  # Seconds an idle in-progress run may sit before it is reclaimed; must exceed the longest expected sync

@@ -51,6 +51,7 @@ from app.extensions.config import (
     SyncOptions,
     validate_scheduled_syncers,
 )
+from app.extensions.deps import PROTECTED_APP_KEYS
 from app.extensions.routes.artifacts import collect_base_dirs
 from app.extensions.snippets.constants import ARTIFACT_TYPE_SNIPPET
 from app.extensions.sync.syncers.pmm import PMMSyncer
@@ -122,6 +123,18 @@ assertions would still accept -- fails here instead.
 
 #: The inventory-sync cadence the baked profile provisions.
 EMBEDDED_INVENTORY_SYNC_MINUTES = 15
+
+IMAGE_APPS_STARTING_ENABLED = frozenset(
+    {"atw", "mysql_backups", "om_inventory", "om_bootstrap"}
+)
+"""Keys of the apps the image's startup seed initializes as ``ENABLED``.
+
+The seed writes a state row only for an app that has none, so this is each
+app's first state. Starting a new app enabled in the image is a deliberate
+choice: it runs in every PMM from the first start of the image that ships it,
+and a menu-eligible one appears in every PMM's Apps menu. Adding a key here is
+that choice, made visibly in review.
+"""
 
 UNCOMPARABLE_FIELDS = frozenset({"FASTAPI_ENV"})
 """Fields a dump comparison cannot use.
@@ -583,6 +596,53 @@ def test_inventory_activates_without_a_sidebar_entry():
     registry = build_app_registry(ExtensionsSettings().APPS)
 
     assert registry.get("inventory").sidebar is False
+
+
+@pytest.mark.usefixtures("embedded_profile_cwd")
+def test_only_the_pinned_apps_start_enabled_in_the_image():
+    """Assert the apps the seed initializes as ``ENABLED`` are the pinned set.
+
+    Mirrors ``init_extensions_db``'s own filter over the bound registry, so the
+    comparison is by bound key and moves with ``PROTECTED_APP_KEYS``.
+    """
+    registry = build_app_registry(ExtensionsSettings().APPS)
+
+    starting_enabled = {
+        app.key
+        for app in registry
+        if app.key not in PROTECTED_APP_KEYS and app.parent_key is None and app.enabled
+    }
+
+    assert starting_enabled == IMAGE_APPS_STARTING_ENABLED, (
+        "Starting a new app enabled in the image is a deliberate choice: it runs"
+        " in every PMM from the first start of the image that ships it, since the"
+        " seed writes its first state there. Give a new sidecar/settings.yaml"
+        " entry ENABLED: false, or add its key to IMAGE_APPS_STARTING_ENABLED in"
+        " tests/sidecar/test_embedded_settings.py."
+    )
+
+
+@pytest.mark.usefixtures("embedded_profile_cwd")
+def test_every_seeded_app_states_enabled_explicitly():
+    """Assert each profile entry the seed initializes sets ``ENABLED`` itself.
+
+    A resolved ``enabled`` cannot tell a missing key from ``ENABLED: true``, so
+    this reads the raw entries' ``model_fields_set``. Each entry binds exactly
+    one top-level app, in order, which pairs an entry with its bound key.
+    """
+    entries = ExtensionsSettings().APPS
+    top_level = [app for app in build_app_registry(entries) if app.parent_key is None]
+
+    implicit = [
+        app.key
+        for entry, app in zip(entries, top_level, strict=True)
+        if app.key not in PROTECTED_APP_KEYS and "enabled" not in entry.model_fields_set
+    ]
+
+    assert implicit == [], (
+        "Every sidecar/settings.yaml APPS entry the startup seed initializes must"
+        f" state ENABLED: true or ENABLED: false; missing on {implicit}."
+    )
 
 
 def test_profile_declares_the_system_facts_syncer(
