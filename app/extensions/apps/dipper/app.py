@@ -36,6 +36,7 @@ app = BaseApp(
     display_name="Dipper Data Collection",
     uri_path="/dipper",
     css_class="dipper",
+    custom_ui=True,
     group="diagnostics",
     nav_order=12,
     react_route="/dipper",

@@ -82,6 +82,7 @@ app = BaseApp(
     display_name="Health & Security Report",
     uri_path="/report",
     css_class="report",
+    custom_ui=True,
     group="diagnostics",
     nav_order=13,
     react_route="/reports",

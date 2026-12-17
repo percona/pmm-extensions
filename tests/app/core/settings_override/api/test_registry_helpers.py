@@ -15,23 +15,26 @@
 
 """Unit tests for the field-introspection and override-provenance helpers in ``registry.py`` and the response builder ``_settings_response_from_field`` in ``api.routes``."""
 
+import re
 from datetime import datetime, timedelta
 from typing import Annotated, ClassVar
 
 import pytest
-from annotated_types import Gt, Le
+from annotated_types import Ge, Gt, Interval, Le, Lt, MultipleOf
 from pydantic import (
     BaseModel,
     Field,
     PositiveInt,
     SecretStr,
     Strict,
+    StringConstraints,
     TypeAdapter,
     ValidationError,
 )
 
 from app.core.celery.config import CeleryOptions
 from app.core.config import BaseYamlSettings, PMMSettings, Settings
+from app.core.settings_override.api.models import SettingConstraints
 from app.core.settings_override.api.routes import (
     _remote_wiring,
     _settings_response_from_field,
@@ -63,7 +66,7 @@ from app.core.settings_override.resolution import (
     SettingProvenance,
 )
 from app.core.utils.date_time import utc_now
-from app.core.utils.fields import CredentialHttpUrl, StrHttpUrl
+from app.core.utils.fields import CredentialHttpUrl, StrHttpUrl, TimedeltaSeconds
 from app.extensions.config import DeliveryPlanInputs, ExtensionsSettings
 from app.tasks.config import TasksSettings
 from app.tasks.execution.executors.nomad.models import NomadExecutor
@@ -848,3 +851,69 @@ def test_override_provenance_normalizes_a_naive_stamp() -> None:
 def test_override_provenance_is_empty_without_rows() -> None:
     """Return an empty mapping when the class has no active override rows."""
     assert override_provenance_for_rows(ExtensionsSettings, []) == {}
+
+
+class _BoundedSettings(BaseYamlSettings):
+    """Declare a bound in each spelling a field may use."""
+
+    SETTINGS_PREFIXES: ClassVar[list[str]] = ["BOUNDED"]
+    PAIR: Annotated[int, Ge(2), Le(30)] = hot_field(8)
+    INTERVAL: Annotated[int, Interval(ge=1, le=8)] = hot_field(4)
+    FIELD: Annotated[int, Field(ge=1, le=8)] = hot_field(4)
+    SECONDS: Annotated[TimedeltaSeconds, Le(timedelta(hours=1))] = hot_field(
+        timedelta(minutes=5)
+    )
+    OPTIONAL: Annotated[int, Ge(1), Le(8)] | None = hot_field(None)
+    POSITIVE: PositiveInt = hot_field(3)
+    OPEN_RANGE: Annotated[int, Gt(0), Lt(10)] = hot_field(3)
+    STEP: Annotated[int, MultipleOf(5)] = hot_field(10)
+    POSITIVE_SECONDS: Annotated[TimedeltaSeconds, Gt(timedelta(0))] = hot_field(
+        timedelta(minutes=5)
+    )
+    NAME: Annotated[
+        str, StringConstraints(min_length=1, max_length=64, pattern=r"^[a-z]+$")
+    ] = hot_field("abc")
+    COMPILED: Annotated[str, StringConstraints(pattern=re.compile(r"^[a-z]+$"))] = (
+        hot_field("abc")
+    )
+    UNBOUNDED: int = hot_field(3)
+
+
+@pytest.mark.parametrize(
+    ("key", "constraints"),
+    [
+        ("PAIR", SettingConstraints(ge=2, le=30)),
+        ("INTERVAL", SettingConstraints(ge=1, le=8)),
+        ("FIELD", SettingConstraints(ge=1, le=8)),
+        ("SECONDS", SettingConstraints(le=3600)),
+        ("OPTIONAL", SettingConstraints(ge=1, le=8)),
+        ("POSITIVE", SettingConstraints(gt=0)),
+        ("OPEN_RANGE", SettingConstraints(gt=0, lt=10)),
+        ("STEP", SettingConstraints(multiple_of=5)),
+        ("POSITIVE_SECONDS", SettingConstraints(gt=0)),
+        (
+            "NAME",
+            SettingConstraints(min_length=1, max_length=64, pattern=r"^[a-z]+$"),
+        ),
+        ("COMPILED", SettingConstraints(pattern=r"^[a-z]+$")),
+        ("UNBOUNDED", None),
+    ],
+)
+def test_settings_response_reports_constraints(
+    key: str, constraints: SettingConstraints | None
+) -> None:
+    """Report each declared constraint, bounds dumped the way the field's value is.
+
+    :param key: The field under test.
+    :param constraints: The constraints expected for it, ``None`` for none.
+    """
+    meta = next(m for m in iter_class_fields(_BoundedSettings) if m.key == key)
+    response = _settings_response_from_field(
+        setting_class=_BoundedSettings.__name__,
+        settings_cls=_BoundedSettings,
+        proxy=OverridableSettingsProxy(_BoundedSettings),
+        field_meta=meta,
+        provenance=None,
+    )
+
+    assert response.constraints == constraints

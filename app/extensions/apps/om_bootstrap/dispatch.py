@@ -36,7 +36,8 @@ and step, so this module is the first to actually generate the file it serves,
 which is the reason it needs a scratch directory (:func:`step_scripts_dir`) at
 all. A script can carry a per-dispatch secret (a keyFile, a monitoring-user
 password), so the directory is ``0700`` and every script ``0600``, and a script
-is removed as soon as nothing will download it again: when its dispatch fails,
+is removed as soon as nothing will download it again: once the node has
+downloaded it (the type is single-use, see ``app.py``), when its dispatch fails,
 when reconciliation sees it finish, and when the run itself is finished
 (:func:`cleanup_run_scripts`).
 

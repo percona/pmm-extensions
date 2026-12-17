@@ -104,8 +104,8 @@ export interface paths {
      *     :raises HTTPBadGatewayException: For a remote class, when the owning
      *         sub-app returns a server error (status >= 500) or is unreachable.
      *     :raises HTTPServiceUnavailableException: If the batch names a cross-field
-     *         rule's field and a concurrent change to the class holds its lock too
-     *         long; no rows are written.
+     *         rule's field or a nested parent, and a concurrent change to the class
+     *         holds its lock too long; no rows are written.
      *     :raises IntegrityError: When the replay of a batch that lost the
      *         unique-index race conflicts again, which leaves nothing written.
      */
@@ -173,8 +173,8 @@ export interface paths {
      *         ``NESTED_ONLY`` parent (the whole parent cannot be overridden;
      *         target an individual ``parent__leaf`` instead).
      *     :raises HTTPServiceUnavailableException: If ``key`` names a cross-field
-     *         rule's field and a concurrent change to the class holds its lock too
-     *         long; nothing is deleted.
+     *         rule's field or a nested parent, and a concurrent change to the class
+     *         holds its lock too long; nothing is deleted.
      *     :raises HTTPBadGatewayException: For a remote class, when the owning
      *         sub-app returns a server error (status >= 500) or is unreachable.
      */
@@ -1283,6 +1283,44 @@ export interface components {
       settings: components['schemas']['SettingResponse'][];
     };
     /**
+     * SettingConstraints
+     * @description Represent the constraints a setting's field declares.
+     *
+     *     Numeric bounds are dumped like the field's value, so a ``TimedeltaSeconds``
+     *     field reports them in seconds.
+     *
+     *     :param ge: The inclusive lower bound, or ``None`` when there is none.
+     *     :param gt: The exclusive lower bound, or ``None`` when there is none.
+     *     :param le: The inclusive upper bound, or ``None`` when there is none.
+     *     :param lt: The exclusive upper bound, or ``None`` when there is none.
+     *     :param multiple_of: The step the value must be a multiple of, or ``None``
+     *         when there is none.
+     *     :param min_length: The minimum length of a string or collection, or ``None``
+     *         when there is none.
+     *     :param max_length: The maximum length of a string or collection, or ``None``
+     *         when there is none.
+     *     :param pattern: The regular expression a string must match, or ``None``
+     *         when there is none.
+     */
+    SettingConstraints: {
+      /** Ge */
+      ge?: unknown;
+      /** Gt */
+      gt?: unknown;
+      /** Le */
+      le?: unknown;
+      /** Lt */
+      lt?: unknown;
+      /** Max Length */
+      max_length?: number | null;
+      /** Min Length */
+      min_length?: number | null;
+      /** Multiple Of */
+      multiple_of?: unknown;
+      /** Pattern */
+      pattern?: string | null;
+    };
+    /**
      * SettingOption
      * @description Represent one selectable member for an enum-typed setting.
      *
@@ -1341,6 +1379,9 @@ export interface components {
      *         PATCH/DELETE server-side; the runtime gate is the real enforcement.
      *     :param options: Selectable enum members for dropdown UIs, or ``None`` when
      *         the field is not an ``Enum`` annotation. Aliased members are excluded.
+     *     :param constraints: The constraints the field declares (inclusive and
+     *         exclusive numeric bounds, ``multiple_of``, string length bounds and
+     *         ``pattern``), or ``None`` when it declares none of them.
      *     :param updated_at: When the override applying to this key was last saved,
      *         falling back to the row's creation time for a row written before the
      *         stamp was recorded. ``None`` when ``has_override`` is ``False``.
@@ -1365,6 +1406,7 @@ export interface components {
      *         successful refresh.
      */
     SettingResponse: {
+      constraints?: components['schemas']['SettingConstraints'] | null;
       /** Default Value */
       default_value: unknown;
       /** Description */

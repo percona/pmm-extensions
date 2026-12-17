@@ -18,6 +18,7 @@
 __all__ = [
     "SettingClassAppMetadata",
     "SettingClassGroup",
+    "SettingConstraints",
     "SettingOption",
     "SettingResponse",
     "SettingsListResponse",
@@ -42,6 +43,36 @@ class SettingOption(BaseModel):
 
     label: str
     value: JsonValue
+
+
+class SettingConstraints(BaseModel):
+    """Represent the constraints a setting's field declares.
+
+    Numeric bounds are dumped like the field's value, so a ``TimedeltaSeconds``
+    field reports them in seconds.
+
+    :param ge: The inclusive lower bound, or ``None`` when there is none.
+    :param gt: The exclusive lower bound, or ``None`` when there is none.
+    :param le: The inclusive upper bound, or ``None`` when there is none.
+    :param lt: The exclusive upper bound, or ``None`` when there is none.
+    :param multiple_of: The step the value must be a multiple of, or ``None``
+        when there is none.
+    :param min_length: The minimum length of a string or collection, or ``None``
+        when there is none.
+    :param max_length: The maximum length of a string or collection, or ``None``
+        when there is none.
+    :param pattern: The regular expression a string must match, or ``None``
+        when there is none.
+    """
+
+    ge: Any = None
+    gt: Any = None
+    le: Any = None
+    lt: Any = None
+    multiple_of: Any = None
+    min_length: int | None = None
+    max_length: int | None = None
+    pattern: str | None = None
 
 
 class SettingResponse(BaseModel):
@@ -89,6 +120,9 @@ class SettingResponse(BaseModel):
         PATCH/DELETE server-side; the runtime gate is the real enforcement.
     :param options: Selectable enum members for dropdown UIs, or ``None`` when
         the field is not an ``Enum`` annotation. Aliased members are excluded.
+    :param constraints: The constraints the field declares (inclusive and
+        exclusive numeric bounds, ``multiple_of``, string length bounds and
+        ``pattern``), or ``None`` when it declares none of them.
     :param updated_at: When the override applying to this key was last saved,
         falling back to the row's creation time for a row written before the
         stamp was recorded. ``None`` when ``has_override`` is ``False``.
@@ -129,6 +163,7 @@ class SettingResponse(BaseModel):
     is_advanced: bool = False
     is_applicable: bool = True
     options: list[SettingOption] | None = None
+    constraints: SettingConstraints | None = None
     updated_at: UTCDatetime | None = None
     updated_by: str | None = None
     override_ignored_reason: str | None = None

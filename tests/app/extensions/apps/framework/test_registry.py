@@ -16,8 +16,10 @@
 """Tests for the ``AppRegistry`` and its builders in ``registry.py``."""
 
 import importlib
+import re
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -94,11 +96,44 @@ def _force_legacy_synthesis(mocker: MockerFixture) -> None:
     )
 
 
+def test_frontend_custom_apps_have_custom_ui() -> None:
+    """Keep frontend custom entries aligned with their effective backend keys."""
+    registry_path = (
+        Path(__file__).resolve().parents[5]
+        / "frontend/packages/shell/src/appRegistry.tsx"
+    )
+    source = registry_path.read_text(encoding="utf-8")
+    match = re.search(
+        r"^export const CUSTOM_APP_REGISTRY\b[^\n]*\{\n(.*?)^\};",
+        source,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, "CUSTOM_APP_REGISTRY not found"
+    keys: list[str] = []
+    for line in match.group(1).splitlines():
+        entry = re.fullmatch(
+            r"\s*([a-zA-Z_$][\w$]*):\s*customEntry\(['\"]([^'\"]+)['\"],.*\),\s*",
+            line,
+        )
+        assert entry is not None, f"Unrecognized custom registry entry: {line}"
+        key, app_key = entry.groups()
+        assert key == app_key
+        keys.append(key)
+    assert keys, "CUSTOM_APP_REGISTRY has no entries"
+
+    registry = build_app_registry([App(module_name=key) for key in keys])
+    for key in keys:
+        app = registry.get(key)
+        assert app is not None, f"No backend app with key {key!r}"
+        assert app.custom_ui is True, f"Backend app {key!r} lacks custom_ui"
+
+
 class TestLegacyWrapping:
     """Tests for synthesizing a ``BaseApp`` from a legacy ``App``."""
 
-    def test_legacy_plugin_wrapped_with_metadata(self) -> None:
+    def test_legacy_plugin_wrapped_with_metadata(self, mocker: MockerFixture) -> None:
         """A plugin with no ``app`` export is wrapped from its settings entry."""
+        _force_legacy_synthesis(mocker)
         registry = build_app_registry([App(name="Snippets", module_name="snippets")])
         app = registry.get("snippets")
         assert app is not None
