@@ -41,7 +41,7 @@ from app.extensions.apps.backup_mongo.deps import (
     build_backup_mongo_api_task_response,
     get_backups_task,
 )
-from app.extensions.apps.backup_mongo.models import (
+from app.extensions.apps.backup_mongo.forms import (
     BackupTaskResponse,
     BackupType,
     OWNER,

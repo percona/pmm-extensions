@@ -707,7 +707,7 @@ class TestNamespacedOpenapi:
         )
         mongo = create_model(
             "BackupTaskResponse",
-            __module__="app.extensions.apps.backup_mongo.models",
+            __module__="app.extensions.apps.backup_mongo.forms",
             id=(str, ...),
         )
         solo = create_model(

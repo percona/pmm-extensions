@@ -1,0 +1,242 @@
+""" PBM PITR Setting Payload """
+
+from __future__ import annotations
+
+import subprocess
+import os
+import sys
+import time
+import yaml
+
+
+# --- BEGIN GENERATED PBM CREDS PREAMBLE ---
+def _creds_path(config_source: str) -> str:
+    """Resolve the MongoDB URI credentials path from ``NOMAD_META_CONFIG``.
+
+    :param config_source: The config surface named in the error message, either
+        ``"backup"`` or ``"restore"``.
+    :return: The credentials-file path (from the config or the ``$HOME`` fallback).
+    """
+    config_yaml = os.environ.get("NOMAD_META_CONFIG")
+    if config_yaml:
+        try:
+            config = yaml.safe_load(config_yaml)
+            if isinstance(config, dict):
+                path = config.get("credentials_path")
+                if path:
+                    return path
+        except yaml.YAMLError as err:
+            print(
+                f"Failed to parse NOMAD_META_CONFIG as YAML: {err}. Falling back to HOME-based credentials path.",
+                file=sys.stderr,
+            )
+    envhome = os.environ.get("HOME")
+    if not envhome:
+        print(
+            f"PBM credentials path not set (credentials_path in {config_source} config) and HOME is unset",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return f"{envhome}/.mongodb_uri"
+
+
+def _creds_path_from_config(config: object, config_source: str = "restore") -> str:
+    """Resolve the MongoDB URI credentials path from an already-parsed config dict.
+
+    :param config: The parsed restore/backup config value. Anything other than a
+        ``dict`` (``None``, a bare scalar, a list, ...) is treated as missing config,
+        since ``yaml.safe_load`` can legally return a truthy non-dict.
+    :param config_source: The config surface named in the error message, either
+        ``"backup"`` or ``"restore"``.
+    :return: The credentials-file path (from the config or the ``$HOME`` fallback).
+    """
+    if isinstance(config, dict):
+        path = config.get("credentials_path")
+        if isinstance(path, str) and path:
+            return path
+    envhome = os.environ.get("HOME")
+    if not envhome:
+        print(
+            f"PBM credentials path not set (credentials_path in {config_source} config) and HOME is unset",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return f"{envhome}/.mongodb_uri"
+
+
+def pbm_creds(creds_path: str) -> str:
+    """Read the MongoDB URI from ``creds_path``, exiting 1 on any read failure.
+
+    :param creds_path: The resolved credentials-file path to read.
+    :return: The stripped MongoDB URI read from the file.
+    """
+    try:
+        with open(creds_path, encoding="utf-8") as fpt:
+            return fpt.read().strip()
+    except FileNotFoundError as err:
+        print(f"Credentials file not found: {creds_path}: {err}", file=sys.stderr)
+        sys.exit(1)
+    except PermissionError as err:
+        print(
+            f"Permission denied reading credentials file {creds_path}: {err}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except OSError as err:
+        print(f"Error reading credentials file {creds_path}: {err}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as err:
+        print(f"Error reading credentials file {creds_path}: {err}", file=sys.stderr)
+        sys.exit(1)
+# --- END GENERATED PBM CREDS PREAMBLE ---
+
+
+_PBM_PITR_COMPRESSIONS = frozenset(
+    {"gzip", "snappy", "lz4", "s2", "pgzip", "zstd", "none"}
+)
+
+
+def _load_pitr_setting() -> dict:
+    """Return the ``pitr`` mapping from ``NOMAD_META_CONFIG``, exiting 1 when absent.
+
+    :return: The cluster-level PITR setting to apply.
+    """
+    config_yaml = os.environ.get("NOMAD_META_CONFIG")
+    if not config_yaml:
+        print("NOMAD_META_CONFIG is not set; no PITR setting to apply.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        config = yaml.safe_load(config_yaml)
+    except yaml.YAMLError as err:
+        print(f"Failed to parse NOMAD_META_CONFIG as YAML: {err}", file=sys.stderr)
+        sys.exit(1)
+    pitr = config.get("pitr") if isinstance(config, dict) else None
+    if not isinstance(pitr, dict) or not isinstance(pitr.get("enabled"), bool):
+        print("The task config carries no valid pitr setting to apply.", file=sys.stderr)
+        sys.exit(1)
+    return pitr
+
+
+def _pitr_set_args(pitr: dict) -> list[str]:
+    """Build the ``pbm config --set`` arguments for the ``pitr.*`` keys only.
+
+    Only the keys the setting carries are set, so storage, backup and restore
+    options in the cluster's PBM config are left as they are.
+
+    :param pitr: The PITR setting (``enabled``, optional ``oplogSpanMin`` and
+        ``compression``).
+    :return: The ``--set`` arguments.
+    """
+    enabled = "true" if pitr["enabled"] else "false"
+    args = ["--set", f"pitr.enabled={enabled}"]
+    span = pitr.get("oplogSpanMin")
+    if span is not None:
+        if isinstance(span, bool) or not isinstance(span, int) or span < 1:
+            print(f"Invalid pitr.oplogSpanMin: {span!r}", file=sys.stderr)
+            sys.exit(1)
+        args += ["--set", f"pitr.oplogSpanMin={span}"]
+    compression = pitr.get("compression")
+    if compression is not None:
+        if compression not in _PBM_PITR_COMPRESSIONS:
+            print(f"Invalid pitr.compression: {compression!r}", file=sys.stderr)
+            sys.exit(1)
+        args += ["--set", f"pitr.compression={compression}"]
+    return args
+
+
+#: Wait before re-reading the config, so a backup run that read the live ``pitr``
+#: section before this apply and writes its config file just after it (PBM checks
+#: the storage first) is caught by the verification below.
+_VERIFY_DELAY_SECONDS = 20
+_PBM_CONFIG_READ_TIMEOUT_SECONDS = 60
+
+
+def _verify_applied(pitr: dict) -> None:
+    """Re-read the cluster's ``pitr`` section and fail unless it holds ``pitr``.
+
+    A backup run carries the live ``pitr`` section through ``pbm config --file``,
+    which replaces the whole config. If it read that section just before this apply
+    and writes it just after, it puts the old value back. Failing here keeps the
+    setting from being reported as applied when the cluster does not hold it.
+
+    :param pitr: The PITR setting this run applied.
+    """
+    time.sleep(_VERIFY_DELAY_SECONDS)
+    try:
+        proc = subprocess.run(  # nosec B603
+            ["pbm", "config"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_PBM_CONFIG_READ_TIMEOUT_SECONDS,
+        )
+    except OSError as err:
+        print(f"Applied, but could not re-read the PBM config: {err}", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired as err:
+        print(f"Applied, but re-reading the PBM config timed out: {err}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        live = yaml.safe_load(proc.stdout or "") if proc.returncode == 0 else None
+    except yaml.YAMLError:
+        live = None
+    live_pitr = live.get("pitr") if isinstance(live, dict) else None
+    if not isinstance(live_pitr, dict):
+        print(
+            "Applied, but the PBM config could not be re-read to confirm it.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    expected = {
+        key: value
+        for key, value in (
+            ("enabled", pitr["enabled"]),
+            ("oplogSpanMin", pitr.get("oplogSpanMin")),
+            ("compression", pitr.get("compression")),
+        )
+        if value is not None
+    }
+    # Read a missing ``enabled`` flag as off.
+    actual = {key: live_pitr.get(key, False if key == "enabled" else None) for key in expected}
+    if actual != expected:
+        print(
+            "The PITR setting was overwritten right after it was applied, most likely "
+            f"by a backup run applying its config at the same time (expected {expected}, "
+            f"found {actual}). Save the setting again.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print("Verified: the cluster's PITR setting matches.")
+
+
+def pbm():
+    """ PBM PITR Setting Payload """
+
+    os.environ['PBM_MONGODB_URI'] = pbm_creds(_creds_path('backup'))
+
+    pitr = _load_pitr_setting()
+    cmd = ["pbm", "config", *_pitr_set_args(pitr)]
+    set_args = " ".join(cmd[2:])
+    print(f"Applying the cluster-level PITR setting: {set_args}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603 # nosec B603
+    except OSError as err:
+        print(f"Failed to run pbm config: {err}", file=sys.stderr)
+        sys.exit(1)
+    if proc.stdout:
+        print(proc.stdout, end="")
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        print(
+            f"PBM rejected the PITR setting (pbm config exited {proc.returncode}): "
+            f"{stderr}",
+            file=sys.stderr,
+        )
+        sys.exit(proc.returncode)
+    if proc.stderr:
+        print(proc.stderr, end="", file=sys.stderr)
+    _verify_applied(pitr)
+
+
+if __name__ == "__main__":
+    pbm()

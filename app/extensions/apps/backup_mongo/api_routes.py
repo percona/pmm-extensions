@@ -42,9 +42,17 @@ from app.extensions.apps.backup_mongo.deps import (
     resolve_backup_parent_task,
     update_backup_task_group,
 )
-from app.extensions.apps.backup_mongo.models import (
+from app.extensions.apps.backup_mongo.forms import (
     BackupTaskDetailResponse,
     BackupTaskWrite,
+)
+from app.extensions.apps.backup_mongo.pitr import (
+    get_service_pitr_scope,
+    list_pitr_scopes,
+    PitrScopeListResponse,
+    PitrScopeResponse,
+    PitrSettingWrite,
+    save_service_pitr_setting,
 )
 from app.extensions.apps.framework.api import (
     derive_cascade_create_route,
@@ -53,10 +61,58 @@ from app.extensions.apps.framework.api import (
 from app.extensions.apps.framework.cascade import cascade_delete_tasks
 from app.extensions.deps import (
     InventoryAPI,
+    SessionDep,
     TaskAPI,
 )
 
 router = APIRouter()
+
+
+# The PITR routes are registered before the single-segment ``/{task_name}`` routes
+# and carry two or more segments, so no backup task name can shadow them.
+@router.get("/pitr/scopes")
+async def backup_mongo_pitr_scopes(
+    session: SessionDep,
+    inventory_api: InventoryAPI,
+    tasks_api: TaskAPI,
+) -> PitrScopeListResponse:
+    """List every cluster-level PITR scope with its services and stored setting.
+
+    MongoDB services sharing one inventory ``cluster`` value share one scope; a
+    service with no ``cluster`` value is its own scope.
+    """
+    return await list_pitr_scopes(session, inventory_api, tasks_api)
+
+
+@router.get("/pitr/services/{service_id}")
+async def backup_mongo_pitr_service_scope(
+    service_id: int,
+    session: SessionDep,
+    inventory_api: InventoryAPI,
+    tasks_api: TaskAPI,
+) -> PitrScopeResponse:
+    """Return the cluster-level PITR setting shared by a MongoDB service."""
+    return await get_service_pitr_scope(service_id, session, inventory_api, tasks_api)
+
+
+@router.put("/pitr/services/{service_id}")
+async def backup_mongo_pitr_save(
+    service_id: int,
+    body: PitrSettingWrite,
+    session: SessionDep,
+    inventory_api: InventoryAPI,
+    tasks_api: TaskAPI,
+) -> PitrScopeResponse:
+    """Save the cluster-level PITR setting of a MongoDB service's scope and apply it.
+
+    Stores the setting for every service sharing the scope, then runs a one-off
+    ``pbm config --set pitr.*`` on ``hostname``. The response reports the apply's
+    status; a setting PBM rejects, or whose apply cannot start, is reported as
+    ``failed`` and never as applied.
+    """
+    return await save_service_pitr_setting(
+        service_id, body, session, inventory_api, tasks_api
+    )
 
 
 @router.get("/{task_name}")

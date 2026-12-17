@@ -4,6 +4,43 @@ This plugin generates PBM backups using logical and physical methods.
 It also allows PBM configuration.
 Restores are also supported for PHYSICAL backups.
 
+## Point-in-time recovery (PITR)
+
+In PBM, PITR (oplog slicing) is one setting for the whole cluster, so PMM Extensions
+keeps it per cluster and not per backup task. Set it on the **PITR** tab of the
+MongoDB Backups app: enabled, oplog span in minutes, and compression.
+
+- **One setting per cluster.** All MongoDB inventory services with the same
+  `cluster` value share one setting, so saving it from any of them changes it for
+  all of them. A service with no `cluster` value has its own setting. The tab lists
+  the services behind each setting, so you can spot a missing `cluster` label that
+  has split one PBM cluster into two settings.
+- **Saving applies it.** A save runs `pbm config --set pitr.*` on the chosen
+  executor host straight away, through a per-cluster `mongodb-pitr-*` task. The tab
+  shows whether the apply is running, applied, or failed. A setting PBM rejects is
+  shown as failed, never as applied. After the change the apply waits 20 seconds,
+  reads the config back, and fails if the cluster no longer holds the setting (for
+  example because a backup starting at the same moment wrote back the old `pitr`
+  section). If that happens, save again.
+- **One save at a time per cluster.** While a cluster's apply is still running, a
+  new save is refused with 409. Two saves racing on the same cluster cannot both
+  apply: the one that loses also gets 409.
+- **Backups never change PITR.** Before each backup, PMM Extensions applies the
+  task's storage and backup options with `pbm config --file`. It first reads the
+  cluster's current `pitr` section and writes it back unchanged, so no backup run
+  turns PITR on or off. If that read fails, the run fails before it writes any
+  config. This also covers task groups created before PITR moved to the cluster.
+- **Unmanaged clusters are left alone.** Until you save a setting for a cluster,
+  PMM Extensions never enables or disables PITR on it.
+- **API.** `GET /api/apps/backup_mongo/pitr/scopes` lists every cluster with its
+  services and setting. `GET` and `PUT /api/apps/backup_mongo/pitr/services/{service_id}`
+  read and save the setting of a service's cluster. The backup create and update
+  bodies no longer accept `pitr_enabled`, `pitr_oplog_span_min` or
+  `pitr_compression`, and reject them with a 422 that points here.
+
+A PITR change made with the PBM CLI is not reflected in the stored setting. Check the
+cluster with `pbm config` and save the setting again to bring them back in line.
+
 ## Pre-requisites
 
 

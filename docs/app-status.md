@@ -66,7 +66,7 @@ The test counts are from each app's own tests on the current `main`.
 
 ### MongoDB Backups (`backup_mongo`)
 
-- **What it does:** Manages backups with Percona Backup for MongoDB: logical and physical backups, storage settings, point-in-time recovery and restores. On the host it runs `pbm`.
+- **What it does:** Manages backups with Percona Backup for MongoDB: logical and physical backups, storage settings, a cluster-level point-in-time recovery setting and restores. On the host it runs `pbm`.
 - **State:** 4,448 lines of Python, the largest app. 550 tests pass. Its list is drawn from its form schema. Its forms and detail views are written by hand, in 1,052 lines of frontend code.
 - **What stands between it and PMM:** The hand-written pages, and a product decision. PMM's own **Backups** pages already back up MongoDB with the same tool.
 - **Cost:** L.

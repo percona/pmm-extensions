@@ -26,7 +26,16 @@ payload normalization tests.
 
 import os
 import pathlib
+import subprocess
 from collections.abc import Callable
+from typing import Any
+
+import yaml
+
+#: A live ``pbm config`` readback with no ``pitr`` section.
+LIVE_CONFIG_WITHOUT_PITR: dict[str, Any] = {
+    "storage": {"type": "filesystem", "filesystem": {"path": "/var/backups/pbm"}}
+}
 
 
 class FakePopen:
@@ -136,3 +145,51 @@ def run_payload(path: pathlib.Path) -> dict[str, object]:
     finally:
         os.environ.pop("PBM_MONGODB_URI", None)
     return namespace
+
+
+def fake_pbm_config_read(
+    live_config: dict[str, Any] | str | None = None,
+    *,
+    returncode: int = 0,
+    stderr: str = "",
+    reads: list[list[str]] | None = None,
+    fallback: Callable[..., subprocess.CompletedProcess] | None = None,
+    error: Exception | None = None,
+) -> Callable[..., subprocess.CompletedProcess]:
+    """Return a ``subprocess.run`` stub answering the live ``pbm config`` read.
+
+    The config-apply region reads the cluster's live config with ``pbm config``
+    (through ``subprocess.run``) before it writes the task config, to carry the
+    live ``pitr`` section through. This stub answers that read and hands any other
+    ``subprocess.run`` call to ``fallback``.
+
+    :param live_config: The live config to print, as a mapping (dumped as YAML) or
+        raw stdout text. ``None`` prints :data:`LIVE_CONFIG_WITHOUT_PITR`.
+    :param returncode: The read's exit code.
+    :param stderr: The read's stderr.
+    :param reads: Out-list each ``pbm config`` read command is appended to.
+    :param fallback: The stub for any other command; such a call fails the test
+        when ``None``.
+    :param error: An exception the read raises instead of returning.
+    :return: The ``subprocess.run`` replacement.
+    """
+    if live_config is None:
+        live_config = LIVE_CONFIG_WITHOUT_PITR
+    stdout = (
+        live_config if isinstance(live_config, str) else yaml.safe_dump(live_config)
+    )
+
+    def _run(cmd: list[str], *args: object, **kwargs: object) -> Any:
+        if list(cmd) == ["pbm", "config"]:
+            if reads is not None:
+                reads.append(list(cmd))
+            if error is not None:
+                raise error
+            return subprocess.CompletedProcess(
+                cmd, returncode, stdout=stdout, stderr=stderr
+            )
+        if fallback is None:
+            raise AssertionError(f"unexpected subprocess.run call: {cmd!r}")
+        return fallback(cmd, *args, **kwargs)
+
+    return _run
