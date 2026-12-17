@@ -628,17 +628,23 @@ class TestExecuteScript:
 
     @pytest.mark.asyncio
     async def test_invalid_args_raise_422(self) -> None:
-        """Reject args the script's execution model cannot validate with a 422."""
+        """Reject invalid args with a 422 that names each failure but not its value."""
         tasks_api = AsyncMock(spec=RemoteAPI)
+        canary = "canary-not-minutes"
 
-        with pytest.raises(HTTPUnprocessableEntityException):
+        with pytest.raises(HTTPUnprocessableEntityException) as exc_info:
             await execute_script(
                 self._source([]),
                 _StubScript(),
-                ScriptExecuteWrite(executor_host="host1", args={"minutes": "abc"}),
+                ScriptExecuteWrite(executor_host="host1", args={"minutes": canary}),
                 tasks_api,
             )
 
+        detail = exc_info.value.detail
+        assert detail, "the args should have failed the execution model"
+        assert all("loc" in error and "msg" in error for error in detail)
+        assert not any("input" in error for error in detail)
+        assert canary not in str(detail)
         tasks_api.post.assert_not_awaited()
 
 

@@ -17,7 +17,7 @@
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Self
 
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, model_validator, SkipValidation
@@ -118,6 +118,9 @@ class BaseApp(BaseModel):
         this app owns to a thunk returning that type's download base directory.
         The generic artifact-download route flattens these across the registry
         to resolve a signed token to a file on disk; defaults to empty.
+    :param single_use_artifact_types: The artifact types in ``artifact_base_dirs``
+        whose file the first download request claims and the route then
+        deletes, so each download link works once; defaults to empty.
     :param periodic_task_schedules: This app's beat contributions as a plain
         list of :class:`AppPeriodicTask`, a zero-arg callable returning such a
         list (for variable-length expansion), or ``None`` when the app owns
@@ -154,6 +157,7 @@ class BaseApp(BaseModel):
     artifact_base_dirs: SkipValidation[Mapping[str, Callable[[], Path]]] = Field(
         default_factory=dict
     )
+    single_use_artifact_types: frozenset[str] = frozenset()
     periodic_task_schedules: SkipValidation[
         list[AppPeriodicTask] | Callable[[], list[AppPeriodicTask]] | None
     ] = None
@@ -173,6 +177,20 @@ class BaseApp(BaseModel):
         if not isinstance(name, str):
             return data
         return {**data, "display_name": name}
+
+    @model_validator(mode="after")
+    def _single_use_types_have_base_dirs(self) -> Self:
+        """Refuse a single-use artifact type ``artifact_base_dirs`` does not declare.
+
+        :return: This app, unchanged.
+        :raises ValueError: When a single-use type has no base directory.
+        """
+        undeclared = self.single_use_artifact_types - self.artifact_base_dirs.keys()
+        if undeclared:
+            raise ValueError(
+                f"single_use_artifact_types names undeclared types: {sorted(undeclared)}"
+            )
+        return self
 
     @property
     def state_key(self) -> str:

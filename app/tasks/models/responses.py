@@ -28,8 +28,10 @@ from app.tasks.anonymizer.config import anonymizer_settings
 from app.tasks.anonymizer.entities import PIIEntity
 from app.tasks.execution_request_secrets import (
     ARGS_META_KEY,
+    DOWNLOAD_REFERENCE_META_KEYS,
     publish_masked_args,
     redact_request_leaves,
+    withhold_download_reference,
 )
 from app.tasks.models.bases import TaskBase, TaskHistoryBase
 from app.tasks.models.constants import (
@@ -96,6 +98,8 @@ class TaskHistoryResponse(TaskHistoryBase, BaseSQLModel):
     arguments only when none of them is a credential, or ``<withheld>`` when the
     run recorded arguments and no such copy. Arguments this deployment could not
     read stay ``null``, and an empty value is published as it stands.
+    ``execution_request.meta.snippet_source`` and ``meta.md5_checksum``, the URL a
+    run's script is downloaded from and its checksum, are never published.
 
     :param execution_request: The request that triggered the task execution.
     :param status: The status of the task execution.
@@ -213,6 +217,26 @@ class TaskHistoryResponse(TaskHistoryBase, BaseSQLModel):
         if (self.execution_request.meta or {}).get(ARGS_META_KEY) is not None:
             self.execution_request = TaskExecutionRequest.model_validate(
                 publish_masked_args(self.execution_request.model_dump(mode="json")),
+                context=STORED_REQUEST_CONTEXT,
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _withhold_download_reference(self) -> Self:
+        """Drop the script's download URL and checksum from the published request.
+
+        A replacement rather than an in-place edit, for the reason given in
+        :meth:`_redact_unreadable_request_leaves`.
+
+        :return: This response, carrying none of
+            :data:`~app.tasks.execution_request_secrets.DOWNLOAD_REFERENCE_META_KEYS`.
+        """
+        meta = self.execution_request.meta or {}
+        if any(key in meta for key in DOWNLOAD_REFERENCE_META_KEYS):
+            self.execution_request = TaskExecutionRequest.model_validate(
+                withhold_download_reference(
+                    self.execution_request.model_dump(mode="json")
+                ),
                 context=STORED_REQUEST_CONTEXT,
             )
         return self

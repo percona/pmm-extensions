@@ -235,7 +235,9 @@ async def execute_script(
     try:
         validated = script.get_execution_model().model_validate(body.args)
     except ValidationError as exc:
-        raise HTTPUnprocessableEntityException(detail=exc.errors()) from exc
+        raise HTTPUnprocessableEntityException(
+            detail=exc.errors(include_input=False)
+        ) from exc
     meta = source.build_execution_meta(
         script, body.model_copy(update={"args": validated.model_dump()})
     )

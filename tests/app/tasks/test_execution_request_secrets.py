@@ -44,6 +44,7 @@ from app.tasks.execution_request_secrets import (
     reencrypt_request_leaves,
     TASKS_CLIENT_LOG_POLICY,
     WITHHELD_ARGS_PLACEHOLDER,
+    withhold_download_reference,
 )
 from tests.app.encryption_fixtures import FERNET_SHAPED_PLAINTEXT, foreign_token
 from tests.app.tasks.conftest import (
@@ -453,6 +454,69 @@ class TestPublishMaskedArgs:
             once = publish_masked_args(document)
 
             assert publish_masked_args(once) == once
+
+
+class TestWithholdDownloadReference:
+    """Cover the response-side removal of a run's script download reference."""
+
+    @staticmethod
+    def _document() -> dict[str, Any]:
+        """Return a request document carrying a script download reference.
+
+        :return: The dumped execution request.
+        """
+        document = request_document()
+        document["meta"].update(
+            {
+                "snippet_source": "https://pmm/extensions/artifacts/download/token",
+                "md5_checksum": "0" * 32,
+                "_snippet_filename": "step.sh",
+            }
+        )
+        return document
+
+    def test_drops_the_download_reference_and_keeps_the_rest(self):
+        """Assert only the download URL and checksum leave the published ``meta``."""
+        document = self._document()
+
+        published = withhold_download_reference(document)
+
+        assert "snippet_source" not in published["meta"]
+        assert "md5_checksum" not in published["meta"]
+        assert published["meta"]["_snippet_filename"] == "step.sh"
+        assert published["meta"]["args"] == EXECUTION_REQUEST_ARGS
+        assert published["payload"] == EXECUTION_REQUEST_PAYLOAD
+
+    def test_does_not_mutate_the_caller_document(self):
+        """Assert the stored reference survives in the document the caller passed."""
+        document = self._document()
+
+        withhold_download_reference(document)
+
+        assert document == self._document()
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            {"task": "run-python", "target": "node-1", "meta": {"args": "x"}},
+            {"task": "run-python", "target": "node-1"},
+            {"task": "run-python", "target": "node-1", "meta": None},
+            {"task": "run-python", "target": "node-1", "meta": "not-a-mapping"},
+        ],
+        ids=["no-reference", "no-meta", "null-meta", "non-mapping-meta"],
+    )
+    def test_a_document_without_a_reference_is_returned_unchanged(self, document):
+        """Assert there is nothing to drop where no reference was recorded.
+
+        :param document: A dumped request holding no download reference.
+        """
+        assert withhold_download_reference(document) == document
+
+    def test_withholding_twice_changes_nothing_further(self):
+        """Assert a gateway re-publishing an already-published body is a no-op."""
+        once = withhold_download_reference(self._document())
+
+        assert withhold_download_reference(once) == once
 
 
 class TestRedactRequestLeavesForLog:

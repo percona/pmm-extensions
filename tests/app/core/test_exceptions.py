@@ -15,13 +15,16 @@
 
 """Define tests for the app.core.exceptions module."""
 
-from fastapi import status
+from fastapi import FastAPI, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.testclient import TestClient
 
 from app.core.exceptions import (
     HTTPBadRequestException,
     HTTPConflictException,
     HTTPGoneException,
     HTTPNotFoundException,
+    request_validation_exception_handler,
 )
 
 
@@ -72,3 +75,23 @@ def test_http_gone_exception_structured_detail():
     assert exc.status_code == status.HTTP_410_GONE
     assert exc.detail == payload
     assert exc.headers == {"X-Error-Code": "E1"}
+
+
+def test_request_validation_exception_handler_withholds_the_failing_value():
+    """Assert a 422 keeps each error's location and message but not its value."""
+    app = FastAPI()
+    app.exception_handler(RequestValidationError)(request_validation_exception_handler)
+
+    @app.post("/validate")
+    async def _validate(payload: dict[str, int]) -> None:
+        """Reject a malformed body through FastAPI's own validation."""
+
+    canary = "canary-not-an-int"
+    response = TestClient(app).post("/validate", json={"n": canary})
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    detail = response.json()["detail"]
+    assert detail, "the malformed body should have failed validation"
+    assert all({"loc", "msg"} <= error.keys() for error in detail)
+    assert not any("input" in error for error in detail)
+    assert canary not in response.text

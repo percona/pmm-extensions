@@ -31,6 +31,7 @@ import pytest
 import yaml
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from pydantic import AliasChoices, BaseModel, Field, SecretStr, ValidationError
 from pydantic_settings import (
     BaseSettings,
@@ -63,6 +64,7 @@ from app.core.config import (
     settings,
     YamlPrefixConfigSettingsSource,
 )
+from app.core.exceptions import request_validation_exception_handler
 from app.core.settings_override.registry import (
     field_reload_classification,
     hot_field,
@@ -443,6 +445,16 @@ def test_settings_secret_key_is_secretstr():
     secret_value = settings.SECRET_KEY.get_secret_value()
     if secret_value:
         assert secret_value not in repr(settings.SECRET_KEY)
+
+
+def test_create_app_registers_the_shared_request_validation_handler():
+    """Assert every app built here answers a 422 through the shared handler."""
+    app = create_app()
+
+    assert (
+        app.exception_handlers[RequestValidationError]
+        is request_validation_exception_handler
+    )
 
 
 def test_create_app_default_docs_urls():

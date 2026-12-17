@@ -3966,7 +3966,12 @@ class TestExecutionRequestEncryptionOverHTTP:
 
     @classmethod
     async def _seed(
-        cls, session, *, name: str, masked_args: str | None = None
+        cls,
+        session,
+        *,
+        name: str,
+        masked_args: str | None = None,
+        extra_meta: dict[str, str] | None = None,
     ) -> TaskHistory:
         """Persist a task and one history row carrying every protected leaf.
 
@@ -3974,6 +3979,7 @@ class TestExecutionRequestEncryptionOverHTTP:
         :param name: The parent task's name.
         :param masked_args: The masked copy to record beside the arguments, or
             ``None`` for a row recorded without one.
+        :param extra_meta: Further ``meta`` keys to record, or ``None`` for none.
         :return: The saved history row.
         """
         task = await TaskManager.create(
@@ -3993,6 +3999,7 @@ class TestExecutionRequestEncryptionOverHTTP:
                         "args": cls._ARGS,
                         "config": cls._CONFIG,
                         **masked,
+                        **(extra_meta or {}),
                     },
                     payload=cls._PAYLOAD,
                 ),
@@ -4066,6 +4073,43 @@ class TestExecutionRequestEncryptionOverHTTP:
         assert body["execution_request"]["payload"] == self._PAYLOAD
         assert body["execution_request"]["meta"]["args"] == WITHHELD_ARGS_PLACEHOLDER
         assert body["execution_request"]["meta"]["config"] == self._CONFIG
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "path"),
+        [
+            ("download-ref-list", "/history/"),
+            ("download-ref-by-name", "/download-ref-by-name/history/"),
+            ("download-ref-retrieve", None),
+        ],
+        ids=["list", "by-task-name", "retrieve"],
+    )
+    async def test_read_route_withholds_the_script_download_reference(
+        self, test_client, session, name, path
+    ):
+        """Assert no history read route publishes a run's download URL or checksum.
+
+        :param name: The parent task's name.
+        :param path: The read route, or ``None`` for the retrieve-by-id route.
+        """
+        history = await self._seed(
+            session,
+            name=name,
+            extra_meta={
+                "snippet_source": "https://pmm/extensions/artifacts/download/token",
+                "md5_checksum": "0" * 32,
+                "_snippet_filename": "step.sh",
+            },
+        )
+
+        response = test_client.get(path or f"/history/{history.id}")
+
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        meta = (body["items"][0] if path else body)["execution_request"]["meta"]
+        assert meta["_snippet_filename"] == "step.sh"
+        assert "snippet_source" not in meta
+        assert "md5_checksum" not in meta
 
     @pytest.mark.asyncio
     async def test_execute_route_stores_the_submitted_leaves_encrypted(

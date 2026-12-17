@@ -43,6 +43,11 @@ the write path and the migration are separate functions rather than one with a
 flag. :func:`encrypt_request_leaves` receives freshly-submitted values and
 encrypts unconditionally; :func:`reencrypt_request_leaves` receives stored rows
 and skips what :func:`~app.core.encryption.is_encrypted` already accepts.
+
+What a response may show is decided here too. :func:`publish_masked_args`
+replaces the raw arguments with the copy that may be shown, and
+:func:`withhold_download_reference` drops the ``meta`` keys a response never
+publishes.
 """
 
 __all__ = [
@@ -51,6 +56,7 @@ __all__ = [
     "CONFIG_LEAF",
     "CONFIG_META_KEY",
     "DISPLAY_ONLY_META_KEYS",
+    "DOWNLOAD_REFERENCE_META_KEYS",
     "ENCRYPTED_LEAVES",
     "ENCRYPTED_META_KEYS",
     "MASKED_ARGS_META_KEY",
@@ -64,6 +70,7 @@ __all__ = [
     "redact_request_leaves",
     "redact_request_leaves_for_log",
     "reencrypt_request_leaves",
+    "withhold_download_reference",
 ]
 
 import json
@@ -127,6 +134,12 @@ DISPLAY_ONLY_META_KEYS: Final = (MASKED_ARGS_META_KEY,)
 #: What a response shows for ``meta.args`` when a run recorded arguments and no
 #: masked copy of them, so nothing can tell which of them are credentials.
 WITHHELD_ARGS_PLACEHOLDER: Final = "<withheld>"
+
+#: ``meta`` keys a response never publishes: the signed URL an executor downloads
+#: a run's script from, and that script's MD5. The URL is the only credential
+#: its download asks for while it is valid, and the MD5 pins the script's whole
+#: content.
+DOWNLOAD_REFERENCE_META_KEYS: Final = ("snippet_source", "md5_checksum")
 
 #: What a log line shows in place of a protected leaf's value.
 REDACTED_LEAF: Final = "<redacted>"
@@ -287,6 +300,28 @@ def publish_masked_args(document: Mapping[str, Any]) -> dict[str, Any]:
                 if isinstance(masked, str) and masked
                 else WITHHELD_ARGS_PLACEHOLDER
             )
+    return result
+
+
+def withhold_download_reference(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``document`` without the ``meta`` keys a response never publishes.
+
+    Applying this to its own output changes nothing, which the PMM Extensions
+    gateway relies on when it re-validates a response the Tasks service already
+    published.
+
+    :param document: The dumped execution request about to be serialised.
+    :return: A copy of ``document`` whose ``meta`` carries none of
+        :data:`DOWNLOAD_REFERENCE_META_KEYS`.
+    """
+    result = dict(document)
+    meta = result.get("meta")
+    if isinstance(meta, Mapping):
+        result["meta"] = {
+            key: value
+            for key, value in meta.items()
+            if key not in DOWNLOAD_REFERENCE_META_KEYS
+        }
     return result
 
 
