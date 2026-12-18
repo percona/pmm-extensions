@@ -16451,6 +16451,96 @@
         },
         "title": "UnknownSourceNodeData",
         "type": "object"
+      },
+      "unused_indexes__UnusedIndexesForm": {
+        "additionalProperties": false,
+        "description": "Declare the create/update body and ``GET /schema`` source for Unused Indexes.\n\nThe task reads ``sys.schema_unused_indexes`` of one MySQL service and prints\nthe indexes that were never used, with the statements that make them\ninvisible or drop them. It changes nothing on the service.\n\n:param service_id: The Inventory id of the MySQL service to check.\n:param config_file: Path of a MySQL credentials file on the host. It is a path,\n    never a password.\n:param schemas: Schemas to report, separated by commas. Empty means all.\n:param tables: Tables to report, separated by commas. Empty means all.\n:param ignore_schemas: Schemas to leave out, separated by commas.\n:param action: The statement to write for each unused index.\n:param min_uptime_days: Warn when the service started fewer days ago than this.\n:param quiet_summary: Print the statements only, without the table.",
+        "properties": {
+          "action": {
+            "default": "invisible",
+            "title": "Action",
+            "type": "string"
+          },
+          "alert_on_fail": {
+            "default": false,
+            "title": "Alert On Fail",
+            "type": "boolean"
+          },
+          "config_file": {
+            "default": "~/.my.cnf",
+            "minLength": 1,
+            "title": "Config File",
+            "type": "string"
+          },
+          "hostname": {
+            "minLength": 1,
+            "title": "Hostname",
+            "type": "string"
+          },
+          "ignore_schemas": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ignore Schemas"
+          },
+          "min_uptime_days": {
+            "default": 7.0,
+            "minimum": 0.0,
+            "title": "Min Uptime Days",
+            "type": "number"
+          },
+          "quiet_summary": {
+            "default": false,
+            "title": "Quiet Summary",
+            "type": "boolean"
+          },
+          "schemas": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schemas"
+          },
+          "service_id": {
+            "title": "Service Id",
+            "type": "integer"
+          },
+          "tables": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tables"
+          },
+          "task_name": {
+            "minLength": 1,
+            "title": "Task Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_name",
+          "hostname",
+          "service_id"
+        ],
+        "title": "UnusedIndexesForm",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -23442,6 +23532,301 @@
         "summary": "Topology Result",
         "tags": [
           "topology"
+        ]
+      }
+    },
+    "/api/apps/unused_indexes/": {
+      "get": {
+        "operationId": "unused_indexes__list_paginated_api_apps_unused_indexes__get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__PaginatedResponse_BaseTaskResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List",
+        "tags": [
+          "unused_indexes"
+        ]
+      },
+      "post": {
+        "operationId": "unused_indexes__create_api_apps_unused_indexes__post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/unused_indexes__UnusedIndexesForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__BaseTaskResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create",
+        "tags": [
+          "unused_indexes"
+        ]
+      }
+    },
+    "/api/apps/unused_indexes/schema": {
+      "get": {
+        "description": "Return the plugin schema captured at registration time.\n\n:return: The plugin schema instance.",
+        "operationId": "unused_indexes_get_schema_api_apps_unused_indexes_schema_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__AppSchema"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Schema",
+        "tags": [
+          "unused_indexes"
+        ]
+      }
+    },
+    "/api/apps/unused_indexes/{task_name}": {
+      "delete": {
+        "operationId": "unused_indexes__delete_api_apps_unused_indexes__task_name__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete",
+        "tags": [
+          "unused_indexes"
+        ]
+      },
+      "get": {
+        "operationId": "unused_indexes__detail_api_apps_unused_indexes__task_name__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__BaseTaskResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Detail",
+        "tags": [
+          "unused_indexes"
+        ]
+      },
+      "put": {
+        "operationId": "unused_indexes__update_api_apps_unused_indexes__task_name__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/unused_indexes__UnusedIndexesForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__BaseTaskResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update",
+        "tags": [
+          "unused_indexes"
+        ]
+      }
+    },
+    "/api/apps/unused_indexes/{task_name}/execute": {
+      "post": {
+        "description": "Resolve, dispatch, and wrap a standard task execution.",
+        "operationId": "unused_indexes_unused_indexes_api_execute_api_apps_unused_indexes__task_name__execute_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/framework__TaskExecuteWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__TaskExecutionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Unused Indexes Api Execute",
+        "tags": [
+          "unused_indexes"
         ]
       }
     },

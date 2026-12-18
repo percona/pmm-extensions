@@ -1,12 +1,12 @@
 # App status
 
-This page lists every app in this repository: the five that PMM ships, and the twelve that it does not. For each app that does not ship, it says what the app does and what state it is in. It also says what it costs to bring the app into PMM.
+This page lists every app in this repository: the six that PMM ships, and the twelve that it does not. For each app that does not ship, it says what the app does and what state it is in. It also says what it costs to bring the app into PMM.
 
 The page states facts about the code. It does not rank the apps by value.
 
 ## What ships
 
-The PMM Extensions image ships the apps that `sidecar/settings.yaml` lists. Today there are five.
+The PMM Extensions image ships the apps that `sidecar/settings.yaml` lists. Today there are six.
 
 | App | Where a user finds it |
 |---|---|
@@ -15,8 +15,9 @@ The PMM Extensions image ships the apps that `sidecar/settings.yaml` lists. Toda
 | Inventory (`inventory`) | Nowhere. It has no page. The other apps read their services and hosts from it. |
 | Operations Inventory (`om_inventory`) | Nowhere. PMM's own pages for MongoDB operations read from it. |
 | Operations Bootstrap (`om_bootstrap`) | Nowhere. PMM's own pages for MongoDB operations call it. |
+| Unused Indexes (`unused_indexes`) | **Apps → Unused Indexes** in PMM, once PMM's UI has the entry |
 
-PMM's documentation describes the two apps that have pages.
+PMM's documentation describes MySQL Backups and Support diagnostics. Unused Indexes is not in it yet.
 
 ## How the cost is judged
 

@@ -293,6 +293,7 @@ default:
       # om_bootstrap package and pmm-managed's bootstrap dispatch 404s -
       # confirmed against a built image with this entry missing.
       - MODULE_NAME: om_bootstrap
+      - MODULE_NAME: unused_indexes
     SYNCERS:
       - SYNCER: PMMSyncer
         STALE_RUN_AFTER: 3600  # Seconds an idle in-progress run may sit before it is reclaimed; must exceed the longest expected sync

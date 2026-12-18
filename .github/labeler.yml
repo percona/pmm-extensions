@@ -181,4 +181,10 @@ app:topology:
       - 'app/extensions/apps/topology/**'
       - 'frontend/packages/apps/topology/**'
       - 'tests/app/extensions/apps/topology/**'
+app:unused_indexes:
+- any:
+  - changed-files:
+    - any-glob-to-any-file:
+      - 'app/extensions/apps/unused_indexes/**'
+      - 'tests/app/extensions/apps/unused_indexes/**'
 # END generated app labels
