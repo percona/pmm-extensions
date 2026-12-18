@@ -159,6 +159,9 @@ class MemberConfig(BaseModel):
 #: The run step a spec with ``create_admin_user`` plans; PMM checks the planned run steps for it.
 CREATE_ADMIN_USER_STEP = "create_admin_user"
 
+#: The run step that creates PMM's durable automation user; planned on every install.
+CREATE_PMM_AUTOMATION_USER_STEP = "create_pmm_automation_user"
+
 
 class BootstrapSpec(BaseModel):
     """Hold what one host's bootstrap needs to know to plan and build its steps.
