@@ -39,8 +39,10 @@ password), so the directory is ``0700`` and every script ``0600``, and a script
 is removed as soon as nothing will download it again: when its dispatch fails,
 when reconciliation sees it finish, when the run itself is finished
 (:func:`cleanup_run_scripts`), and once it is older than the download route's
-token lifetime (:func:`sweep_expired_step_scripts`), which covers a run that
-never finishes. On the node, a script deletes itself as its body starts
+token lifetime (:func:`sweep_expired_step_scripts`). That sweep also runs on this
+app's timer (:func:`~app.extensions.apps.om_bootstrap.celery.sweep_step_scripts`),
+so it covers a run that never finishes even when nothing dispatches or reads it.
+On the node, a script deletes itself as its body starts
 (:func:`build_step_script`).
 
 Deliberately not modeled as a :class:`~app.extensions.snippets.models.snippet.BaseSnippet`:
@@ -300,10 +302,13 @@ def sweep_expired_step_scripts() -> None:
     """Remove every step script older than ``ARTIFACT_DOWNLOAD_TTL`` seconds.
 
     The artifact download route refuses a token that old, so nothing downloads
-    such a script again. This reaches the scripts no other cleanup does, such
-    as those of a run that never finishes. Best-effort, like
-    :func:`cleanup_step_script`, and it never raises: a failure is logged, so a
-    sweep cannot fail the dispatch or the read that triggered it.
+    such a script again. This app's timer
+    (:func:`~app.extensions.apps.om_bootstrap.celery.sweep_step_scripts`) runs it
+    every :data:`~app.extensions.apps.om_bootstrap.app.STEP_SCRIPT_SWEEP_INTERVAL`,
+    which reaches the scripts no other cleanup does, such as those of a run that
+    never finishes and nobody reads. Best-effort, like :func:`cleanup_step_script`,
+    and it never raises: a failure is logged, so a sweep cannot fail the dispatch,
+    the read or the timer run that triggered it.
     """
     cutoff = time.time() - extensions_settings.ARTIFACT_DOWNLOAD_TTL
     try:

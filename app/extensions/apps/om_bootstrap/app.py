@@ -34,12 +34,22 @@ first to serve a *generated* artifact rather than a fixed, developer-authored
 file (``dispatch.py``'s module docstring), but the serving mechanism itself
 needs nothing app-specific to support that: it only needs a directory thunk,
 the same as ``dipper``'s static one.
+
+``periodic_task_schedules`` runs
+:func:`~app.extensions.apps.om_bootstrap.celery.sweep_step_scripts` every
+:data:`STEP_SCRIPT_SWEEP_INTERVAL`, so an expired script leaves the scratch directory
+even when no dispatch or run read sweeps it.
 """
 
-from app.extensions.apps.framework.base import BaseApp
+from app.core.celery.models import IntervalSchedule, Period
+from app.extensions.apps.framework.base import AppPeriodicTask, BaseApp
 from app.extensions.apps.om_bootstrap.api_routes import router as api_router
 from app.extensions.apps.om_bootstrap.dispatch import ARTIFACT_TYPE, step_scripts_dir
 from app.extensions.apps.om_bootstrap.schema import om_bootstrap_schema
+
+#: How often expired step scripts are swept, which bounds how long a script outlives
+#: its download token while the app is enabled.
+STEP_SCRIPT_SWEEP_INTERVAL = IntervalSchedule(every=5, period=Period.MINUTES)
 
 app = BaseApp(
     name="om_bootstrap",
@@ -51,4 +61,11 @@ app = BaseApp(
     schema=om_bootstrap_schema,
     custom_ui=False,
     artifact_base_dirs={ARTIFACT_TYPE: step_scripts_dir},
+    periodic_task_schedules=[
+        AppPeriodicTask(
+            name="extensions__sweep_om_bootstrap_step_scripts",
+            task="sweep_step_scripts",
+            schedule=lambda: STEP_SCRIPT_SWEEP_INTERVAL,
+        ),
+    ],
 )
