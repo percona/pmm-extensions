@@ -352,6 +352,7 @@ def build_config(
     scan_units: list[str] | None = None,
     *,
     collect_removal: bool = False,
+    collect_capability: bool = False,
 ) -> str:
     """Build the payload config for one executor host's targets.
 
@@ -360,9 +361,11 @@ def build_config(
         presence also turns on the ``pbm status`` read. ``None`` on the monitored
         sweep, which leaves the config, and so the payload's work, unchanged.
     :param collect_removal: Whether the payload also reports the install marker, owned
-        packages, removal sizes and the agent's elevation an uninstall-readiness scan
-        needs. ``False`` on every other profile, which leaves the payload's work
-        unchanged.
+        packages and removal sizes an uninstall-readiness scan needs. ``False`` on every
+        other profile, which leaves the payload's work unchanged.
+    :param collect_capability: Whether the payload also runs the agent capability probe,
+        so the scan measures the agent's elevation and username. ``False`` on a profile
+        that does not gate on or surface elevation.
     :return: The JSON config placed in ``meta.config``.
     """
     config: dict[str, Any] = {
@@ -391,8 +394,9 @@ def build_config(
         config["scan_units"] = list(scan_units)
     if collect_removal:
         config["collect_removal"] = True
-        # Uninstall readiness reads only the host-wide elevation, which is
-        # path-independent, so the per-member file tests are left empty.
+    if collect_capability:
+        # The elevation and username are host-wide and path-independent, so the
+        # per-member file tests are left empty.
         config["capability_probe"] = build_capability_script(
             config_path="", keyfile_path=""
         )
@@ -629,6 +633,7 @@ async def probe_host(
     scan_units: list[str] | None = None,
     *,
     collect_removal: bool = False,
+    collect_capability: bool = False,
 ) -> HostProbeResult:
     """Dispatch the probe to one executor host and collect its records.
 
@@ -643,6 +648,8 @@ async def probe_host(
         monitored sweep, which leaves the dispatch unchanged.
     :param collect_removal: Whether to request the uninstall-readiness removal facts;
         ``False`` on every other profile.
+    :param collect_capability: Whether to run the agent capability probe; ``False`` on a
+        profile that does not gate on or surface elevation.
     :return: The host's probe outcome.
     """
     result = HostProbeResult(executor_host=executor_host)
@@ -658,7 +665,10 @@ async def probe_host(
                         "meta": {
                             "target": executor_host,
                             "config": build_config(
-                                entries, scan_units, collect_removal=collect_removal
+                                entries,
+                                scan_units,
+                                collect_removal=collect_removal,
+                                collect_capability=collect_capability,
                             ),
                             "requirements": REQUIREMENTS,
                             "_job_id_prefix": JOB_ID_PREFIX,
@@ -770,6 +780,7 @@ async def probe_all(
     scan_units: list[str] | None = None,
     *,
     collect_removal: bool = False,
+    collect_capability: bool = False,
 ) -> dict[str, HostProbeResult]:
     """Probe every executor host in reach, concurrently.
 
@@ -792,6 +803,8 @@ async def probe_all(
         ``None`` on the monitored sweep.
     :param collect_removal: Whether to request the uninstall-readiness removal facts,
         passed to :func:`probe_host`; ``False`` on every other profile.
+    :param collect_capability: Whether to run the agent capability probe, passed to
+        :func:`probe_host`; ``False`` on a profile that does not gate on elevation.
     :return: One result per executor host, keyed by host.
     """
     grouped = group_by_executor(mapped)
@@ -815,6 +828,7 @@ async def probe_all(
                 run_id=run_id,
                 scan_units=scan_units,
                 collect_removal=collect_removal,
+                collect_capability=collect_capability,
             )
         if on_host_done is not None:
             await on_host_done(result)

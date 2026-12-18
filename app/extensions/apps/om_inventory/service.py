@@ -125,6 +125,18 @@ AUTO_SCAN_OFF_DETAIL = "Automatic scans are off"
 SCAN_SYSTEMD_UNITS: tuple[str, ...] = ("mongod", "pbm-agent")
 """The systemd units a scan reads with ``systemctl show`` on each member's host."""
 
+CAPABILITY_SCAN_PROFILES: frozenset[ScanProfile] = frozenset(
+    {
+        ScanProfile.IMPORT_CHECK,
+        ScanProfile.INSTALL_CHECK,
+        ScanProfile.MANAGED,
+        ScanProfile.UNINSTALL_CHECK,
+    }
+)
+"""The scan profiles that run the agent capability probe: the import and install gates
+read it, the managed sweep surfaces it in the nodes view, and uninstall readiness gates
+on it."""
+
 HEARTBEAT_INTERVAL = RUN_LEASE / 4
 """How often a sweep writes its run to show it is alive."""
 
@@ -786,6 +798,7 @@ async def sweep(
                 executor_hosts=_probeable_hosts_per_executor(hosts),
                 on_host_done=progress.host_done,
                 run_id=run_id,
+                collect_capability=True,
             )
 
     outcome = SweepOutcome(total=len(mapped), hosts=hosts, dispatched=set(host_results))
@@ -793,9 +806,11 @@ async def sweep(
     # from whichever of its services happened to report.
     for executor_host, result in host_results.items():
         if result.host_record is not None:
-            outcome.host_documents[executor_host] = build_document(
-                result.host_record, HOST_FIELDS, observed_at
-            )
+            # The agent's elevation rides the estate document so the nodes view reads it
+            # like os/kernel, keyed the same way the observation scans flatten it.
+            document = build_document(result.host_record, HOST_FIELDS, observed_at)
+            document.update(_flatten_record(_agent_facts(result.host_record)))
+            outcome.host_documents[executor_host] = document
 
     # ...and one error per host that did not, keyed by node id because that is what
     # both the estate row and the receipt are keyed by. The dispatch already knows why
@@ -1544,8 +1559,10 @@ PROBE_FACT_ALLOWLIST: frozenset[str] = frozenset(
         "uninstall_check.can_elevate",
         "import.replset_name",
         "import.replset_config",
+        "import.is_arbiter",
         "import.automation_verified",
         "agent.elevation",
+        "agent.user",
     }
 )
 
@@ -1620,9 +1637,11 @@ def _install_readiness_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
     package-manager, free-space and process facts the payload collects for every host,
     not a service record's replica-set and database facts. Two booleans are derived so
     the consumer gates on a ready-or-not fact rather than reconstructing the polarity:
-    ``package_manager_present`` and ``no_mongod``.
+    ``package_manager_present`` and ``no_mongod``. The agent's measured elevation is
+    folded in under ``agent`` so the install gate reads whether each node's agent can
+    become root to install and manage mongod.
 
-    :param host_record: The host's own parsed probe record.
+    :param host_record: The host's own parsed probe record, carrying the capability report.
     :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
     """
     install_readiness = dict(host_record.get("install_readiness") or {})
@@ -1636,8 +1655,32 @@ def _install_readiness_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
         "repo": host_record.get("repo") or {},
         "install_readiness": install_readiness,
         "process": process,
+        **_agent_facts(host_record),
     }
     return _probe_facts_from_record(readiness)
+
+
+def _agent_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
+    """Project the agent's elevation and username from the host's capability report.
+
+    The capability probe is host-wide, so the import, managed and uninstall scans all
+    read the agent's elevation (and its username, when the probe reported a valid one)
+    from the host record. A host whose probe did not run carries no report, and the
+    agent facts are omitted so elevation reads as unmeasured rather than as a value.
+
+    :param host_record: The host's own probe record, carrying the capability report.
+    :return: ``{"agent": {...}}`` with the elevation and any username, or ``{}`` when no
+        capability report was collected.
+    """
+    capability_report = host_record.get("capability_report")
+    if not capability_report:
+        return {}
+    facts = capability_facts(capability_report)
+    agent: dict[str, Any] = {"elevation": facts["agent.elevation"]}
+    user = facts.get("agent.user")
+    if user is not None:
+        agent["user"] = user
+    return {"agent": agent}
 
 
 def _uninstall_check_facts(
@@ -1678,39 +1721,71 @@ def _uninstall_check_facts(
         uninstall_check["binary_version"] = record["binary_version"]
     if database.get("config_sha256") is not None:
         uninstall_check["config_sha256"] = database["config_sha256"]
-    facts: dict[str, Any] = {"uninstall_check": uninstall_check}
-    capability_report = host_record.get("capability_report")
-    if capability_report:
-        elevation = capability_facts(capability_report)["agent.elevation"]
-        uninstall_check["can_elevate"] = elevation_runs_anything(elevation)
-        facts["agent"] = {"elevation": elevation}
+    agent_facts = _agent_facts(host_record)
+    facts: dict[str, Any] = {"uninstall_check": uninstall_check, **agent_facts}
+    agent = agent_facts.get("agent")
+    if agent is not None:
+        uninstall_check["can_elevate"] = elevation_runs_anything(agent["elevation"])
     return _probe_facts_from_record(facts)
 
 
-def _import_check_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
+def _import_check_facts(
+    record: Mapping[str, Any] | None, host_record: Mapping[str, Any]
+) -> dict[str, Any]:
     """Classify an import candidate's replica-set facts for an ``import_check`` scan.
 
     An import candidate is scanned before PMM knows the cluster's members, so its facts
     are the replica set's name and the member list carried under the ``import`` keys the
     plan seals from. Each member's ``rs_member_id`` is optional, absent when a
-    credential-free pass could not read it. For the show-a-command route a credentialed
+    credential-free pass could not read it. ``is_arbiter`` carries the candidate's own
+    arbiter role, read credential-free from its hello, so the elevation gate skips an
+    arbiter, which holds no data to manage. For the show-a-command route a credentialed
     pass also reports whether the operator's automation user is present with its roles,
     carried under ``automation_check``; the import stays checking until it is verified.
+    The agent's measured elevation is carried under ``agent`` so the import gate reads
+    whether each member's agent can become root.
 
+    :param record: The candidate's service probe record, carrying the database summary
+        under ``database``, or ``None`` when its service did not answer.
     :param host_record: The candidate host's own probe record, carrying the replica-set
-        configuration under ``repl_set_config`` and, when checked, the automation user's
-        verdict under ``automation_check``.
+        configuration under ``repl_set_config``, the capability report, and, when
+        checked, the automation user's verdict under ``automation_check``.
     :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
     """
+    record = record or {}
     repl_set_config = host_record.get("repl_set_config") or {}
+    database = record.get("database")
+    database = database if isinstance(database, dict) else {}
     import_check = {
         "replset_name": repl_set_config.get("name"),
         "replset_config": repl_set_config.get("members") or [],
+        "is_arbiter": bool(database.get("is_arbiter")),
     }
     automation_check = host_record.get("automation_check")
     if automation_check is not None:
         import_check["automation_verified"] = bool(automation_check.get("verified"))
-    return _probe_facts_from_record({"import": import_check})
+    facts = {"import": import_check, **_agent_facts(host_record)}
+    return _probe_facts_from_record(facts)
+
+
+def _managed_facts(
+    record: Mapping[str, Any] | None, host_record: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Classify a managed member's service record, folding in the agent's elevation.
+
+    A managed scan reads the member's live service record; the host-wide agent elevation
+    is folded in from the host record so the nodes view surfaces a member whose agent
+    later loses the ability to become root. A member whose service returned no record and
+    whose host ran no capability probe yields no facts.
+
+    :param record: The member's service probe record, or ``None`` when it did not answer.
+    :param host_record: The member's host probe record, carrying the capability report.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in, or
+        ``None`` when neither a service record nor a capability report was collected.
+    """
+    merged = dict(record) if record is not None else {}
+    merged.update(_agent_facts(host_record))
+    return _probe_facts_from_record(merged) if merged else None
 
 
 async def _ingest_subjects(
@@ -1768,7 +1843,7 @@ async def _ingest_subjects(
         elif profile is ScanProfile.UNINSTALL_CHECK:
             probe_facts = _uninstall_check_facts(record, host_record)
         elif profile is ScanProfile.IMPORT_CHECK:
-            probe_facts = _import_check_facts(host_record)
+            probe_facts = _import_check_facts(record, host_record)
         else:
             if subject.service_id is not None and not _answered(record):
                 logger.info(
@@ -1779,9 +1854,7 @@ async def _ingest_subjects(
                     subject.service_id,
                 )
                 continue
-            probe_facts = (
-                _probe_facts_from_record(record) if record is not None else None
-            )
+            probe_facts = _managed_facts(record, host_record)
         await ingest_collected(
             session,
             subject_kind=subject.subject_kind,
@@ -1876,6 +1949,7 @@ async def run_scan(run_id: UUID) -> UUID:
                         run_id=run_id,
                         scan_units=list(SCAN_SYSTEMD_UNITS),
                         collect_removal=profile == ScanProfile.UNINSTALL_CHECK,
+                        collect_capability=profile in CAPABILITY_SCAN_PROFILES,
                     )
             async with session_maker() as session:
                 observed, answered_services = await _ingest_subjects(

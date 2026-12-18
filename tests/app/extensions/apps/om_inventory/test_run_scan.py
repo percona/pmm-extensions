@@ -152,18 +152,25 @@ def _install_node_subject(subject_key: str, host: str) -> dict:
     }
 
 
-def _import_candidate_subject(subject_key: str, host: str) -> dict:
-    """Build one stored import-candidate scan subject, which carries no service.
+def _import_candidate_subject(
+    subject_key: str, host: str, service_id: str | None = None
+) -> dict:
+    """Build one stored import-candidate scan subject.
 
     :param subject_key: The key the subject's observation lands under.
     :param host: The subject's host address.
+    :param service_id: The member's service id, so the subject becomes a probe target
+        whose database record carries its arbiter role; ``None`` makes it host-only.
     :return: The subject as a JSON-shaped dict.
     """
-    return {
+    subject = {
         "subject_kind": ObservationSubjectKind.IMPORT_CANDIDATE.value,
         "subject_key": subject_key,
         "host": host,
     }
+    if service_id is not None:
+        subject["service_id"] = service_id
+    return subject
 
 
 def _host_result(host: str, records: dict[str, dict] | None = None) -> HostProbeResult:
@@ -310,6 +317,34 @@ class TestRunScan:
         assert "process.argv" not in kept
 
     @pytest.mark.asyncio
+    async def test_folds_in_the_agent_elevation_for_a_managed_member(
+        self, session: AsyncSession
+    ) -> None:
+        """Carry a managed member's agent elevation so the nodes view surfaces it.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(profile=ScanProfile.MANAGED, subjects=[_subject("m-1", "host-a")]),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={"capability_report": "nnp=0\neuid=1000\nsudo_any=0\n"},
+            records={"svc-m-1": {"database": {"set_name": "rs0", "state": 1}}},
+        )
+        service = SimpleNamespace(name="rs0-svc", port=27017)
+
+        async with _patched(session, {"host-a": result}, service=service) as ingest:
+            await run_scan(run.id)
+
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        assert probe_facts is not None
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["agent.elevation"] == AgentElevation.NONE.value
+        assert kept["database.set_name"] == "rs0"
+
+    @pytest.mark.asyncio
     async def test_folds_in_host_readiness_facts_for_an_install_node(
         self, session: AsyncSession
     ) -> None:
@@ -431,6 +466,106 @@ class TestRunScan:
         assert kept["import.automation_verified"] is True
 
     @pytest.mark.asyncio
+    async def test_folds_in_the_agent_elevation_for_an_import_candidate(
+        self, session: AsyncSession
+    ) -> None:
+        """Carry the member agent's elevation and username so the import gate reads them.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.IMPORT_CHECK,
+                subjects=[_import_candidate_subject("mongo-1:27017", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={
+                "repl_set_config": {"name": "rs0", "members": []},
+                "capability_report": "nnp=0\neuid=1000\nsudo_any=1\nsudo_all=1\n"
+                "user=pmm-agent\n",
+            },
+            records={},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["agent.elevation"] == AgentElevation.SUDO_ALL.value
+        assert kept["agent.user"] == "pmm-agent"
+
+    @pytest.mark.asyncio
+    async def test_folds_in_the_arbiter_role_for_an_import_candidate(
+        self, session: AsyncSession
+    ) -> None:
+        """Carry a member's own arbiter role so the import gate skips an arbiter.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.IMPORT_CHECK,
+                subjects=[_import_candidate_subject("arb:27017", "host-a", "svc-arb")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={"repl_set_config": {"name": "rs0", "members": []}},
+            records={"svc-arb": {"status": "ok", "database": {"is_arbiter": True}}},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["import.is_arbiter"] is True
+
+    @pytest.mark.asyncio
+    async def test_folds_in_the_agent_elevation_for_an_install_node(
+        self, session: AsyncSession
+    ) -> None:
+        """Carry the install node agent's elevation and username so the install gate reads them.
+
+        :param session: The database session.
+        """
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.INSTALL_CHECK,
+                subjects=[_install_node_subject("node-a", "host-a")],
+            ),
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={
+                "system": {"os_id": "ubuntu", "os_version_id": "22.04"},
+                "repo": {"reachable": True, "error": None},
+                "install_readiness": {
+                    "package_manager": "apt",
+                    "data_dir_free_bytes": 50 * 1024**3,
+                },
+                "process": {"running": False},
+                "capability_report": "nnp=0\neuid=1000\nsudo_any=1\nsudo_all=1\n"
+                "user=pmm-agent\n",
+            },
+            records={},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        probe_facts = ingest.await_args.kwargs["probe_facts"]
+        kept = ingestible_facts(probe_facts["facts"], probe_facts["classes"])
+        assert kept["agent.elevation"] == AgentElevation.SUDO_ALL.value
+        assert kept["agent.user"] == "pmm-agent"
+
+    @pytest.mark.asyncio
     async def test_folds_in_removal_facts_for_an_uninstall_check(
         self, session: AsyncSession
     ) -> None:
@@ -505,9 +640,19 @@ class TestRunScan:
                 False,
                 AgentElevation.NONE,
             ),
-            ("nnp=1\neuid=0\n", False, AgentElevation.BLOCKED_NO_NEW_PRIVILEGES),
+            ("nnp=1\neuid=0\n", True, AgentElevation.ROOT),
+            (
+                "nnp=1\neuid=1000\n",
+                False,
+                AgentElevation.BLOCKED_NO_NEW_PRIVILEGES,
+            ),
         ],
-        ids=["sudo-all-elevates", "none-does-not", "nnp-beats-root"],
+        ids=[
+            "sudo-all-elevates",
+            "none-does-not",
+            "root-beats-nnp",
+            "nnp-blocks-non-root",
+        ],
     )
     async def test_elevation_outcomes_gate_can_elevate(
         self,
@@ -928,14 +1073,19 @@ class TestBuildConfigScanUnits:
         """Leave ``scan_units`` out of the config when the sweep sends none."""
         assert "scan_units" not in json.loads(build_config([]))
 
-    def test_removal_scan_embeds_the_capability_probe(self) -> None:
+    def test_a_capability_scan_embeds_the_capability_probe(self) -> None:
         """Ship the capability script so the payload measures the agent's elevation."""
-        config = json.loads(build_config([], collect_removal=True))
-        assert config["collect_removal"] is True
+        config = json.loads(build_config([], collect_capability=True))
         assert "/proc/self/status" in config["capability_probe"]
 
-    def test_a_non_removal_scan_embeds_no_capability_probe(self) -> None:
-        """Leave the capability script out of every other profile's config."""
+    def test_removal_alone_embeds_no_capability_probe(self) -> None:
+        """Leave the capability script out when only removal facts are requested."""
+        config = json.loads(build_config([], collect_removal=True))
+        assert config["collect_removal"] is True
+        assert "capability_probe" not in config
+
+    def test_a_plain_scan_embeds_no_capability_probe(self) -> None:
+        """Leave the capability script out of a scan that requests neither flag."""
         assert "capability_probe" not in json.loads(build_config([]))
 
 
