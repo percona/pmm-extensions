@@ -1,0 +1,200 @@
+{
+  "capabilities": {
+    "alert_on_fail": true,
+    "chaining": false,
+    "pii_anonymization": false,
+    "scheduling": false,
+    "stats": false
+  },
+  "description": "Report the indexes of a MySQL instance that were never used.",
+  "display_name": "Unused Indexes",
+  "forms": [
+    {
+      "advanced": false,
+      "collapsed_by_default": false,
+      "collapsible": false,
+      "fields": [
+        {
+          "label": "Task Name",
+          "min_length": 1,
+          "name": "task_name",
+          "required": true,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "label": "Execution Host",
+          "name": "hostname",
+          "required": true,
+          "target_service": "service_id",
+          "type": "host"
+        },
+        {
+          "label": "Database Host",
+          "name": "service_id",
+          "required": true,
+          "service_types": [
+            "mysql"
+          ],
+          "type": "service"
+        },
+        {
+          "default": "~/.my.cnf",
+          "description": "Path of a MySQL credentials file on the host. Never a password.",
+          "label": "Credentials File",
+          "min_length": 1,
+          "name": "config_file",
+          "required": false,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "description": "Schemas to report, separated by commas. Empty means all.",
+          "label": "Schemas",
+          "min_length": 1,
+          "name": "schemas",
+          "required": false,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "description": "Tables to report, separated by commas. Empty means all.",
+          "label": "Tables",
+          "min_length": 1,
+          "name": "tables",
+          "required": false,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "description": "Schemas to leave out, separated by commas. System schemas are always left out.",
+          "label": "Ignore Schemas",
+          "min_length": 1,
+          "name": "ignore_schemas",
+          "required": false,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "choices": [
+            {
+              "label": "Make invisible",
+              "value": "invisible"
+            },
+            {
+              "label": "Drop",
+              "value": "drop"
+            },
+            {
+              "label": "Both",
+              "value": "both"
+            }
+          ],
+          "default": "invisible",
+          "description": "Make the index invisible first, and drop it later if all queries still work.",
+          "label": "Statement",
+          "name": "action",
+          "required": false,
+          "type": "choice"
+        },
+        {
+          "default": 7.0,
+          "description": "Warn when the service is newer than this, because its index statistics are incomplete.",
+          "ge": 0.0,
+          "label": "Minimum Uptime (days)",
+          "name": "min_uptime_days",
+          "required": false,
+          "type": "float"
+        },
+        {
+          "default": false,
+          "description": "Print the statements only, without the table.",
+          "label": "Quiet Summary",
+          "name": "quiet_summary",
+          "required": false,
+          "type": "bool"
+        }
+      ],
+      "render_after_submit": false,
+      "title": "Task"
+    }
+  ],
+  "item_display_name": "Unused Indexes task",
+  "item_display_name_plural": "Unused Indexes tasks",
+  "list_view": {
+    "columns": [
+      {
+        "key": "name",
+        "label": "Name",
+        "sortable": true
+      },
+      {
+        "format": "status",
+        "key": "status",
+        "label": "Status",
+        "sortable": false
+      },
+      {
+        "format": "relative",
+        "key": "created_at",
+        "label": "Created",
+        "sortable": false
+      },
+      {
+        "format": "relative",
+        "key": "last_executed_at",
+        "label": "Last Executed",
+        "sortable": false
+      },
+      {
+        "key": "created_by",
+        "label": "Created By",
+        "sortable": false
+      }
+    ],
+    "overview_hidden_fields": []
+  },
+  "name": "unused_indexes",
+  "task_statuses": [
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "failed"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "pending"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "running"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "success"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stopped"
+    },
+    {
+      "output_available": false,
+      "terminal": true,
+      "value": "lost"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stale"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "unlaunchable"
+    }
+  ]
+}

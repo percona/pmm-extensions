@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Report the indexes of one MySQL instance that sys.schema_unused_indexes shows as unused.
+
+Run on the database host by the run-python task. It reads a YAML config file
+(--config) and prints the indexes that the instance never used, then the DDL
+statements that make them invisible or drop them. Nothing is changed on the
+instance. Exit status: 0 when the check ran, 1 when it could not give an answer.
+"""
+
+import argparse
+import os
+import sys
+
+import pymysql
+import yaml
+from pymysql.cursors import DictCursor
+
+SECONDS_PER_DAY = 86400
+
+# sys.schema_unused_indexes excludes the mysql schema and the PRIMARY keys, but
+# not the other system schemas. A DDL statement on them fails for every user.
+SYSTEM_SCHEMAS = ("performance_schema", "sys", "information_schema")
+
+# InnoDB needs an index for each foreign key, so an index whose first column is
+# part of a foreign key is not reported.
+FK_BACKED_INDEX = """NOT EXISTS (
+        SELECT 1
+        FROM information_schema.KEY_COLUMN_USAGE kcu
+        JOIN information_schema.TABLE_CONSTRAINTS tc
+          ON kcu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
+         AND kcu.CONSTRAINT_NAME   = tc.CONSTRAINT_NAME
+         AND kcu.TABLE_NAME        = tc.TABLE_NAME
+        JOIN information_schema.STATISTICS s
+          ON kcu.TABLE_SCHEMA = s.TABLE_SCHEMA
+         AND kcu.TABLE_NAME   = s.TABLE_NAME
+         AND kcu.COLUMN_NAME  = s.COLUMN_NAME
+        WHERE tc.CONSTRAINT_TYPE = 'FOREIGN KEY'
+          AND s.SEQ_IN_INDEX     = 1
+          AND ui.object_schema   = s.TABLE_SCHEMA
+          AND ui.object_name     = s.TABLE_NAME
+          AND ui.index_name      = s.INDEX_NAME
+    )"""
+
+# The parent side of a foreign key needs an index on the referenced columns. MySQL
+# 5.7 and 8.0 accept a plain index there, and a DDL statement on it can fail.
+FK_REFERENCED_INDEX = """NOT EXISTS (
+    SELECT 1
+    FROM information_schema.KEY_COLUMN_USAGE kcu
+    JOIN information_schema.STATISTICS s
+        ON kcu.REFERENCED_TABLE_SCHEMA = s.TABLE_SCHEMA
+        AND kcu.REFERENCED_TABLE_NAME  = s.TABLE_NAME
+        AND kcu.REFERENCED_COLUMN_NAME = s.COLUMN_NAME
+    WHERE s.SEQ_IN_INDEX     = 1
+        AND ui.object_schema = s.TABLE_SCHEMA
+        AND ui.object_name   = s.TABLE_NAME
+        AND ui.index_name    = s.INDEX_NAME
+)"""
+
+
+def eprint(*args: object) -> None:
+    """Write a progress line or an error to stderr, so stdout holds only the result."""
+    print(*args, file=sys.stderr)
+
+
+def quote_identifier(name: str) -> str:
+    """Quote a MySQL identifier. A backtick in the name is doubled."""
+    return "`" + name.replace("`", "``") + "`"
+
+
+def split_names(value: object) -> set[str]:
+    """Turn a comma-separated string from the form into a set of names."""
+    return {name.strip() for name in str(value or "").split(",") if name.strip()}
+
+
+def connect(host: str, port: object, defaults_file: str) -> pymysql.connections.Connection:
+    """Connect with the credentials file, which holds the credentials and any TLS settings."""
+    options = {
+        "read_default_file": os.path.expanduser(defaults_file),
+        "host": host,
+        "port": int(port),
+        "connect_timeout": 5,
+        "cursorclass": DictCursor,
+    }
+    return pymysql.connect(**options)
+
+
+def unused_indexes(
+    connection: pymysql.connections.Connection,
+    schemas: set[str],
+    tables: set[str],
+    ignore_schemas: set[str],
+) -> list[tuple[str, str, str]]:
+    """Give the sorted list of (schema, table, index) that the instance never used."""
+    excluded = list(SYSTEM_SCHEMAS) + sorted(set(ignore_schemas) - set(SYSTEM_SCHEMAS))
+    filters = [
+        FK_BACKED_INDEX,
+        FK_REFERENCED_INDEX,
+        f"ui.object_schema NOT IN ({', '.join(['%s'] * len(excluded))})",
+    ]
+    params = list(excluded)
+    for column, values in (("object_schema", schemas), ("object_name", tables)):
+        if values:
+            filters.append(f"ui.{column} IN ({', '.join(['%s'] * len(values))})")
+            params.extend(sorted(values))
+    query = (
+        "SELECT ui.object_schema, ui.object_name, ui.index_name"
+        " FROM sys.schema_unused_indexes ui"
+        f" WHERE {' AND '.join(filters)}"
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(query, params)
+        rows = cursor.fetchall()
+    return sorted((row["object_schema"], row["object_name"], row["index_name"]) for row in rows)
+
+
+def main() -> int:
+    """Run the check and print the report."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, help="Path to the YAML config file")
+    args = parser.parse_args()
+
+    with open(args.config, encoding="utf-8") as handle:
+        config = yaml.safe_load(handle) or {}
+
+    host = config["host"]
+    port = config.get("port") or 3306
+    action = config.get("action") or "invisible"
+    min_uptime_days = float(config.get("min_uptime_days") or 0)
+    quiet = bool(config.get("quiet_summary"))
+
+    try:
+        connection = connect(host, port, config.get("config_file") or "~/.my.cnf")
+    except pymysql.MySQLError as err:
+        eprint(f"Could not connect to {host}:{port} (check the credentials file): {err}")
+        return 1
+
+    with connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT @@performance_schema AS enabled")
+            if not cursor.fetchone()["enabled"]:
+                eprint(
+                    "performance_schema is off, so this instance cannot report unused indexes. "
+                    "Turn it on, restart the instance, let the queries run, then run the check again."
+                )
+                return 1
+            cursor.execute("SHOW GLOBAL STATUS LIKE 'Uptime'")
+            uptime_days = int(cursor.fetchone()["Value"]) / SECONDS_PER_DAY
+
+        eprint(f"Checking {host}:{port}, up {uptime_days:.1f} days")
+        if 0 < uptime_days < min_uptime_days:
+            eprint(
+                f"Warning: up for less than {min_uptime_days:g} days, "
+                "so the index usage statistics may be incomplete."
+            )
+
+        candidates = unused_indexes(
+            connection,
+            split_names(config.get("schemas")),
+            split_names(config.get("tables")),
+            split_names(config.get("ignore_schemas")),
+        )
+
+    if not candidates:
+        if quiet:
+            eprint("No unused index found.")
+        else:
+            print("No unused index found.")
+        return 0
+
+    if not quiet:
+        print(f"Unused indexes: {len(candidates)}\n" + "=" * 80)
+        print(f"{'SCHEMA':<20} | {'TABLE':<30} | {'INDEX NAME':<25}\n" + "-" * 80)
+        for schema, table, index in candidates:
+            print(f"{schema:<20} | {table:<30} | {index:<25}")
+        print("=" * 80)
+        print("\nStatements to run on the primary:\n" + "-" * 80)
+
+    for schema, table, index in candidates:
+        target = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+        if action in ("invisible", "both"):
+            print(f"ALTER TABLE {target} ALTER INDEX {quote_identifier(index)} INVISIBLE;")
+        if action in ("drop", "both"):
+            print(f"ALTER TABLE {target} DROP INDEX {quote_identifier(index)};")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
