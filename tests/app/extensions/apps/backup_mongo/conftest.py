@@ -17,7 +17,7 @@
 
 import pytest
 
-from app.extensions.apps.backup_mongo.models import BackupCreate, BackupType
+from app.extensions.apps.backup_mongo.forms import BackupCreate, BackupType
 from app.extensions.inventory import CreatedNode, CreatedService
 from app.inventory.models import ServiceTypeEnum
 from tests.app.extensions.conftest import (  # noqa: F401
@@ -43,5 +43,4 @@ def backup_create(mongo_service: CreatedService) -> BackupCreate:
         backup_type=BackupType.PBM_CONFIG,
         storage_type="filesystem",
         storage_filesystem_path="/var/backups/mongo",
-        pitr_compression="snappy",
     )

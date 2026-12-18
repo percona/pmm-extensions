@@ -28,7 +28,7 @@ from app.core.pagination import fetch_all_dict_items, PaginatedResponse, Paginat
 from app.core.requests import as_json_object
 from app.extensions.api.task_history_actors import task_actor_fields
 from app.extensions.apps.backup_mongo.deps import _gathered_latest_history
-from app.extensions.apps.backup_mongo.models import BackupType
+from app.extensions.apps.backup_mongo.forms import BackupType
 from app.extensions.apps.backup_mongo.restore.models import (
     OWNER,
     RestoreCreate,

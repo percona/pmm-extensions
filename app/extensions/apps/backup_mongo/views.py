@@ -16,7 +16,7 @@
 """Define the presentation bundle for the MongoDB Backups app.
 
 Section *membership* and *order* are declared on
-:class:`~app.extensions.apps.backup_mongo.models.BackupForm` (via ``Ui(section=...)``
+:class:`~app.extensions.apps.backup_mongo.forms.BackupForm` (via ``Ui(section=...)``
 and field-declaration order); what lives here is the part the model cannot
 express: the section titles, the collapse metadata, the list columns, and the
 UI capability flags. The Task-section note about derived sibling types is
@@ -25,7 +25,7 @@ applied in :mod:`app.extensions.apps.backup_mongo.schema` from
 derived ``GET /schema``.
 """
 
-from app.extensions.apps.backup_mongo.models import BackupType
+from app.extensions.apps.backup_mongo.forms import BackupType
 from app.extensions.apps.framework.apps import Views
 from app.extensions.apps.framework.form_dsl import (
     FormLayout,
@@ -47,12 +47,6 @@ backup_mongo_views = Views(
             SectionLayout(
                 key="Storage",
                 title="Storage",
-                collapsible=True,
-                collapsed_by_default=True,
-            ),
-            SectionLayout(
-                key="PITR",
-                title="Point-in-Time Recovery",
                 collapsible=True,
                 collapsed_by_default=True,
             ),

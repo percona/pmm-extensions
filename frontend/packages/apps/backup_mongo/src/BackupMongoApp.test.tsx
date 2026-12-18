@@ -56,6 +56,12 @@ describe('BackupMongoApp route wiring', () => {
     expect(restores.renderEditForm).toBe(restoreMongoEditForm);
   });
 
+  it('routes the PITR tab to the cluster-level PITR page', () => {
+    const pitr = schemaAppPropsByRoutePath()['pitr'];
+
+    expect(pitr).toBeDefined();
+  });
+
   it('leaves the backups tab on the framework default edit renderer', () => {
     const backups = schemaAppPropsByRoutePath()['backups/*'];
 

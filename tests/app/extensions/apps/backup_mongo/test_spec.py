@@ -17,10 +17,9 @@
 
 import yaml
 
-from app.extensions.apps.backup_mongo.models import (
+from app.extensions.apps.backup_mongo.forms import (
     BackupCreate,
     BackupType,
-    CompressionAlgorithm,
 )
 from app.extensions.apps.backup_mongo.spec import (
     BackupMongoResolved,
@@ -39,13 +38,11 @@ def _config(task: TaskWrite) -> dict:
 
 def _s3_form(**overrides: object) -> BackupCreate:
     """Build an S3-storage BackupCreate with the given field overrides."""
-    pitr_compression = overrides.pop("pitr_compression", "gzip")
     return BackupCreate(
         task_name="mongo-backup",
         hostname="mongo-host",
         service_id=1,
         backup_type=BackupType.PBM_CONFIG,
-        pitr_compression=pitr_compression,
         storage_type="s3",
         storage_s3_region="eu-west-1",
         storage_s3_bucket="backups",
@@ -113,16 +110,11 @@ def test_build_spec_s3_storage():
     assert "filesystem" not in config["storage"]
 
 
-def test_build_spec_defaults_pitr_compression_when_omitted():
-    """Default PITR compression to gzip when pitr_compression is omitted."""
-    config = _config(
-        build_backup_mongo_spec(
-            _s3_form(pitr_compression=None),
-            BackupMongoResolved(),
-        )
-    )
+def test_build_spec_never_carries_a_pitr_section():
+    """Leave PITR out of the task config: it is a cluster-level setting."""
+    config = _config(build_backup_mongo_spec(_s3_form(), BackupMongoResolved()))
 
-    assert config["pitr"]["compression"] == CompressionAlgorithm.GZIP.value
+    assert "pitr" not in config
 
 
 def test_build_spec_omits_backup_block_when_no_options():
@@ -164,18 +156,6 @@ def test_build_spec_forwards_backup_compression_level():
 
     assert config["backup"]["compression"] == "gzip"
     assert config["backup"]["compressionLevel"] == COMPRESSION_LEVEL
-
-
-def test_build_spec_forwards_selected_pitr_compression():
-    """Forward a selected PITR compression unchanged (config-only PITR path)."""
-    config = _config(
-        build_backup_mongo_spec(
-            _s3_form(pitr_compression="snappy"),
-            BackupMongoResolved(),
-        )
-    )
-
-    assert config["pitr"]["compression"] == "snappy"
 
 
 def test_build_spec_forwards_selective_namespaces():

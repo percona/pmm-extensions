@@ -35,13 +35,11 @@ from typing import Any
 import yaml
 
 from app.core.utils.path import payload_uri
-from app.extensions.apps.backup_mongo.models import (
+from app.extensions.apps.backup_mongo.forms import (
     BackupConfig,
     BackupConfigBackup,
-    BackupConfigPITR,
     BackupConfigStorage,
     BackupCreate,
-    CompressionAlgorithm,
     OWNER,
     parse_backup_priority,
 )
@@ -61,15 +59,6 @@ class BackupMongoResolved:
     """
 
     service_name: str | None = None
-
-
-def _build_pitr_config(form: BackupCreate) -> dict[str, Any]:
-    """Build PITR configuration from form data."""
-    return {
-        "enabled": form.pitr_enabled,
-        "oplogSpanMin": form.pitr_oplog_span_min,
-        "compression": form.pitr_compression or CompressionAlgorithm.GZIP.value,
-    }
 
 
 def _build_storage_config(form: BackupCreate) -> dict[str, Any]:
@@ -154,8 +143,9 @@ def build_backup_mongo_spec(
 ) -> TaskWrite:
     """Build the ``run-python`` PBM backup task envelope from the validated form.
 
-    Compose the PITR, storage, and backup config sub-builders into the serialized
-    ``BackupConfig`` YAML, select the ``file://`` payload by ``backup_type``, and
+    Compose the storage and backup config sub-builders into the serialized
+    ``BackupConfig`` YAML (never a ``pitr`` section: PITR is a cluster-level
+    setting, applied only from the PITR page), select the ``file://`` payload by ``backup_type``, and
     stamp ``_service_name`` when a service resolved. ``backup_type`` is kept at the
     ``data`` top level — the substitution token the cascade ``DerivedTask`` payloads
     rewrite into the logical/physical/status/incremental siblings.
@@ -164,13 +154,11 @@ def build_backup_mongo_spec(
     :param resolved: The inventory facts resolved for this backup.
     :return: The backup ``TaskWrite`` consumed by the Tasks API.
     """
-    pitr = _build_pitr_config(form)
     storage = _build_storage_config(form)
     backup_config_dict = _build_backup_config_dict(form)
 
     backup_config = BackupConfig(
         storage=BackupConfigStorage.model_validate(storage),
-        pitr=BackupConfigPITR.model_validate(pitr),
         backup=BackupConfigBackup.model_validate(backup_config_dict)
         if backup_config_dict
         else None,
