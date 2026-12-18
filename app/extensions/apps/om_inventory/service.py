@@ -131,11 +131,12 @@ CAPABILITY_SCAN_PROFILES: frozenset[ScanProfile] = frozenset(
         ScanProfile.INSTALL_CHECK,
         ScanProfile.MANAGED,
         ScanProfile.UNINSTALL_CHECK,
+        ScanProfile.FIX_ELEVATION_CHECK,
     }
 )
 """The scan profiles that run the agent capability probe: the import and install gates
-read it, the managed sweep surfaces it in the nodes view, and uninstall readiness gates
-on it."""
+read it, the managed sweep surfaces it in the nodes view, uninstall readiness gates on
+it, and the fix-elevation check verifies it."""
 
 HEARTBEAT_INTERVAL = RUN_LEASE / 4
 """How often a sweep writes its run to show it is alive."""
@@ -1663,10 +1664,10 @@ def _install_readiness_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
 def _agent_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
     """Project the agent's elevation and username from the host's capability report.
 
-    The capability probe is host-wide, so the import, managed and uninstall scans all
-    read the agent's elevation (and its username, when the probe reported a valid one)
-    from the host record. A host whose probe did not run carries no report, and the
-    agent facts are omitted so elevation reads as unmeasured rather than as a value.
+    The capability probe is host-wide, so every capability scan reads the agent's
+    elevation (and its username, when the probe reported a valid one) from the host
+    record. A host whose probe did not run carries no report, and the agent facts are
+    omitted so elevation reads as unmeasured rather than as a value.
 
     :param host_record: The host's own probe record, carrying the capability report.
     :return: ``{"agent": {...}}`` with the elevation and any username, or ``{}`` when no
@@ -1681,6 +1682,20 @@ def _agent_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
     if user is not None:
         agent["user"] = user
     return {"agent": agent}
+
+
+def _fix_elevation_check_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
+    """Classify a target member's agent elevation for a ``fix_elevation_check`` scan.
+
+    A fix-elevation operation only verifies each target member's agent can become root,
+    so its one fact is the host-wide agent elevation, read without a database login so a
+    member whose mongod is stopped still reports whether its agent can elevate. A host
+    whose probe ran no capability report yields no facts.
+
+    :param host_record: The host's own probe record, carrying the capability report.
+    :return: The ``facts`` and ``classes`` mapping ``ingest_collected`` folds in.
+    """
+    return _probe_facts_from_record(_agent_facts(host_record))
 
 
 def _uninstall_check_facts(
@@ -1803,12 +1818,12 @@ async def _ingest_subjects(
     whose service returned no usable record is also left unstored: the store keeps the
     newer of two results, so writing a host-only document for a member whose service
     facts did not come back would replace a prior complete observation with a degraded
-    one. An ``uninstall_check`` scan stores regardless of the member's database answer,
-    since its removal-readiness facts are host-level and need no database login, and its
-    observations land under their own profile where they never degrade a managed one. A
-    subject with no service id is host-only by design, and its host record is its
-    answer. The counts reflect what answered rather than which write won a race, so a
-    complete answer the store superseded with a newer one still counts.
+    one. The ``uninstall_check`` and ``fix_elevation_check`` scans store regardless of
+    the member's database answer, since their facts are host-level and need no database
+    login, and their observations land under their own profile where they never degrade
+    a managed one. A subject with no service id is host-only by design, and its host
+    record is its answer. The counts reflect what answered rather than which write won a
+    race, so a complete answer the store superseded with a newer one still counts.
 
     :param session: The session to record through; committed here.
     :param subjects: The members the scan collected on.
@@ -1844,6 +1859,8 @@ async def _ingest_subjects(
             probe_facts = _uninstall_check_facts(record, host_record)
         elif profile is ScanProfile.IMPORT_CHECK:
             probe_facts = _import_check_facts(record, host_record)
+        elif profile is ScanProfile.FIX_ELEVATION_CHECK:
+            probe_facts = _fix_elevation_check_facts(host_record)
         else:
             if subject.service_id is not None and not _answered(record):
                 logger.info(
