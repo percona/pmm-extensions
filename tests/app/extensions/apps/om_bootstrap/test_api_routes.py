@@ -64,18 +64,14 @@ from app.extensions.apps.om_bootstrap.strategy import (
     StepStatus,
 )
 from app.extensions.deps import get_session
-from tests.app.extensions.apps.om_bootstrap.conftest import api_client, BASE
+from tests.app.extensions.apps.om_bootstrap.conftest import (
+    api_client,
+    BASE,
+    INITIATE_PARAMS,
+)
 from tests.app.extensions.apps.om_bootstrap.factories import BootstrapRunFactory
 
 FAKE_TASK_HISTORY_ID = 7
-
-#: The credentials ``initiate_replica_set`` needs, with stand-in passwords.
-INITIATE_PARAMS = {
-    "admin_username": "dba",
-    "admin_password": "admin-secret",
-    "monitoring_username": "pmm",
-    "monitoring_password": "monitoring-secret",
-}
 
 #: The finalize step :class:`_FinalizingStrategy` plans.
 FINALIZE_STEP = "finalize_probe"

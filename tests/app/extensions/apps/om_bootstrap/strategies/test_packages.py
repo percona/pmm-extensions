@@ -62,6 +62,7 @@ from app.extensions.apps.om_bootstrap.strategy import (
 from app.extensions.apps.shared.om.task_failure import describe_task_failure
 from app.tasks.execution.executors.nomad.steps import NomadStep
 from app.tasks.models import TaskLogType
+from tests.app.extensions.apps.om_bootstrap.conftest import INITIATE_PARAMS
 from tests.conftest import require_gnu
 
 
@@ -110,14 +111,6 @@ ROLLBACK_STEP_NAMES = PackagesInstallStrategy().plan_rollback_steps(
 #: can build every step without hand-listing which ones need what.
 _STEP_PARAMS: dict[str, dict[str, str]] = {
     "distribute_keyfile": {"key_file_content": "test-keyfile-content"},
-}
-
-#: The users ``initiate_replica_set`` creates, with stand-in passwords.
-_INITIATE_PARAMS = {
-    "admin_username": "dba",
-    "admin_password": "admin-secret",
-    "monitoring_username": "pmm",
-    "monitoring_password": "monitoring-secret",
 }
 
 _SH = shutil.which("sh") or "/bin/sh"
@@ -989,12 +982,12 @@ def _initiate(
     *,
     create_admin_user: bool = False,
 ) -> StepAction:
-    """Build ``initiate_replica_set`` for ``hosts`` with :data:`_INITIATE_PARAMS`."""
+    """Build ``initiate_replica_set`` for ``hosts`` with :data:`INITIATE_PARAMS`."""
     spec = _spec(OperatingSystem.UBUNTU, member_configs=member_configs).model_copy(
         update={"hosts": hosts, "create_admin_user": create_admin_user}
     )
     return PackagesInstallStrategy().build_run_step(
-        INITIATE_REPLICA_SET, hosts, spec, _INITIATE_PARAMS
+        INITIATE_REPLICA_SET, hosts, spec, INITIATE_PARAMS
     )
 
 
@@ -1129,7 +1122,7 @@ class TestBuildRunStep:
     @pytest.mark.parametrize("value", [None, ""])
     def test_requires_both_users_credentials(self, key: str, value: str | None) -> None:
         """Reject a missing or empty credential as a programming error, naming it."""
-        params = {k: v for k, v in _INITIATE_PARAMS.items() if k != key}
+        params = {k: v for k, v in INITIATE_PARAMS.items() if k != key}
         if value is not None:
             params[key] = value
 
@@ -1141,8 +1134,8 @@ class TestBuildRunStep:
     def test_refuses_one_username_for_both_users(self) -> None:
         """Reject an administrator named like the monitoring user, which would replace it."""
         params = {
-            **_INITIATE_PARAMS,
-            "admin_username": _INITIATE_PARAMS["monitoring_username"],
+            **INITIATE_PARAMS,
+            "admin_username": INITIATE_PARAMS["monitoring_username"],
         }
 
         with pytest.raises(ValueError, match="different usernames"):
@@ -1269,7 +1262,10 @@ class TestBuildRunStep:
 
 
 _HOSTS = ["node00:27017", "node01:27017", "node02:27017"]
-_USERS = {"dba": "admin-secret", "pmm": "monitoring-secret"}
+_USERS = {
+    INITIATE_PARAMS["admin_username"]: INITIATE_PARAMS["admin_password"],
+    INITIATE_PARAMS["monitoring_username"]: INITIATE_PARAMS["monitoring_password"],
+}
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="requires node")
