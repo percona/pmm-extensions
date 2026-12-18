@@ -1212,9 +1212,10 @@ class PackagesInstallStrategy:
         in as the administrator, the seed calls an election (``replSetStepUp``)
         whenever it is not the writable primary as it adds a member or drops the
         administrator. Each member keeps its index in ``hosts`` as its ``_id``.
-        See :data:`_INITIATE_REPLICA_SET_JS` for what a repeated attempt does;
-        its "already done" check relies on PMM sending the same administrator
-        password on every attempt of a run.
+        See :data:`_INITIATE_REPLICA_SET_JS` for what a repeated attempt does.
+        It keeps a user that already exists, and when only the monitoring user
+        can sign in it takes the administrator as dropped, so it relies on PMM
+        sending the same credentials on every attempt of a run.
 
         :param hosts: Every member, in run order.
         :param spec: The run's bootstrap spec.
