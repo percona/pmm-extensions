@@ -724,10 +724,10 @@ class Settings(BaseYamlSettings):
     :param EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED: Whether
         ``EXTENSIONS_INTERNAL_TOKEN`` authenticates a request that carries
         ``X-Forwarded-For``. Defaults to ``False``: the services call each other
-        directly, while a reverse proxy, such as PMM's nginx on ``/extensions/``,
-        sets that header on every request it forwards, so the token is refused there.
-        Set it only where a caller holding the token reaches PMM Extensions through
-        a reverse proxy.
+        directly, so the token is refused through a reverse proxy that sets that
+        header, as PMM's nginx does on every request to ``/extensions/``. Set it
+        only where a caller holding the token reaches PMM Extensions through such
+        a proxy.
     :param ENCRYPTION_KEY: The Fernet key :mod:`app.core.encryption` uses to
         encrypt values PMM Extensions stores in its own databases. It has no default and is
         never derived from ``SECRET_KEY``: ciphertext outlives the process that

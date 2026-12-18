@@ -755,8 +755,22 @@ class TestForwardedInternalToken:
 
         assert exc_info.value.detail == PROXIED_SERVICE_PRINCIPAL_DETAIL
 
-    def test_a_route_answers_403_to_a_forwarded_internal_token(self):
-        """Answer 403 through a real route, and 200 to the same token sent directly."""
+    @pytest.mark.parametrize(
+        ("headers", "expected_status", "expected_body"),
+        [
+            (
+                {"X-Forwarded-For": "1.2.3.4"},
+                status.HTTP_403_FORBIDDEN,
+                {"detail": PROXIED_SERVICE_PRINCIPAL_DETAIL},
+            ),
+            ({}, status.HTTP_200_OK, {"ok": "read"}),
+        ],
+        ids=["forwarded", "direct"],
+    )
+    def test_a_route_refuses_only_the_forwarded_internal_token(
+        self, headers, expected_status, expected_body
+    ):
+        """Answer 403 through a real route when forwarded, and 200 when sent directly."""
         router = APIRouter()
 
         @router.get("/read", dependencies=[IsAuthenticatedDep])
@@ -766,16 +780,13 @@ class TestForwardedInternalToken:
         app = FastAPI()
         app.include_router(router)
         client = TestClient(app, raise_server_exceptions=False)
-        bearer = {"Authorization": f"Bearer {SERVICE_TOKEN}"}
 
-        forwarded = client.get(
-            "/read", headers={**bearer, "X-Forwarded-For": "1.2.3.4"}
+        response = client.get(
+            "/read", headers={"Authorization": f"Bearer {SERVICE_TOKEN}", **headers}
         )
-        direct = client.get("/read", headers=bearer)
 
-        assert forwarded.status_code == status.HTTP_403_FORBIDDEN
-        assert forwarded.json() == {"detail": PROXIED_SERVICE_PRINCIPAL_DETAIL}
-        assert direct.status_code == status.HTTP_200_OK
+        assert response.status_code == expected_status
+        assert response.json() == expected_body
 
 
 class TestRequireMinimumRoleForUnsafeMethods:
