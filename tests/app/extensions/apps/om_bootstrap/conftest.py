@@ -17,9 +17,7 @@
 
 import os
 import time
-from collections.abc import Iterator
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 from fastapi import APIRouter, FastAPI
@@ -28,6 +26,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.auth.providers.casdoor.models import CasdoorUser
 from app.core.requests import RemoteAPI
+from app.extensions.apps.om_bootstrap import dispatch
 from app.extensions.apps.om_bootstrap.app import app as om_bootstrap_app
 from app.extensions.apps.om_bootstrap.dispatch import step_scripts_dir
 from app.extensions.config import extensions_settings
@@ -74,15 +73,28 @@ def api_client(
     return TestClient(fastapi_app, raise_server_exceptions=False)
 
 
-@pytest.fixture
-def expired_step_script() -> Iterator[Path]:
-    """Yield a step script in the scratch directory, older than the download TTL.
+@pytest.fixture(autouse=True)
+def _private_step_scripts_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Give every test its own step-script scratch folder.
 
-    :return: The script's path, removed again after the test if still there.
+    The real folder sits under the system temp directory, which every xdist
+    worker shares, so another worker's sweep could remove a test's script
+    before the call under test does.
+
+    :param monkeypatch: The pytest fixture that owns the patch's teardown.
+    :param tmp_path: The test's own folder, which the scratch folder goes under.
     """
-    path = step_scripts_dir() / f"{uuid4()}_node00_verify_1.sh"
+    monkeypatch.setattr(dispatch, "gettempdir", lambda: str(tmp_path))
+
+
+@pytest.fixture
+def expired_step_script() -> Path:
+    """Write a step script into the scratch directory, older than the download TTL.
+
+    :return: The script's path.
+    """
+    path = step_scripts_dir() / "run-expired_node00_verify_1.sh"
     path.write_text("#!/bin/sh\n", encoding="utf-8")
     written_at = time.time() - extensions_settings.ARTIFACT_DOWNLOAD_TTL - 60
     os.utime(path, (written_at, written_at))
-    yield path
-    path.unlink(missing_ok=True)
+    return path

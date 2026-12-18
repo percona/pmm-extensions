@@ -351,15 +351,10 @@ class TestSweepExpiredStepScripts:
             attempt=FIRST_ATTEMPT,
         )
 
-        try:
-            dispatch.sweep_expired_step_scripts()
+        dispatch.sweep_expired_step_scripts()
 
-            assert not expired_step_script.exists()
-            assert fresh.exists()
-        finally:
-            dispatch.cleanup_step_script(
-                "run-fresh", "node00", "verify", attempt=FIRST_ATTEMPT
-            )
+        assert not expired_step_script.exists()
+        assert fresh.exists()
 
     def test_reads_the_configured_download_ttl(self) -> None:
         """Expire a script by the TTL in force, not by a fixed age."""
@@ -369,15 +364,10 @@ class TestSweepExpiredStepScripts:
         written_at = time.time() - configured_ttl - 60
         os.utime(path, (written_at, written_at))
 
-        try:
-            with patch.object(
-                extensions_settings, "ARTIFACT_DOWNLOAD_TTL", configured_ttl
-            ):
-                dispatch.sweep_expired_step_scripts()
+        with patch.object(extensions_settings, "ARTIFACT_DOWNLOAD_TTL", configured_ttl):
+            dispatch.sweep_expired_step_scripts()
 
-            assert not path.exists()
-        finally:
-            path.unlink(missing_ok=True)
+        assert not path.exists()
 
     def test_logs_instead_of_raising_when_the_directory_cannot_be_read(
         self, caplog: pytest.LogCaptureFixture
