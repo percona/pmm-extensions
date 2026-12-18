@@ -15,7 +15,7 @@
 
 """Define the model-first create form for the Unused Indexes app."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field
 
@@ -84,7 +84,7 @@ class UnusedIndexesForm(TaskFormModel):
         ),
     ] = None
     action: Annotated[
-        str,
+        Literal["invisible", "drop", "both"],
         Choices(
             options=(
                 ("invisible", "Make invisible"),

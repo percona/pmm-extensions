@@ -4446,6 +4446,11 @@
         "properties": {
           "action": {
             "default": "invisible",
+            "enum": [
+              "invisible",
+              "drop",
+              "both"
+            ],
             "title": "Action",
             "type": "string"
           },

@@ -21,7 +21,10 @@ real definition, reading the contract from the app's knobs. The fixtures it
 requests come from the plugins-tests root conftest.
 """
 
+from pydantic import ValidationError
+
 from app.extensions.apps.unused_indexes.app import app as unused_indexes_app
+from app.extensions.apps.unused_indexes.models import UnusedIndexesForm
 from tests.app.extensions.apps.framework.contract_suite import (
     DerivedRouterContractTests,
 )
@@ -31,3 +34,24 @@ class TestUnusedIndexesContract(DerivedRouterContractTests):
     """Assert the Unused Indexes app's derived HTTP surface, knob by knob."""
 
     app_def = unused_indexes_app
+
+
+def _action_is_rejected(value: str) -> bool:
+    """Tell whether the form rejects ``value`` as the ``action``."""
+    try:
+        UnusedIndexesForm.model_validate({"action": value})
+    except ValidationError as error:
+        return any(item["loc"][:1] == ("action",) for item in error.errors())
+    return False
+
+
+def test_action_accepts_the_three_statements() -> None:
+    """Accept each of the three statements as ``action``."""
+    assert not any(
+        _action_is_rejected(value) for value in ("invisible", "drop", "both")
+    )
+
+
+def test_action_rejects_any_other_value() -> None:
+    """Reject an ``action`` that is not one of the three statements."""
+    assert _action_is_rejected("typo")

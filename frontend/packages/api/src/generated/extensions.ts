@@ -12685,8 +12685,9 @@ export interface components {
       /**
        * Action
        * @default invisible
+       * @enum {string}
        */
-      action: string;
+      action: 'invisible' | 'drop' | 'both';
       /**
        * Alert On Fail
        * @default false

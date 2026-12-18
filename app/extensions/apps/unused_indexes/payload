@@ -16,7 +16,6 @@ import yaml
 from pymysql.cursors import DictCursor
 
 SECONDS_PER_DAY = 86400
-ER_SECURE_TRANSPORT_REQUIRED = 3159
 
 # sys.schema_unused_indexes excludes the mysql schema and the PRIMARY keys, but
 # not the other system schemas. A DDL statement on them fails for every user.
@@ -42,6 +41,21 @@ FK_BACKED_INDEX = """NOT EXISTS (
           AND ui.index_name      = s.INDEX_NAME
     )"""
 
+# The parent side of a foreign key needs an index on the referenced columns. MySQL
+# 5.7 and 8.0 accept a plain index there, and a DDL statement on it can fail.
+FK_REFERENCED_INDEX = """NOT EXISTS (
+    SELECT 1
+    FROM information_schema.KEY_COLUMN_USAGE kcu
+    JOIN information_schema.STATISTICS s
+        ON kcu.REFERENCED_TABLE_SCHEMA = s.TABLE_SCHEMA
+        AND kcu.REFERENCED_TABLE_NAME  = s.TABLE_NAME
+        AND kcu.REFERENCED_COLUMN_NAME = s.COLUMN_NAME
+    WHERE s.SEQ_IN_INDEX     = 1
+        AND ui.object_schema = s.TABLE_SCHEMA
+        AND ui.object_name   = s.TABLE_NAME
+        AND ui.index_name    = s.INDEX_NAME
+)"""
+
 
 def eprint(*args: object) -> None:
     """Write a progress line or an error to stderr, so stdout holds only the result."""
@@ -59,7 +73,7 @@ def split_names(value: object) -> set[str]:
 
 
 def connect(host: str, port: object, defaults_file: str) -> pymysql.connections.Connection:
-    """Connect with the credentials file, and retry with TLS if the server requires it."""
+    """Connect with the credentials file, which holds the credentials and any TLS settings."""
     options = {
         "read_default_file": os.path.expanduser(defaults_file),
         "host": host,
@@ -67,12 +81,7 @@ def connect(host: str, port: object, defaults_file: str) -> pymysql.connections.
         "connect_timeout": 5,
         "cursorclass": DictCursor,
     }
-    try:
-        return pymysql.connect(**options)
-    except pymysql.MySQLError as err:
-        if err.args and err.args[0] == ER_SECURE_TRANSPORT_REQUIRED:
-            return pymysql.connect(ssl={"check_hostname": False}, **options)
-        raise
+    return pymysql.connect(**options)
 
 
 def unused_indexes(
@@ -83,7 +92,11 @@ def unused_indexes(
 ) -> list[tuple[str, str, str]]:
     """Give the sorted list of (schema, table, index) that the instance never used."""
     excluded = list(SYSTEM_SCHEMAS) + sorted(set(ignore_schemas) - set(SYSTEM_SCHEMAS))
-    filters = [FK_BACKED_INDEX, f"ui.object_schema NOT IN ({', '.join(['%s'] * len(excluded))})"]
+    filters = [
+        FK_BACKED_INDEX,
+        FK_REFERENCED_INDEX,
+        f"ui.object_schema NOT IN ({', '.join(['%s'] * len(excluded))})",
+    ]
     params = list(excluded)
     for column, values in (("object_schema", schemas), ("object_name", tables)):
         if values:
@@ -148,7 +161,10 @@ def main() -> int:
         )
 
     if not candidates:
-        print("No unused index found.")
+        if quiet:
+            eprint("No unused index found.")
+        else:
+            print("No unused index found.")
         return 0
 
     if not quiet:
