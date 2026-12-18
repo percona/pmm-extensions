@@ -64,6 +64,7 @@ pip requirements by the dispatcher. It is imported lazily so that a run with
 ``probe_database`` false works on a host without it.
 """
 
+import hashlib
 import json
 import os
 import platform
@@ -77,6 +78,28 @@ import urllib.request
 from typing import Any
 
 DEFAULT_CONNECT_TIMEOUT_MS = 5000
+
+#: Non-secret mongod config options tracked in ``config_sha256``, as dotted paths.
+#: The hashed projection keeps only these, so a secret-bearing option (a keyFile or
+#: TLS/LDAP path or password) is never read, shipped, or hashed. The install's own
+#: config file writes net/storage/security/replication/processManagement/systemLog;
+#: dbPath, keyFile and the log path are carried as their own member facts instead.
+#: A set literal, not ``frozenset(...)``: the minifier aliases a ``frozenset`` call
+#: used twice, which collides with ``find_unregistered``'s own default.
+CONFIG_ALLOWLIST = {
+    "net.bindIp",
+    "net.port",
+    "net.tls.mode",
+    "storage.engine",
+    "replication.replSetName",
+    "sharding.clusterRole",
+    "security.authorization",
+    "security.clusterAuthMode",
+    "processManagement.fork",
+    "processManagement.pidFilePath",
+    "systemLog.destination",
+    "systemLog.logAppend",
+}
 
 #: Where an install puts mongod's data unless told otherwise: om_bootstrap's
 #: default ``data_path``, and the install form's. Free space is measured here, as
@@ -340,6 +363,95 @@ def parse_cluster_role(argv, config_path):
             return value
         return None
     return None
+
+
+def parse_keyfile_path(config_path):
+    """Read the keyFile path a mongod runs under, without a login.
+
+    Reads ``security.keyFile`` from the configuration file, the same credential-free
+    source :func:`parse_cluster_role` reads for the cluster role; only the path is
+    taken, never the keyFile's secret contents. A quoted value is read without its
+    quotes.
+
+    :param config_path: The configuration file the process was started with.
+    :return: The keyFile path, or ``None`` when the file names none.
+    """
+    if not config_path:
+        return None
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line.startswith("keyFile"):
+                    continue
+                remainder = line[len("keyFile") :].lstrip()
+                if remainder.startswith(":"):
+                    return remainder[1:].split("#")[0].strip().strip("\"'") or None
+    except OSError:
+        return None
+    return None
+
+
+def parse_config_options(config_path):
+    """Return the allowlisted mongod config options as a flat dotted map.
+
+    Reads the configuration file line by line, tracking block nesting by indentation,
+    and keeps only the options named in :data:`CONFIG_ALLOWLIST`; a secret-bearing
+    option is never retained, so nothing secret is hashed or shipped. A quoted value
+    keeps its text without the quotes, and an inline ``#`` comment is dropped.
+
+    :param config_path: The configuration file the process was started with.
+    :return: The allowlisted options, keyed by dotted path.
+    """
+    if not config_path:
+        return {}
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return {}
+    options = {}
+    stack = []
+    for raw_line in lines:
+        line = raw_line.rstrip("\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        key, _, remainder = stripped.partition(":")
+        key = key.strip().strip("\"'")
+        value = remainder.strip()
+        if not value:
+            stack.append((indent, key))
+            continue
+        parents = []
+        for _, parent_key in stack:
+            parents.append(parent_key)
+        parents.append(key)
+        dotted = ".".join(parents)
+        if dotted in CONFIG_ALLOWLIST:
+            options[dotted] = value.split(" #")[0].strip().strip("\"'")
+    return options
+
+
+def config_sha256(options):
+    """Hash the allowlisted config projection canonically, or ``None`` when empty.
+
+    Matches ``app.extensions.apps.shared.om.classification.config_sha256``: the hex
+    SHA-256 of the projection's canonical JSON, so the scan and the payload agree on a
+    config's digest. Returns ``None`` when no allowlisted option was read, so an
+    unreadable config yields no fact rather than the digest of an empty projection.
+
+    :param options: The allowlisted options from :func:`parse_config_options`.
+    :return: The hex digest, or ``None`` when ``options`` is empty.
+    """
+    if not options:
+        return None
+    canonical = json.dumps(options, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
 
 
 def collect_server_processes():
@@ -742,6 +854,27 @@ def probe(target, config, host_facts, processes=(), versions=None):
         record["database"] = None
         return record
 
+    config_path = process.get("config_path") if process else None
+    options = parse_config_options(config_path)
+    config_facts = {
+        "config_file": config_path,
+        "config_sha256": config_sha256(options),
+        "tls_mode": options.get("net.tls.mode"),
+        "keyfile_path": parse_keyfile_path(config_path),
+    }
+    # An uninstall-readiness scan reads the marker (the proof this is PMM's own) and
+    # the sizes of everything a teardown would remove, from this member's own paths.
+    if config.get("collect_removal"):
+        record["marker_run_id"] = read_marker()
+        record["removal_sizes"] = removal_sizes(
+            {
+                "data": options.get("storage.dbPath") or DEFAULT_DATA_PATH,
+                "config": config_path,
+                "keyfile": config_facts["keyfile_path"],
+                "log": options.get("systemLog.path"),
+                "marker": OM_MARKER_PATH,
+            }
+        )
     try:
         record["database"] = collect_database_facts(
             target,
@@ -759,6 +892,14 @@ def probe(target, config, host_facts, processes=(), versions=None):
         record["error_type"] = error_type
         record["error_code"] = None
         record["database"] = None
+
+    present = {key: value for key, value in config_facts.items() if value}
+    if present:
+        database = record.get("database")
+        if not isinstance(database, dict):
+            database = {}
+            record["database"] = database
+        database.update(present)
     return record
 
 
@@ -940,6 +1081,129 @@ def _free_bytes(path):
         return None
 
 
+#: Path of the on-host install marker ``om_bootstrap`` writes before the package
+#: manager runs (``install_package`` in SEP ``strategies/packages.py``), root-owned and
+#: surviving a successful install. It holds the install run id as plaintext. Uninstall
+#: reads it back to prove a deployment is PMM's own; an absent or empty marker is
+#: reported, not an error.
+OM_MARKER_PATH = "/etc/mongod.om-bootstrap"
+
+#: The PSMDB package family a PMM MongoDB install owns: the ``percona-server-mongodb``
+#: metapackage and its ``-`` dependencies, plus mongosh and the telemetry agent. PBM is
+#: not installed by this flow. The accepted-state ``Install.Packages`` record is the
+#: authority; this on-host set is the cross-check for what a teardown would remove.
+OWNED_PACKAGE_META = "percona-server-mongodb"
+OWNED_PACKAGES = ("percona-mongodb-mongosh", "percona-telemetry-agent")
+
+
+def read_marker(path=OM_MARKER_PATH):
+    """Return the install run id the on-host marker records, or ``None``.
+
+    The marker is the proof a deployment is PMM's own to remove, written as the run id
+    in plaintext. Missing or empty, the answer is ``None``: uninstall readiness treats
+    an absent marker as its own refusal, so the probe reports the absence rather than
+    failing the scan.
+
+    :param path: The marker file path.
+    :return: The run id the marker carries, or ``None``.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            run_id = handle.read().strip()
+    except OSError:
+        return None
+    return run_id or None
+
+
+def collect_owned_packages():
+    """Return the installed packages a PMM MongoDB install owns on this host.
+
+    Queries the host package manager for the PSMDB package family -- the
+    ``percona-server-mongodb`` metapackage and its dependencies, mongosh and the
+    telemetry agent. Best-effort: a host with no supported package manager, or a query
+    that fails, yields an empty list rather than aborting the record.
+
+    :return: The sorted names of owned packages installed on the host.
+    """
+    candidates = set(_query_packages(OWNED_PACKAGE_META + "*"))
+    for name in OWNED_PACKAGES:
+        candidates.update(_query_packages(name))
+    return sorted(name for name in candidates if _owns_package(name))
+
+
+def _owns_package(name):
+    """Return whether ``name`` is a package a PMM MongoDB install owns.
+
+    :param name: The installed package name to classify.
+    :return: Whether an uninstall would own and remove it.
+    """
+    return (
+        name == OWNED_PACKAGE_META
+        or name.startswith(OWNED_PACKAGE_META + "-")
+        or name in OWNED_PACKAGES
+    )
+
+
+def _query_packages(pattern):
+    """Return the installed package names matching ``pattern``, or an empty list.
+
+    :param pattern: The package-name glob the host package manager understands.
+    :return: The matching installed package names.
+    """
+    if shutil.which("dpkg-query"):
+        output = run_command(["dpkg-query", "-W", "-f", "${Package}\\n", pattern])
+    elif shutil.which("rpm"):
+        output = run_command(["rpm", "-qa", pattern])
+    else:
+        return []
+    if not output:
+        return []
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def _path_size(path):
+    """Return the total byte size at ``path``, recursing a directory, or ``None``.
+
+    :param path: The filesystem path to measure.
+    :return: The byte size, or ``None`` when the path is absent or cannot be read.
+    """
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+        if not os.path.isdir(path):
+            return None
+    except OSError:
+        return None
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                continue
+    return total
+
+
+def removal_sizes(paths):
+    """Return a label to byte-size mapping for each removal path that exists.
+
+    Informational only: the sizes a report shows an operator before a destructive
+    uninstall. A path that is absent or unreadable is omitted rather than reported as
+    zero, so "not there" and "empty" stay distinguishable.
+
+    :param paths: A label to path mapping of the files and directories removal covers.
+    :return: A label to byte-size mapping for the paths present on the host.
+    """
+    sizes = {}
+    for label, path in paths.items():
+        if not path:
+            continue
+        size = _path_size(path)
+        if size is not None:
+            sizes[label] = size
+    return sizes
+
+
 def main():
     """Print one JSON object for the host, then one per configured target.
 
@@ -977,7 +1241,7 @@ def main():
 
     # ``service: null`` is what marks this the host's own record. The consumer keys
     # service records by name, so a record with no name cannot be mistaken for one.
-    host_record = {
+    host_record: dict[str, Any] = {
         "service": None,
         "collected_at": int(time.time()),
         "status": STATUS_OK,
@@ -1005,6 +1269,24 @@ def main():
     host_record["unregistered_mongods"] = find_unregistered(
         processes, targets, matched_process_pids(processes, targets)
     )
+
+    # A scan request also carries the systemd units and PBM status it reads; the
+    # monitored sweep sends no scan_units, so this is skipped and its record unchanged.
+    scan_units = config.get("scan_units")
+    if scan_units:
+        systemd_units = {}
+        for unit in scan_units:
+            output = run_command(["systemctl", "show", unit])
+            if output is not None:
+                systemd_units[unit] = output
+        host_record["systemd_units"] = systemd_units
+        host_record["pbm_status"] = run_command(["pbm", "status", "--out", "json"])
+
+    # An uninstall-readiness scan reports what a teardown would own and remove. The
+    # packages are a host property; the marker and sizes are per member, below.
+    if config.get("collect_removal"):
+        host_record["owned_packages"] = collect_owned_packages()
+
     print(json.dumps(host_record, default=str), flush=True)
 
     for target in targets:
