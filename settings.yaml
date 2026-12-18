@@ -8,6 +8,11 @@ default:
     - "host.docker.internal"
   ALLOW_CONCURRENT_SESSIONS: False
   SECRET_KEY: "dev-only-not-for-production"  # Dev only; production must override
+  # Whether EXTENSIONS_INTERNAL_TOKEN authenticates a request carrying X-Forwarded-For. False
+  # refuses it through a reverse proxy that sets that header, as PMM's nginx does on every request
+  # to /extensions/. pmm-managed and the services call PMM Extensions directly; set True only where
+  # a token holder goes through such a proxy.
+  EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED: False
   LOGGING: WARNING  # LogLevel: DEBUG, INFO, WARNING, ERROR, CRITICAL
   SSL_CAFILE: null
   BASE_URL: null

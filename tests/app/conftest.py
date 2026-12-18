@@ -959,6 +959,7 @@ def make_request(
     method: str = "GET",
     authorization: str | None = None,
     endpoint: Callable[..., Any] | None = None,
+    forwarded_for: str | None = None,
 ) -> Request:
     """Build a minimal Request for dependencies that take one.
 
@@ -967,11 +968,15 @@ def make_request(
     :param endpoint: Handler to expose as the matched route's ``endpoint``. When
         omitted the scope carries no ``route`` key, which is what an unmatched
         request looks like.
+    :param forwarded_for: Value for the ``X-Forwarded-For`` header a reverse proxy
+        adds, if any.
     :return: A ``Request`` over the assembled scope.
     """
     headers: list[tuple[bytes, bytes]] = []
     if authorization is not None:
         headers.append((b"authorization", authorization.encode()))
+    if forwarded_for is not None:
+        headers.append((b"x-forwarded-for", forwarded_for.encode()))
     scope = {
         "type": "http",
         "headers": headers,
