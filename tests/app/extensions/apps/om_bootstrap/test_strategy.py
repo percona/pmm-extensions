@@ -13,10 +13,17 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Assert HostBootstrapState derives its status from its steps, not a stored field."""
+"""Assert the strategy module's own derived values: host status and the seed host."""
+
+import pytest
 
 from app.extensions.apps.om_bootstrap.strategy import (
+    BootstrapSpec,
+    choose_seed_host,
     HostBootstrapState,
+    InstallMethod,
+    MemberConfig,
+    OperatingSystem,
     StepRecord,
     StepStatus,
 )
@@ -88,7 +95,75 @@ class TestHostBootstrapStateStatus:
         state = HostBootstrapState(
             host="node00",
             steps=[StepRecord(name="only-step", status=StepStatus.SUCCEEDED)],
-            finalize_steps=[StepRecord(name="enable_auth")],
+            finalize_steps=[StepRecord(name="finalize_step")],
         )
 
         assert state.status == StepStatus.SUCCEEDED
+
+
+class TestChooseSeedHost:
+    """Assert the run initiates on a host no later member takes the primary from."""
+
+    def test_defaults_to_the_first_host(self) -> None:
+        """Pick the first host when every host has MongoDB's default settings."""
+        assert choose_seed_host(["node00", "node01", "node02"], {}) == "node00"
+
+    def test_skips_a_host_that_cannot_be_primary(self) -> None:
+        """Skip a priority-0 host, such as a hidden or delayed member."""
+        configs = {"node00": MemberConfig(priority=0, hidden=True)}
+
+        assert choose_seed_host(["node00", "node01"], configs) == "node01"
+
+    def test_picks_the_highest_priority(self) -> None:
+        """Pick the highest priority, so adding the others triggers no election."""
+        configs = {"node02": MemberConfig(priority=2)}
+
+        assert choose_seed_host(["node00", "node01", "node02"], configs) == "node02"
+
+    def test_keeps_run_order_among_equals(self) -> None:
+        """Pick the earliest host among those sharing the highest priority."""
+        configs = {
+            "node00": MemberConfig(priority=1),
+            "node01": MemberConfig(priority=3),
+            "node02": MemberConfig(priority=3),
+        }
+
+        assert choose_seed_host(["node00", "node01", "node02"], configs) == "node01"
+
+    def test_ignores_settings_for_hosts_outside_the_run(self) -> None:
+        """Choose only among ``hosts``, whatever else member_configs names."""
+        configs = {"node09": MemberConfig(priority=9)}
+
+        assert choose_seed_host(["node00"], configs) == "node00"
+
+    @pytest.mark.parametrize(
+        "config",
+        [MemberConfig(priority=0), MemberConfig(priority=0, votes=False)],
+    )
+    def test_refuses_when_no_host_can_be_primary(self, config: MemberConfig) -> None:
+        """Raise when every host has priority 0, leaving nothing to initiate on."""
+        with pytest.raises(ValueError, match="no host can be elected primary"):
+            choose_seed_host(["node00", "node01"], {"node00": config, "node01": config})
+
+
+class TestBootstrapSpecSeedHost:
+    """Assert a spec exposes the same seed choice and per-host defaults."""
+
+    def test_seed_host_follows_member_configs(self) -> None:
+        """Return :func:`choose_seed_host`'s pick for the spec's own hosts."""
+        spec = BootstrapSpec(
+            install_method=InstallMethod.PACKAGES,
+            os=OperatingSystem.UBUNTU,
+            mongodb_version="8.0",
+            replica_set_name="rs-test",
+            data_path="/var/lib/mongo",
+            log_path="/var/log/mongodb/mongod.log",
+            port=27017,
+            bind_ip="0.0.0.0",
+            hosts=["node00", "node01"],
+            member_configs={"node00": MemberConfig(priority=0)},
+        )
+
+        assert spec.seed_host == "node01"
+        assert spec.member_config("node00").priority == 0
+        assert spec.member_config("node01") == MemberConfig()

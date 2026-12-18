@@ -2025,9 +2025,8 @@ export interface paths {
      *         same host twice, has neither one nor three hosts, names an install
      *         method with no registered strategy, asks for a MongoDB version no
      *         release of ``request.os`` is supported for, ``member_configs`` names a
-     *         host outside ``hosts``, or ``member_configs`` leaves no host that both
-     *         votes and has a nonzero priority, since ``rs.initiate`` rejects a
-     *         config with no electable member.
+     *         host outside ``hosts``, gives a delayed member a vote, or leaves no host
+     *         that can be elected primary, which the replica set is initiated on.
      *     :return: The created run, every host's steps ``pending``.
      */
     post: operations['om_bootstrap_trigger_run_api_apps_om_bootstrap_runs_post'];
@@ -2088,9 +2087,7 @@ export interface paths {
      *     :class:`~app.extensions.apps.om_bootstrap.strategy.HostBootstrapState` this reads
      *     and writes. This route does not check that every run-level step has
      *     succeeded first — deciding *when* it is safe to call this is PMM's
-     *     stepper's job, not this route's (see the module docstring, and
-     *     :meth:`~app.extensions.apps.om_bootstrap.strategy.InstallStrategy.plan_finalize_steps`'s
-     *     own docstring for why that ordering matters at all).
+     *     stepper's job, not this route's (see the module docstring).
      *
      *     :param run: The path's run, read under its row lock.
      *     :param host: The host to dispatch the step on.
@@ -2218,9 +2215,9 @@ export interface paths {
      * @description Dispatch one run-level step now, targeting the run's seed host.
      *
      *     Same fire-and-forget shape as :func:`dispatch_run_step` — see its own
-     *     docstring. "Seed host" is ``run``'s first host, index 0, matching
-     *     :meth:`~app.extensions.apps.om_bootstrap.strategy.InstallStrategy.build_run_step`'s
-     *     own convention for where a run-level step actually executes.
+     *     docstring. The seed host is
+     *     :attr:`~app.extensions.apps.om_bootstrap.strategy.BootstrapSpec.seed_host`,
+     *     where every run-level step executes.
      *
      *     This route does not check that every per-host step succeeded first —
      *     deciding *when* it is safe to call this is PMM's stepper's job, not this
@@ -10741,9 +10738,7 @@ export interface components {
      *         :meth:`InstallStrategy.plan_finalize_steps` returned them — planned up
      *         front alongside ``steps``, but not dispatched until every run-level step
      *         has succeeded (PMM's stepper's call, mirroring how it gates run-level
-     *         steps on every host's ``steps`` first — see
-     *         :meth:`InstallStrategy.plan_finalize_steps`'s own docstring for why this
-     *         ordering exists at all).
+     *         steps on every host's ``steps`` first).
      */
     om_bootstrap__HostBootstrapState: {
       /**
@@ -10786,8 +10781,8 @@ export interface components {
      *     :param hidden: Whether this member is hidden from client read preference
      *         and ``db.hello()``'s own output.
      *     :param delay_secs: Seconds this member's data intentionally lags the
-     *         primary (``secondaryDelaySecs``). MongoDB requires ``priority`` 0 and
-     *         ``votes`` off whenever this is nonzero.
+     *         primary (``secondaryDelaySecs``). Nonzero only with ``priority`` 0; a
+     *         new run also needs ``votes`` off.
      *     :param bind_ip: The interface(s) this member's ``mongod`` listens on,
      *         overriding the run-level ``bind_ip`` for this host alone. ``None`` keeps
      *         the run's value. mongod also listens on ``127.0.0.1`` unless the value
@@ -10795,10 +10790,9 @@ export interface components {
      *         address and a three-member set has three different ones, so a single
      *         run-level value can only be ``0.0.0.0`` or wrong for two of the three.
      *     :raises ValueError: If ``priority``/``delay_secs`` are out of range, or a
-     *         non-voting, hidden, or delayed member names a nonzero ``priority`` —
-     *         each combination ``rs.initiate`` itself rejects, checked here so a bad
-     *         request fails at create time (422) rather than several steps into a
-     *         run.
+     *         non-voting, hidden, or delayed member names a nonzero ``priority``,
+     *         checked here so a bad request fails at create time (422) rather than
+     *         several steps into a run.
      */
     om_bootstrap__MemberConfig: {
       /** Bind Ip */
@@ -10870,12 +10864,16 @@ export interface components {
      *         see :func:`cancel_run`. PMM's stepper treats this the same as a step
      *         exhausting its retries (force every host's rollback), never something
      *         ``om_bootstrap`` itself acts on.
+     *     :param create_admin_user: Whether the administrator this run creates is the
+     *         customer's own; see :class:`TriggerRunRequest`'s own docstring.
      */
     om_bootstrap__RunResponse: {
       /** Bind Ip */
       bind_ip: string;
       /** Cancel Requested */
       cancel_requested: boolean;
+      /** Create Admin User */
+      create_admin_user: boolean;
       /** Data Path */
       data_path: string;
       /** Error */
@@ -10918,7 +10916,7 @@ export interface components {
      *
      *     The same shape serves both :attr:`HostBootstrapState.steps` (per-host) and
      *     :attr:`~app.extensions.apps.om_bootstrap.models.BootstrapRun.run_steps` (run-level,
-     *     e.g. ``rs_initiate`` — see :meth:`InstallStrategy.plan_run_steps`): neither
+     *     e.g. forming the replica set; see :meth:`InstallStrategy.plan_run_steps`): neither
      *     context needs a field the other doesn't, so one type covers both rather than
      *     two near-duplicates.
      *
@@ -11031,18 +11029,20 @@ export interface components {
      *     :param port: The port mongod listens on, on every host. Same default
      *         story as ``data_path``.
      *     :param bind_ip: The interface(s) mongod listens on, on every host.
-     *         Defaults to ``127.0.0.1``, keeping mongod's pre-auth window local to
-     *         the host unless the caller passes a wider address. mongod also listens
-     *         on ``127.0.0.1`` unless the value already reaches it.
+     *         Defaults to ``127.0.0.1``, reachable from the host alone unless the
+     *         caller passes a wider address. mongod also listens on ``127.0.0.1``
+     *         unless the value already reaches it.
      *     :param member_configs: Per-host replica-set member settings (election
      *         settings and bind address), keyed by entries of ``hosts``. A host
      *         missing from this mapping — including every host, when this is left
      *         empty — gets
      *         :class:`~app.extensions.apps.om_bootstrap.strategy.MemberConfig`'s own
      *         defaults.
-     *     :param create_admin_user: Whether to plan a ``create_admin_user`` run step,
-     *         creating the customer's own administrator with the ``root`` role. Its
-     *         credentials arrive with that step's dispatch, like every other secret.
+     *     :param create_admin_user: Whether the administrator the run creates, with
+     *         the ``root`` role, is the customer's own and kept once the run ends.
+     *         Without it the run creates a temporary administrator and drops it once
+     *         the replica set is formed. Either one's credentials arrive with the run
+     *         step's dispatch, like every other secret.
      */
     om_bootstrap__TriggerRunRequest: {
       /**

@@ -33,6 +33,7 @@ from app.extensions.apps.om_bootstrap.models import BootstrapRun
 from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
     InstallMethod,
+    MemberConfig,
     OperatingSystem,
     StepRecord,
 )
@@ -41,6 +42,7 @@ __all__ = [
     "dump_host_states",
     "dump_run_steps",
     "parse_host_states",
+    "parse_member_configs",
     "parse_run_steps",
     "to_models_install_method",
     "to_models_os",
@@ -176,3 +178,16 @@ def dump_run_steps(steps: list[StepRecord]) -> list[dict[str, Any]]:
     :return: One plain-JSON dict per step, in the same order.
     """
     return [step.model_dump(mode="json") for step in steps]
+
+
+def parse_member_configs(run: BootstrapRun) -> dict[str, MemberConfig]:
+    """Parse a run's persisted ``member_configs`` document back into typed settings.
+
+    :param run: The run whose ``member_configs`` document to parse.
+    :return: One :class:`~app.extensions.apps.om_bootstrap.strategy.MemberConfig`
+        per host the run named.
+    """
+    return {
+        host: MemberConfig.model_validate(config)
+        for host, config in run.member_configs.items()
+    }

@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Share the scaffolding every om_bootstrap API test module needs."""
+"""Share the scaffolding om_bootstrap's test modules need."""
 
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
@@ -31,6 +31,14 @@ from app.extensions.deps import (
 
 #: The app's mount point, which every route in these tests hangs off.
 BASE = "/api/apps/om_bootstrap"
+
+#: The credentials ``initiate_replica_set`` needs, with stand-in passwords.
+INITIATE_PARAMS: dict[str, str] = {
+    "admin_username": "dba",
+    "admin_password": "admin-secret",
+    "monitoring_username": "pmm",
+    "monitoring_password": "monitoring-secret",
+}
 
 
 def api_client(

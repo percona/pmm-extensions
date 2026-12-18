@@ -78,9 +78,11 @@ from app.extensions.apps.om_bootstrap.persistence import (
     dump_host_states,
     dump_run_steps,
     parse_host_states,
+    parse_member_configs,
     parse_run_steps,
 )
 from app.extensions.apps.om_bootstrap.strategy import (
+    choose_seed_host,
     HostBootstrapState,
     StepRecord,
     StepStatus,
@@ -252,10 +254,9 @@ async def reconcile_run(tasks_api: RemoteAPI, run: BootstrapRun) -> bool:
     (:func:`~app.extensions.apps.om_bootstrap.dispatch.cleanup_step_script`) is removed
     as part of reconciling it, win or lose — nothing downstream needs it once
     the dispatch that read it is done. The run-level steps' scripts are named
-    under the run's first host regardless of which host actually ran them —
-    see :func:`~app.extensions.apps.om_bootstrap.dispatch.step_script_filename`, and
-    :meth:`~app.extensions.apps.om_bootstrap.strategy.InstallStrategy.build_run_step`'s
-    own docstring for why that host is always the target.
+    under the host they ran on,
+    :func:`~app.extensions.apps.om_bootstrap.strategy.choose_seed_host`'s pick
+    (see :func:`~app.extensions.apps.om_bootstrap.dispatch.step_script_filename`).
 
     Skips the SUCCEEDED inference once ``run.cancel_requested`` is set: without
     this, a cancel that lands just as the last step finishes — or whose
@@ -271,7 +272,11 @@ async def reconcile_run(tasks_api: RemoteAPI, run: BootstrapRun) -> bool:
     """
     states = parse_host_states(run)
     run_steps = parse_run_steps(run)
-    seed_host = states[0].host if states else None
+    seed_host = (
+        choose_seed_host([state.host for state in states], parse_member_configs(run))
+        if states
+        else None
+    )
     changed, run_steps_changed = await asyncio.gather(
         _reconcile_step_list_per_host(tasks_api, run, states),
         _reconcile_step_list(tasks_api, run, seed_host, run_steps),
