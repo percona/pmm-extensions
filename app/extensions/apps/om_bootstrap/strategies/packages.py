@@ -1210,7 +1210,7 @@ class PackagesInstallStrategy:
         ``PRIMARY`` or ``SECONDARY``. Without ``spec.create_admin_user`` the
         administrator is temporary and dropped as the last command. Once signed
         in as the administrator, the seed calls an election (``replSetStepUp``)
-        whenever another member is primary as it adds a member or drops the
+        whenever it is not the writable primary as it adds a member or drops the
         administrator. Each member keeps its index in ``hosts`` as its ``_id``.
         See :data:`_INITIATE_REPLICA_SET_JS` for what a repeated attempt does;
         its "already done" check relies on PMM sending the same administrator
