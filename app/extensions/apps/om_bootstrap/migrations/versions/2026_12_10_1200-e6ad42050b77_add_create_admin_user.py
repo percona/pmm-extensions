@@ -23,7 +23,7 @@ Hand-written, matching this table's own prior migrations' note on why:
 autogenerate proposes a wrong diff against it.
 
 Whether the administrator the run creates is the customer's own, kept once
-the run ends. Defaults to `false`: a temporary administrator, dropped once
+the run ends. Defaults to ``false``: a temporary administrator, dropped once
 the replica set is formed.
 """
 
