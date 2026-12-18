@@ -1006,13 +1006,14 @@ const sc = JSON.parse(process.env.SCENARIO);
 const st = {
   setName: sc.setName || null, members: [...(sc.members || [])], users: {...(sc.users || {})},
   notPrimary: sc.notPrimary || 0, addFailures: sc.addFailures || 0, joining: sc.joining || 0,
+  secondary: Boolean(sc.secondary), stepUpFailures: sc.stepUpFailures || 0,
 };
 const calls = [];
 const said = [];
 let clock = 0;
 let signedIn = null;
 const fail = (codeName, code) => Object.assign(new Error(codeName || 'error ' + code), { codeName, code });
-const primary = () => Boolean(st.setName) && st.notPrimary === 0 && !sc.neverPrimary;
+const primary = () => Boolean(st.setName) && st.notPrimary === 0 && !sc.neverPrimary && !st.secondary;
 const requireWrite = () => { if (!primary()) throw fail('NotWritablePrimary', 10107); };
 const admin = {
   auth(user, pwd) {
@@ -1040,6 +1041,16 @@ const context = {
       if (st.setName && st.notPrimary > 0) st.notPrimary -= 1;
       return { setName: st.setName, isWritablePrimary: primary() };
     },
+    adminCommand(command) {
+      calls.push(['adminCommand', Object.keys(command)[0]]);
+      if (signedIn !== sc.rootUser) throw fail('Unauthorized', 13);
+      if (sc.neverPrimary || st.stepUpFailures > 0) {
+        st.stepUpFailures -= 1;
+        throw fail('CommandFailed', 125);
+      }
+      st.secondary = false;
+      return { ok: 1 };
+    },
   },
   rs: {
     initiate(config) {
@@ -1059,7 +1070,7 @@ const context = {
       const joining = st.joining > 0;
       if (joining) st.joining -= 1;
       return { members: st.members.map((name, i) => ({
-        name, stateStr: i === 0 ? 'PRIMARY' : (joining ? 'STARTUP2' : 'SECONDARY') })) };
+        name, stateStr: i === 0 && primary() ? 'PRIMARY' : (joining && i > 0 ? 'STARTUP2' : 'SECONDARY') })) };
     },
   },
 };
@@ -1081,7 +1092,8 @@ def _run_initiate_script(action: StepAction, **scenario: object) -> dict:
     :param scenario: The mocked mongod's starting state: ``setName``, ``members``,
         ``users`` (name to password), ``unseenUsers`` (users ``getUser`` misses),
         ``rootUser``, ``notPrimary`` (hello calls before it is primary),
-        ``neverPrimary``, ``addFailures`` and ``joining``.
+        ``neverPrimary``, ``secondary`` (another member is primary until this one
+        steps up), ``stepUpFailures``, ``addFailures`` and ``joining``.
     :return: The calls the script made, what it printed, the error it threw, and
         the users, members and mocked time spent waiting at the end.
     """
@@ -1344,6 +1356,38 @@ class TestInitiateReplicaSetScript:
         assert out["threw"] is None
         assert out["waitedMs"] == 2000  # noqa: PLR2004
         assert [c[1] for c in out["calls"] if c[0] == "add"] == _HOSTS[1:]
+
+    def test_steps_up_to_add_a_member_while_another_is_primary(self) -> None:
+        """Call an election, again after a refused one, rather than wait for a primary that is not this member."""
+        out = self._run(
+            create_admin_user=True,
+            setName="rs-test",
+            members=_HOSTS[:2],
+            users=_USERS,
+            secondary=True,
+            stepUpFailures=1,
+        )
+
+        assert out["threw"] is None
+        assert out["calls"] == [
+            ["auth", "dba"],
+            ["adminCommand", "replSetStepUp"],
+            ["adminCommand", "replSetStepUp"],
+            ["add", "node02:27017"],
+        ]
+        assert out["members"] == _HOSTS
+
+    def test_steps_up_to_drop_the_temporary_administrator(self) -> None:
+        """Drop the administrator from a seed that is SECONDARY while every member is up."""
+        out = self._run(setName="rs-test", members=_HOSTS, users=_USERS, secondary=True)
+
+        assert out["threw"] is None
+        assert out["calls"] == [
+            ["auth", "dba"],
+            ["adminCommand", "replSetStepUp"],
+            ["dropUser", "dba"],
+        ]
+        assert out["users"] == ["pmm"]
 
     def test_waits_for_every_member_to_join(self) -> None:
         """Report success only once every member is PRIMARY or SECONDARY."""

@@ -699,6 +699,11 @@ function membersReady() {
 function waitForPrimary() {
   waitUntil(Date.now() + plan.primaryWaitMs, () => db.hello().isWritablePrimary, 'this member to become primary');
 }
+function primaryOrStepUp() {
+  if (db.hello().isWritablePrimary) return true;
+  tolerate(['CommandFailed'], () => db.adminCommand({replSetStepUp: 1}));
+  return false;
+}
 function signIn(user) {
   return tolerate(['AuthenticationFailed'], () => admin.auth(user.user, user.pwd));
 }
@@ -727,14 +732,14 @@ function main() {
   const deadline = Date.now() + plan.membersWaitMs;
   for (const member of plan.others) {
     waitUntil(deadline, () => rs.conf().members.some((m) => m.host === member.host)
-      || (db.hello().isWritablePrimary
+      || (primaryOrStepUp()
         && tolerate(['ConfigurationInProgress', 'CurrentConfigNotCommittedYet'], () => rs.add(member))),
       member.host + ' to join the replica set');
   }
   waitUntil(deadline, membersReady, 'every member to become PRIMARY or SECONDARY');
   say('every member is PRIMARY or SECONDARY');
   if (plan.dropAdmin) {
-    waitForPrimary();
+    waitUntil(Date.now() + plan.primaryWaitMs, primaryOrStepUp, 'this member to become primary');
     admin.dropUser(plan.admin.user);
     say('dropped the temporary administrator');
   }
@@ -1201,9 +1206,13 @@ class PackagesInstallStrategy:
         the localhost exception, signs in as it to create PMM's monitoring user,
         adds every other member with its settings, and waits until each is
         ``PRIMARY`` or ``SECONDARY``. Without ``spec.create_admin_user`` the
-        administrator is temporary and dropped as the last command. Each member
-        keeps its index in ``hosts`` as its ``_id``. See
-        :data:`_INITIATE_REPLICA_SET_JS` for what a repeated attempt does.
+        administrator is temporary and dropped as the last command. Once signed
+        in as the administrator, the seed calls an election (``replSetStepUp``)
+        whenever another member is primary as it adds a member or drops the
+        administrator. Each member keeps its index in ``hosts`` as its ``_id``.
+        See :data:`_INITIATE_REPLICA_SET_JS` for what a repeated attempt does;
+        its "already done" check relies on PMM sending the same administrator
+        password on every attempt of a run.
 
         :param hosts: Every member, in run order.
         :param spec: The run's bootstrap spec.
