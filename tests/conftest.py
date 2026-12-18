@@ -19,7 +19,7 @@
 it has to exist before the first module that touches ``settings`` is imported.
 This runs at conftest import, which pytest performs ahead of collecting the
 modules beneath it, and it is minted rather than pinned in
-``[tool.pytest.ini_options] env`` so no working key is committed. Test data is
+``[tool.pytest] env`` so no working key is committed. Test data is
 per-run and never leaves the process, so a key that differs between runs and
 between parallel workers costs nothing.
 

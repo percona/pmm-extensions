@@ -124,10 +124,7 @@ def test_dump_pins_every_setting_the_suite_pins():
     derivation.
     """
     config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    expected = {
-        entry.split("=", 1)[0]
-        for entry in config["tool"]["pytest"]["ini_options"]["env"]
-    }
+    expected = {entry.split("=", 1)[0] for entry in config["tool"]["pytest"]["env"]}
 
     assert set(dump_openapi._pytest_env_pins()) == expected
 
@@ -195,7 +192,7 @@ def test_malformed_pin_is_rejected_rather_than_silently_dropped(monkeypatch, tmp
     """
     broken = tmp_path / "pyproject.toml"
     broken.write_text(
-        '[tool.pytest.ini_options]\nenv = ["ENV_FILE=tests/pytest.env", "OOPS"]\n',
+        '[tool.pytest]\nenv = ["ENV_FILE=tests/pytest.env", "OOPS"]\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(dump_openapi, "REPO_ROOT", tmp_path)
@@ -226,7 +223,7 @@ def test_unmodelled_pytest_env_syntax_is_rejected(
     """
     broken = tmp_path / "pyproject.toml"
     broken.write_text(
-        f"[tool.pytest.ini_options]\nenv = [{entry}]\n",
+        f"[tool.pytest]\nenv = [{entry}]\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(dump_openapi, "REPO_ROOT", tmp_path)

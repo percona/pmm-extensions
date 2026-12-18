@@ -116,7 +116,7 @@ SUITE_ENV_OVERRIDES = (
     "EXTENSIONS__MESSAGES__LEVEL",
     "EXTENSIONS_INTERNAL_TOKEN",
 )
-"""Names ``[tool.pytest.ini_options] env`` injects for the app suite.
+"""Names ``[tool.pytest] env`` injects for the app suite.
 
 They target the same settings fields the profile carries, so leaving them set
 would overlay the file under test with a second auth provider and a narrower
