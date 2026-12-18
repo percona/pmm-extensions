@@ -31,8 +31,8 @@ Per-member election settings (priority, votes, hidden, delayed) come from
 ``spec.member_configs``. TLS is still future scope, same as encryption at rest
 (``security.enableEncryption``/``encryptionKeyFile``) — ``_mongod_config``
 below writes only ``security.authorization``/``keyFile`` (intra-cluster auth),
-on from mongod's first start, never an encryption block, so a run today gets
-neither.
+on for every mongod started on the config this run writes, never an encryption
+block, so a run today gets neither.
 
 Rollback never touches a MongoDB this run did not install: ``pre_check``
 refuses a host that already has one (:data:`CONFIG_PATH`, a non-empty
@@ -1019,12 +1019,14 @@ class PackagesInstallStrategy:
     def _configure_mongod(self, spec: BootstrapSpec, host: str) -> StepAction:
         """Write ``mongod.conf`` enabling replication, authorization and the keyFile.
 
-        Authorization is on from mongod's first start, so no member ever answers
-        a client that has not authenticated, beyond what MongoDB allows without
-        credentials. :data:`KEY_FILE_PATH` is already on disk, planted by
-        ``distribute_keyfile`` just before this step. The first user is created
-        over MongoDB's localhost exception by :data:`INITIATE_REPLICA_SET`, on
-        the seed alone.
+        Authorization is on for every mongod started on the config this step
+        writes, so once ``start_service`` restarts it no member answers a client
+        that has not authenticated, beyond what MongoDB allows without
+        credentials. On Ubuntu, the mongod the package's post-install starts
+        keeps the package's default config until that restart. The step before,
+        ``distribute_keyfile``, plants :data:`KEY_FILE_PATH`. The first user is
+        created over MongoDB's localhost exception by
+        :data:`INITIATE_REPLICA_SET`, on the seed alone.
 
         Also creates ``spec.data_path``, owned by ``mongod``, rather than
         assuming the package's own post-install already did — confirmed
