@@ -364,3 +364,21 @@ class TestThePayloadRunsOnOldPython:
         assert find_unregistered(
             [matched, unmatched, registered, stranger], targets, frozenset({1})
         ) == [unmatched, stranger]
+
+
+class TestPbmConfigFlags:
+    """Set the PBM collection flags and requirement only when a scan asks for them."""
+
+    def test_collect_pbm_and_pbm_read_set_the_config_keys(self) -> None:
+        """Place ``collect_pbm`` and ``pbm_read`` in the config when both are requested."""
+        config = json.loads(build_config([], collect_pbm=True, pbm_read=True))
+
+        assert config["collect_pbm"] is True
+        assert config["pbm_read"] is True
+
+    def test_flags_absent_by_default(self) -> None:
+        """Leave the PBM keys out of the config when the scan does not ask for them."""
+        config = json.loads(build_config([]))
+
+        assert "collect_pbm" not in config
+        assert "pbm_read" not in config

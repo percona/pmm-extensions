@@ -1,0 +1,465 @@
+# Copyright (C) 2026 Percona LLC
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+"""Test the payload's PBM host facts, connection resolution and cluster read.
+
+The connection string the agent uses is resolved on the host and never enters the
+record, a log line or an argument list. Each test that resolves one asserts the string
+is absent from what the probe returns, and the config reducer keeps only an allowlist of
+non-secret fields.
+"""
+
+import time
+from typing import Any
+
+import pytest
+
+from app.extensions.apps.om_inventory.payload import probe
+
+#: A connection string with a password, used across the redaction and resolution tests.
+URI = "mongodb://pbm:s3cr3t-pw@127.0.0.1:27017/?authSource=admin"
+PASSWORD = "s3cr3t-pw"
+
+
+class TestReducePbmConfig:
+    """Reduce a raw ``pbm config`` to the non-secret allowlist, secrets as three states."""
+
+    def test_s3_keeps_allowlisted_fields_and_drops_the_rest(self) -> None:
+        """Keep the s3 allowlist, drop an unknown field and a non-storage secret."""
+        config = {
+            "storage": {
+                "type": "s3",
+                "s3": {
+                    "region": "us-east-1",
+                    "bucket": "b",
+                    "prefix": "p",
+                    "maxUploadParts": 10000,
+                    "unknownField": "dropped",
+                    "credentials": {"access-key-id": "***", "secret-access-key": "***"},
+                },
+            },
+            "pitr": {"enabled": True},
+            "topLevelSecret": "dropped",
+        }
+
+        reduced = probe.reduce_pbm_config(config)
+
+        fields = reduced["storage"]["fields"]
+        assert fields == {
+            "region": "us-east-1",
+            "bucket": "b",
+            "prefix": "p",
+            "maxUploadParts": 10000,
+        }
+        assert reduced["pitr.enabled"] is True
+        assert "topLevelSecret" not in reduced
+
+    def test_endpoint_url_user_info_is_stripped(self) -> None:
+        """Strip user info from a kept URL so a credential in it cannot pass through."""
+        config = {
+            "storage": {
+                "type": "s3",
+                "s3": {"endpointUrl": "https://key:secret@minio.example:9000"},
+            }
+        }
+
+        reduced = probe.reduce_pbm_config(config)
+
+        assert (
+            reduced["storage"]["fields"]["endpointUrl"]
+            == "https://***@minio.example:9000"
+        )
+
+    @pytest.mark.parametrize(
+        ("present", "expected"),
+        [
+            ("set", probe.PBM_SECRET_SET),
+            ("empty", probe.PBM_SECRET_NOT_SET),
+            ("absent", probe.PBM_SECRET_NOT_SET),
+        ],
+    )
+    def test_secret_state_when_credentials_block_present(
+        self, present: str, expected: str
+    ) -> None:
+        """Report a masked value as set, an empty or absent key as not set."""
+        credentials: dict[str, str] = {}
+        if present == "set":
+            credentials["access-key-id"] = "***"
+        elif present == "empty":
+            credentials["access-key-id"] = ""
+        config = {"storage": {"type": "s3", "s3": {"credentials": credentials}}}
+
+        reduced = probe.reduce_pbm_config(config)
+
+        assert reduced["storage"]["secrets"]["credentials.access-key-id"] == expected
+
+    def test_release_before_2_13_omits_credentials_as_not_reported(self) -> None:
+        """Report a secret as not reported when the whole credentials block is absent."""
+        config = {"storage": {"type": "s3", "s3": {"bucket": "b"}}}
+
+        reduced = probe.reduce_pbm_config(config)
+
+        secrets = reduced["storage"]["secrets"]
+        assert secrets["credentials.access-key-id"] == probe.PBM_SECRET_NOT_REPORTED
+        assert secrets["credentials.secret-access-key"] == probe.PBM_SECRET_NOT_REPORTED
+
+    @pytest.mark.parametrize(
+        ("storage_type", "block", "secret_path"),
+        [
+            ("azure", {"account": "a", "container": "c"}, "credentials.key"),
+            ("gcs", {"bucket": "b"}, "credentials.privateKey"),
+            ("filesystem", {"path": "/data"}, None),
+            ("oci", {"namespace": "ns", "bucket": "b"}, "privateKey"),
+        ],
+    )
+    def test_every_storage_type_reduces(
+        self, storage_type: str, block: dict[str, str], secret_path: str | None
+    ) -> None:
+        """Reduce each storage type the allowlist knows, reporting its secret paths."""
+        config = {"storage": {"type": storage_type, storage_type: block}}
+
+        reduced = probe.reduce_pbm_config(config)
+
+        assert reduced["storage"]["type"] == storage_type
+        if secret_path is not None:
+            assert secret_path in reduced["storage"]["secrets"]
+
+    def test_non_mapping_input_returns_none(self) -> None:
+        """Return None for output that is not a mapping, rather than raising."""
+        assert probe.reduce_pbm_config("not a dict") is None
+
+
+class TestRedactPbm:
+    """Replace every form of the connection string in captured text with a marker."""
+
+    def test_redacts_exact_string_password_and_any_uri(self) -> None:
+        """Redact the exact string, its password and a second unrelated URI."""
+        text = f"used {URI}; password {PASSWORD}; also mongodb://other:pw@h:1/db"
+
+        result = probe._redact_pbm(text, URI)
+
+        assert URI not in result
+        assert PASSWORD not in result
+        assert "other:pw" not in result
+        assert "<redacted>" in result
+
+    def test_none_text_passes_through(self) -> None:
+        """Return the input unchanged when there is no text to redact."""
+        assert probe._redact_pbm("", URI) == ""
+
+
+class TestRunPbm:
+    """Run ``pbm`` with the string in the environment only, redacting both streams."""
+
+    def test_uri_goes_in_env_not_argv_and_streams_are_redacted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pass the string through PBM_MONGODB_URI and keep it out of argv and output."""
+        captured: dict[str, Any] = {}
+
+        def fake_run(args, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs["env"]
+            return type(
+                "R",
+                (),
+                {"stdout": f"connected to {URI}", "stderr": URI, "returncode": 0},
+            )()
+
+        monkeypatch.setattr(probe.subprocess, "run", fake_run)
+
+        result = probe.run_pbm(["status", "-o", "json"], URI, time.monotonic() + 60)
+
+        assert URI not in captured["args"]
+        assert captured["env"]["PBM_MONGODB_URI"] == URI
+        assert URI not in result["stdout"]
+        assert URI not in result["stderr"]
+        assert "<redacted>" in result["stdout"]
+
+    def test_past_the_deadline_reports_timeout_without_running(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Report a timeout and run nothing once the budget is spent."""
+        ran = False
+
+        def fake_run(*args, **kwargs):
+            nonlocal ran
+            ran = True
+
+        monkeypatch.setattr(probe.subprocess, "run", fake_run)
+
+        result = probe.run_pbm(["status"], URI, time.monotonic() - 1)
+
+        assert ran is False
+        assert result["exit"] is None
+        assert result["stderr"] == "timeout"
+
+    def test_a_hanging_call_reports_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Report a timeout when the call exceeds its per-call budget."""
+
+        def fake_run(*args, **kwargs):
+            raise probe.subprocess.TimeoutExpired(cmd="pbm", timeout=15)
+
+        monkeypatch.setattr(probe.subprocess, "run", fake_run)
+
+        result = probe.run_pbm(["status"], URI, time.monotonic() + 60)
+
+        assert result["exit"] is None
+        assert result["stderr"] == "timeout"
+
+
+class TestUriParsing:
+    """Read the user name and whether a database is named, never the password."""
+
+    @pytest.mark.parametrize(
+        ("uri", "user"),
+        [
+            (URI, "pbm"),
+            ("mongodb://127.0.0.1:27017/?authSource=admin", None),
+            ("mongodb+srv://u:p@host/db", "u"),
+        ],
+    )
+    def test_uri_user(self, uri: str, user: str | None) -> None:
+        """Read the user name, or None when the string carries no user info."""
+        assert probe._uri_user(uri) == user
+
+    @pytest.mark.parametrize(
+        ("uri", "names_db"),
+        [
+            ("mongodb://pbm:pw@h:1/?authSource=admin", False),
+            ("mongodb://pbm:pw@h:1/admin?authSource=admin", True),
+            ("mongodb://pbm:pw@h:1", False),
+        ],
+    )
+    def test_uri_names_database(self, uri: str, *, names_db: bool) -> None:
+        """Report a non-empty path after the host list as a named database."""
+        assert probe._uri_names_database(uri) is names_db
+
+
+def _unit(**overrides: str) -> dict[str, str]:
+    """Return pbm-agent unit properties with a running main pid, overridable per test."""
+    unit = {"MainPID": "400", "ActiveState": "active"}
+    unit.update(overrides)
+    return unit
+
+
+class TestResolvePbmConnection:
+    """Resolve the string by PBM's precedence, keeping it out of the facts.
+
+    Each case patches the host reads (``_systemd_show``, ``_read_proc_bytes``, the file
+    and stat helpers) and asserts the resolved facts carry no connection string.
+    """
+
+    def _patch_show(
+        self, monkeypatch: pytest.MonkeyPatch, unit: dict[str, str], execstart: str
+    ) -> None:
+        def fake_show(name: str, properties: str) -> dict[str, str]:
+            if "ExecStart" in properties:
+                return {"ExecStart": execstart}
+            return unit
+
+        monkeypatch.setattr(probe, "_systemd_show", fake_show)
+
+    def test_environment_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Resolve from the agent's environment and report the env source."""
+        self._patch_show(monkeypatch, _unit(), "/usr/bin/pbm-agent")
+        monkeypatch.setattr(
+            probe,
+            "_read_proc_bytes",
+            lambda _pid, name: (
+                b"/usr/bin/pbm-agent\x00"
+                if name == "cmdline"
+                else f"PBM_MONGODB_URI={URI}".encode() + b"\x00"
+            ),
+        )
+
+        uri, facts = probe._resolve_pbm_connection(_unit())
+
+        assert uri == URI
+        assert facts["uri_source"] == "env"
+        assert facts["uri_user"] == "pbm"
+        assert facts["read_reason"] is None
+        assert PASSWORD not in str(facts)
+
+    def test_command_line_is_not_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Refuse to read when the string is on the command line, and flag it."""
+        self._patch_show(monkeypatch, _unit(), "/usr/bin/pbm-agent --mongodb-uri=x")
+        monkeypatch.setattr(
+            probe,
+            "_read_proc_bytes",
+            lambda _pid, _name: b"pbm-agent\x00--mongodb-uri=x\x00",
+        )
+
+        uri, facts = probe._resolve_pbm_connection(_unit())
+
+        assert uri is None
+        assert facts["uri_on_command_line"] is True
+        assert facts["read_reason"] == "uri_on_command_line"
+
+    def test_file_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Resolve from the agent's config file and report the file source."""
+        self._patch_show(monkeypatch, _unit(), "/usr/bin/pbm-agent -f /etc/pbm.conf")
+        monkeypatch.setattr(
+            probe, "_read_proc_bytes", lambda _pid, _name: b"pbm-agent\x00"
+        )
+        monkeypatch.setattr(
+            probe, "_connection_file_facts", lambda _path, _pid: ("pbm", "600")
+        )
+        monkeypatch.setattr(
+            probe, "_uri_from_config_file", lambda _path, _pid: (URI, None)
+        )
+
+        uri, facts = probe._resolve_pbm_connection(_unit())
+
+        assert uri == URI
+        assert facts["uri_source"] == "file"
+        assert facts["uri_path"] == "/etc/pbm.conf"
+        assert facts["uri_mode"] == "600"
+
+    def test_no_privilege(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Report no privilege when a proc read is refused, with no facts resolved."""
+        self._patch_show(monkeypatch, _unit(), "/usr/bin/pbm-agent")
+
+        def deny(pid: int, name: str) -> bytes:
+            raise PermissionError
+
+        monkeypatch.setattr(probe, "_read_proc_bytes", deny)
+
+        uri, facts = probe._resolve_pbm_connection(_unit())
+
+        assert uri is None
+        assert facts["read_reason"] == "no_privilege"
+        assert facts["uri_user"] is None
+
+    def test_bad_connection_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Report a bad connection file when the config cannot be parsed."""
+        self._patch_show(monkeypatch, _unit(), "/usr/bin/pbm-agent -f /etc/pbm.conf")
+        monkeypatch.setattr(
+            probe, "_read_proc_bytes", lambda _pid, _name: b"pbm-agent\x00"
+        )
+        monkeypatch.setattr(
+            probe, "_connection_file_facts", lambda _path, _pid: (None, None)
+        )
+        monkeypatch.setattr(
+            probe,
+            "_uri_from_config_file",
+            lambda _path, _pid: (None, "bad_connection_file"),
+        )
+
+        uri, facts = probe._resolve_pbm_connection(_unit())
+
+        assert uri is None
+        assert facts["read_reason"] == "bad_connection_file"
+
+    def test_no_connection_string(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Report no connection string when neither env nor a file flag gives one."""
+        self._patch_show(monkeypatch, _unit(), "/usr/bin/pbm-agent")
+        monkeypatch.setattr(
+            probe, "_read_proc_bytes", lambda _pid, _name: b"pbm-agent\x00"
+        )
+
+        uri, facts = probe._resolve_pbm_connection(_unit())
+
+        assert uri is None
+        assert facts["read_reason"] == "no_connection_string"
+
+    def test_stopped_agent_plain_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Resolve the user from a plain file while stopped, without attempting a read."""
+        self._patch_show(
+            monkeypatch, _unit(MainPID="0"), "/usr/bin/pbm-agent -f /etc/pbm.conf"
+        )
+        monkeypatch.setattr(
+            probe, "_uri_from_config_file", lambda _path, _pid: (URI, None)
+        )
+
+        uri, facts = probe._resolve_pbm_connection(_unit(MainPID="0"))
+
+        assert uri is None
+        assert facts["read_reason"] == "agent_not_running"
+        assert facts["uri_user"] == "pbm"
+        assert PASSWORD not in str(facts)
+
+    def test_stopped_agent_encrypted_credential(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Report an encrypted credential as unreadable while the agent is stopped."""
+        unit = _unit(MainPID="0", LoadCredentialEncrypted="pbm-uri:/run/creds/pbm-uri")
+        self._patch_show(monkeypatch, unit, "/usr/bin/pbm-agent")
+
+        uri, facts = probe._resolve_pbm_connection(unit)
+
+        assert uri is None
+        assert facts["read_reason"] == "encrypted_while_stopped"
+        assert facts["uri_user"] is None
+
+
+class TestCollectPbmCluster:
+    """Read the status sections and the config, reducing the config on the host."""
+
+    def test_reads_every_section_and_reduces_config(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Return a result per status section and the reduced config."""
+
+        def fake_run_pbm(args, uri, deadline):
+            if args[0] == "config":
+                return {
+                    "stdout": '{"storage": {"type": "s3", "s3": {"bucket": "b"}}}',
+                    "stderr": "",
+                    "exit": 0,
+                    "truncated": False,
+                }
+            return {"stdout": "{}", "stderr": "", "exit": 0, "truncated": False}
+
+        monkeypatch.setattr(probe, "run_pbm", fake_run_pbm)
+        monkeypatch.setattr(probe, "_pbm_cli_version", lambda: "2.17.0")
+
+        cluster = probe.collect_pbm_cluster(URI)
+
+        assert set(cluster["sections"]) == set(probe.PBM_STATUS_SECTIONS)
+        assert cluster["config"]["storage"]["fields"]["bucket"] == "b"
+        assert cluster["cli_version"] == "2.17.0"
+
+    def test_bad_config_output_does_not_raise(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Return a null config and an error when the config output is unparseable."""
+
+        def fake_run_pbm(args, uri, deadline):
+            return {"stdout": "not json", "stderr": "", "exit": 0, "truncated": False}
+
+        monkeypatch.setattr(probe, "run_pbm", fake_run_pbm)
+        monkeypatch.setattr(probe, "_pbm_cli_version", lambda: "2.17.0")
+
+        cluster = probe.collect_pbm_cluster(URI)
+
+        assert cluster["config"] is None
+        assert cluster["config_error"]
+
+
+class TestUnitReadStaysSafe:
+    """Keep ExecStart, Environment and SetCredential out of the host-facts unit read."""
+
+    def test_pbm_unit_properties_exclude_the_string_bearing_ones(self) -> None:
+        """Request only the leak-safe unit properties for the host facts."""
+        requested = probe.PBM_UNIT_PROPERTIES.split(",")
+
+        assert "ExecStart" not in requested
+        assert "Environment" not in requested
+        assert not any(prop.startswith("SetCredential") for prop in requested)
+        assert "ActiveState" in requested
+        assert "MainPID" in requested
