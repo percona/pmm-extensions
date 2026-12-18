@@ -3,7 +3,7 @@
 pipeline {
 	agent {
 		node {
-			label 'stream9'
+			label 'agent-amd64-ondemand'
 		}
 	}
 
@@ -19,7 +19,7 @@ pipeline {
 		booleanParam(
 			name: 'pushImageDocker',
 			defaultValue: false,
-			description: 'Push the image to Docker Hub: release candidates to perconalab/pmm-extensions, everything else to percona/pmm-extensions'
+			description: 'Push the image to Docker Hub: stable releases to percona/pmm-extensions, everything else to perconalab/pmm-extensions'
 		)
 		string(
 			name: 'customImageTag',
@@ -57,7 +57,6 @@ pipeline {
 					],
 					userRemoteConfigs: [
 						[
-							credentialsId: '9024f3ea-4c7e-46a6-acf5-4b2c768f0930',
 							url: 'https://github.com/percona/pmm-extensions.git'
 						]
 					]
@@ -89,18 +88,18 @@ pipeline {
 
 					env.IMAGE_TAG = env.GIT_TAG
 					env.IMAGE_ALIAS_TAGS = ''
-					def releaseCandidate = false
+					def stableRelease = false
 					if (env.GIT_TAG ==~ /^v\d+\.\d+\.\d+$/) {
 						def version = env.GIT_TAG.substring(1)
 						def parts = version.tokenize('.')
 						env.IMAGE_TAG = version
 						env.IMAGE_ALIAS_TAGS = "${parts[0]}.${parts[1]} ${parts[0]} latest"
+						stableRelease = true
 					} else if (env.GIT_TAG ==~ /^v\d+\.\d+\.\d+rc\d+$/) {
 						def rcAt = env.GIT_TAG.lastIndexOf('rc')
 						def version = env.GIT_TAG.substring(1, rcAt)
 						env.IMAGE_TAG = "${version}-rc${env.GIT_TAG.substring(rcAt + 2)}"
 						env.IMAGE_ALIAS_TAGS = "${version}-rc"
-						releaseCandidate = true
 					}
 
 					def customTag = (params.customImageTag ?: '').trim()
@@ -119,14 +118,14 @@ pipeline {
 						env.GIT_TAG = customTag
 						env.IMAGE_TAG = customTag
 						env.IMAGE_ALIAS_TAGS = ''
-						releaseCandidate = false
+						stableRelease = false
 						env.RELEASE_VER = customTag
 						sh "git tag -f -- \"${customTag}\" HEAD"
 						echo "Using custom image tag: ${customTag}"
 					}
 
-					env.DOCKER_HUB_ORG = releaseCandidate ? 'perconalab' : 'percona'
-					env.DOCKER_HUB_CREDENTIALS_ID = releaseCandidate ? 'PMM_EXTENSIONS_PERCONALAB_DOCKER_HUB_WRITE_TOKEN' : 'PMM_EXTENSIONS_DOCKER_HUB_WRITE_TOKEN'
+					env.DOCKER_HUB_ORG = stableRelease ? 'percona' : 'perconalab'
+					env.DOCKER_HUB_CREDENTIALS_ID = stableRelease ? 'PMM_EXTENSIONS_DOCKER_HUB_WRITE_TOKEN' : 'PMM_EXTENSIONS_PERCONALAB_DOCKER_HUB_WRITE_TOKEN'
 				}
 			}
 		}
@@ -219,7 +218,7 @@ pipeline {
 
 	post {
 		always {
-			cleanWs()
+			deleteDir()
 		}
 	}
 }

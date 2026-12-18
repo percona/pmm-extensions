@@ -14,6 +14,36 @@ via `make changelog-add TICKET=PMM-NNNNN SECTION=<section> MSG="..."` where
 See `changelog.d/README.md` for the full workflow.
 -->
 
+## [v3.12.0] - 2026-12-16
+
+### Added
+
+- PMM-15683: The settings API reports each setting's declared constraints as a `constraints` object: inclusive and exclusive numeric bounds (`ge`, `gt`, `le`, `lt`), `multiple_of`, and `min_length`, `max_length` and `pattern`. Numeric bounds are in the unit the value is reported in, and `constraints` is `null` when a setting declares none.
+
+### Changed
+
+- PMM-15974: Operations Inventory no longer records a MongoDB service's storage engine: reading it needs a login, and the scan no longer makes one. For the same reason, a MongoDB 8.1 or later server with authentication enabled no longer reports its running version to the scan, since it answers `buildInfo` only after a login.
+
+### Breaking Changes
+
+- PMM-15683: Operations for MongoDB now gives each inventory setting a range: `SCHEDULE` from 10 minutes to 1 day, in minutes, hours or days; `TASK_TIMEOUT` from 60 to 300 seconds; `POLL_INTERVAL` from 1 to 30; `REPO_TIMEOUT` from 2 to 30; `CONNECT_TIMEOUT` from 1 to 30; `MAX_CONCURRENT_PROBES` from 1 to 8; `RUN_RETENTION` from 10 to 1000; and `STALE_RUN_AFTER` up to a day. `REPO_TIMEOUT` and `CONNECT_TIMEOUT` together may take at most half of `TASK_TIMEOUT`, and the rule that `POLL_INTERVAL` must not exceed `TASK_TIMEOUT` is dropped because no values within the ranges can break it. A value outside its range, or a `REPO_TIMEOUT` and `CONNECT_TIMEOUT` over half of `TASK_TIMEOUT`, that v3.10.0 accepted under `EXTENSIONS.OM_INVENTORY` in `settings.yaml` or the `EXTENSIONS__OM_INVENTORY__*` environment variables now stops PMM Extensions from starting, for every app and not only Operations for MongoDB, until it is fixed: the startup error names the field and its range, or the fields and the relationship. Check both before upgrading: `REPO_TIMEOUT=30`, `CONNECT_TIMEOUT=30` and `TASK_TIMEOUT=60` are each in range but break the relationship. A PATCH through the admin settings router that sets a value outside its range answers 422. An override stored before the upgrade that falls outside its range is ignored: the field runs on its YAML, environment or default value, and a warning naming it is logged on every settings refresh, so a schedule stored in seconds falls back to the deployment's schedule, 10 minutes by default.
+
+### Configuration Changes
+
+- PMM-15974: The `EXTENSIONS.OM_INVENTORY.CREDENTIALS_PATH` setting is removed: the Operations Inventory probe no longer connects to MongoDB with credentials, so it reads no credential file. A deployment that set the key should drop it.
+
+### Fixed
+
+- PMM-15683: A setting written one field at a time (a `PARENT__leaf` override) is now validated as the whole setting it produces. The settings API refuses with 422 a PATCH or DELETE that would leave that setting invalid, and applies two changes to one such setting one after the other, so the second is judged against the first: if the first takes longer than 5 seconds, the second answers 503 and changes nothing. Stored field overrides that together fail the setting's validation are ignored with a warning, so the setting keeps its whole-setting override if one is stored, and the deployment's value otherwise.
+- PMM-15923: An Operations MongoDB install on an Ubuntu node no longer leaves the downloaded packages behind. The Percona Server for MongoDB .debs and their dependencies used to stay in `/var/cache/apt/archives/`, after a successful install and after a rollback alike, and `percona-release`'s .deb stayed in `/tmp`. apt now downloads them into a directory of the install's own, `/var/cache/om-bootstrap`, which the install deletes once it succeeds and the rollback deletes after a failure. A run abandoned before its rollback leaves it until the next install on that node. The .debs already in apt's own cache are left alone. The repository step removes `percona-release`'s .deb whether it succeeds, fails or times out.
+- SEP-2204: Report custom UI metadata for apps with standalone custom pages.
+
+### Security
+
+- PMM-15974: Operations Inventory scans no longer read the node-side `~/.mongodb_uri` credential file. The on-host probe collects OS, process and unauthenticated database facts only, and reads a config server's role from `sharding.clusterRole` in the mongod config file rather than by logging in; PMM resolves the authenticated cluster role from the MongoDB exporter's metrics. A scan no longer requires a standing plaintext MongoDB credential on each monitored host.
+- PMM-16042: Downloading a file from a task's run now only serves files inside that task's output folder, and refuses any other path with 400 Bad Request.
+- SEP-2130: Saving a credential-bearing endpoint URL in the settings admin (`NOMAD__endpoint`, `PMM__endpoint`, `INVENTORY_ENDPOINT`, `TASKS_ENDPOINT`) no longer leaves the typed password on screen until the page is reloaded: after a successful save the edit field shows the URL with its password masked, the same value as *Current*. A save that fails still keeps the typed URL in the field so it can be corrected, and saving the masked URL back unchanged keeps the stored password. A masked URL that changes anything else, such as the host or path, is rejected, so changing the URL requires re-entering the password. An empty path and a bare `/` count as the same path, so adding or removing only that root slash still keeps the stored URL and its password.
+
 ## [v3.11.0] - 2026-11-26
 
 ### Added
@@ -958,7 +988,8 @@ See `changelog.d/README.md` for the full workflow.
 - SEP-701: Update `aiohttp` to 3.13.3
 - SEP-728: Update `python-multipart` to 0.0.22
 
-[Unreleased]: https://github.com/percona/pmm-extensions/compare/v3.11.0...HEAD
+[Unreleased]: https://github.com/percona/pmm-extensions/compare/v3.12.0...HEAD
+[v3.12.0]: https://github.com/percona/pmm-extensions/compare/v3.11.0...v3.12.0
 [v3.11.0]: https://github.com/percona/pmm-extensions/compare/v3.10.0...v3.11.0
 [v3.10.0]: https://github.com/percona/pmm-extensions/compare/v0.13.1...v3.10.0
 [v0.13.1]: https://github.com/percona/SEP/compare/v0.13.0...v0.13.1

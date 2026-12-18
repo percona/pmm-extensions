@@ -3,7 +3,7 @@
 pipeline {
 	agent {
 		node {
-			label 'stream9'
+			label 'agent-amd64-ondemand'
 		}
 	}
 
@@ -57,7 +57,6 @@ pipeline {
 					],
 					userRemoteConfigs: [
 						[
-							credentialsId: '9024f3ea-4c7e-46a6-acf5-4b2c768f0930',
 							url: 'https://github.com/percona/pmm-extensions.git'
 						]
 					]
@@ -185,7 +184,7 @@ pipeline {
 
 	post {
 		always {
-			cleanWs()
+			deleteDir()
 		}
 	}
 }

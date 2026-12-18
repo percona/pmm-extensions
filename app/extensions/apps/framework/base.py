@@ -93,7 +93,8 @@ class BaseApp(BaseModel):
     :param nav_icon: The sidebar icon key; ``None`` falls back to the frontend's
         default app icon.
     :param enabled: The seed-time enabled default; stamped by the registry.
-    :param custom_ui: Whether the app ships a bespoke React UI.
+    :param custom_ui: Whether the generic schema-driven page alone cannot render
+        the app as built, including when the app passes its own props to that page.
     :param api_router: The plugin's JSON ``APIRouter``, when it exposes one.
     :param app_schema: The plugin's schema definition, aliased ``schema`` for
         authoring; ``None`` for legacy-wrapped apps.
