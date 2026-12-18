@@ -562,7 +562,7 @@ class TestBuildStep:
         command = " ".join(action.command)
         assert 'path: "/var/log/mongodb/mongod.log"' in command
 
-    def test_configure_mongod_turns_authorization_on_from_the_first_start(
+    def test_configure_mongod_turns_authorization_on_before_any_user_exists(
         self,
     ) -> None:
         """Start mongod with authorization and the keyFile, before any user exists."""
