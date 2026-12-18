@@ -36,11 +36,15 @@ from app.extensions.apps.om_bootstrap.strategies import packages
 from app.extensions.apps.om_bootstrap.strategies.packages import (
     _mongosh_eval_command,
     _with_loopback,
+    build_uninstall_action,
     CONFIG_PATH,
     KEY_FILE_PATH,
+    MONGOD_UNIT,
+    MONGOD_UNIT_LOG_DIR,
     OWNERSHIP_MARKER_PATH,
     PackagesInstallStrategy,
     PID_FILE_PATH,
+    PSMDB_PACKAGE,
 )
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
@@ -52,6 +56,7 @@ from app.extensions.apps.om_bootstrap.strategy import (
     StepAction,
     StepRecord,
     StepStatus,
+    UninstallStepKind,
 )
 from app.extensions.apps.shared.om.task_failure import describe_task_failure
 from app.tasks.execution.executors.nomad.steps import NomadStep
@@ -1654,14 +1659,30 @@ class TestBuildRollbackStep:
             )
 
     def test_remove_data_removes_the_marker_last(self) -> None:
-        """Remove the marker after everything else, so a retried rollback still runs."""
+        """Remove the marker after the data path, so a retried rollback still runs."""
         action = PackagesInstallStrategy().build_rollback_step(
             "remove_data", "node00", _spec(OperatingSystem.UBUNTU)
         )
 
-        lines = _body(action.command).strip().splitlines()
-        assert lines[-2] == "rm -rf /var/lib/mongo"
-        assert lines[-1] == f"rm -f {OWNERSHIP_MARKER_PATH}"
+        body = _body(action.command)
+        assert body.strip().splitlines()[-1] == f"rm -f {OWNERSHIP_MARKER_PATH}"
+        assert 'rm -rf -- "$real"' in body
+        assert body.index('rm -rf -- "$real"') < body.index(
+            f"rm -f {OWNERSHIP_MARKER_PATH}"
+        )
+
+    def test_remove_data_refuses_an_unsafe_path(self) -> None:
+        """Guard the data removal against a symlink, the filesystem root or a mount point."""
+        body = _body(
+            PackagesInstallStrategy()
+            .build_rollback_step("remove_data", "node00", _spec(OperatingSystem.UBUNTU))
+            .command
+        )
+
+        assert '[ -L "$d" ]' in body
+        assert 'realpath -- "$d"' in body
+        assert '[ "$real" != / ]' in body
+        assert 'mountpoint -q -- "$real"' in body
 
     def test_unknown_rollback_step_name_raises(self) -> None:
         """Reject a forward step name as a rollback step; no silent no-op."""
@@ -1700,7 +1721,7 @@ def _recording_bin(
     outputs: dict[str, str] | None = None,
     real: tuple[str, ...] = (),
 ) -> Path:
-    """Build a ``PATH`` directory with ``cat``/``rm``/``awk`` and fakes that log their argv.
+    """Build a ``PATH`` directory with the real tools a rollback step runs and fakes that log their argv.
 
     Each fake appends its name and arguments to ``calls.log`` in ``tmp_path``.
 
@@ -1713,7 +1734,7 @@ def _recording_bin(
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for tool in ("cat", "rm", "awk", *real):
+    for tool in ("cat", "rm", "rmdir", "awk", "realpath", "mountpoint", *real):
         found = shutil.which(tool)
         assert found is not None
         (bin_dir / tool).symlink_to(found)
@@ -2581,3 +2602,285 @@ class TestInstallManifest:
     def test_reads_the_channel_from_the_major_version(self) -> None:
         """Select the channel from major.minor, so a patch version maps the same."""
         assert packages.install_manifest("8.0.4").repo == "psmdb-80"
+
+
+class TestBuildUninstallAction:
+    """Assert the uninstall actions reuse the install rollback builders."""
+
+    _OWNER = UUID("11111111-1111-1111-1111-111111111111")
+    _DATA_PATH = "/var/lib/mongo"
+
+    def _stop_body(self) -> str:
+        """Return the shell body of the uninstall-stop action."""
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_STOP,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=self._DATA_PATH,
+        )
+        assert action.command[:2] == ["sh", "-c"]
+        return action.command[2]
+
+    def _remove_body(self, os_: OperatingSystem = OperatingSystem.UBUNTU) -> str:
+        """Return the shell body of the uninstall-remove action."""
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_REMOVE,
+            owner_run_id=self._OWNER,
+            os_=os_,
+            data_path=self._DATA_PATH,
+        )
+        assert action.command[:2] == ["sh", "-c"]
+        return action.command[2]
+
+    def test_stop_disables_mongod_behind_the_marker_guard(self) -> None:
+        """Stop and disable mongod only on a host this install still owns."""
+        body = self._stop_body()
+
+        assert f"systemctl disable --now {MONGOD_UNIT}" in body
+        assert OWNERSHIP_MARKER_PATH in body
+        assert str(self._OWNER) in body
+
+    def test_remove_is_one_action_under_one_token(self) -> None:
+        """Compose the whole removal into a single host action."""
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_REMOVE,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=self._DATA_PATH,
+        )
+
+        assert action.command[0] == "sh"
+
+    def test_remove_runs_every_teardown_builder(self) -> None:
+        """Remove the config, keyFile, package and data in the composed action."""
+        body = self._remove_body()
+
+        assert f"rm -f {CONFIG_PATH}" in body
+        assert f"rm -f {KEY_FILE_PATH}" in body
+        assert PSMDB_PACKAGE in body
+        assert self._DATA_PATH in body
+
+    def test_remove_takes_the_data_and_marker_last(self) -> None:
+        """Order the data directory and the ownership marker after every other step."""
+        body = self._remove_body()
+
+        assert (
+            body.index(f"rm -f {CONFIG_PATH}")
+            < body.index(f"rm -f {KEY_FILE_PATH}")
+            < body.index(PSMDB_PACKAGE)
+            < body.index(self._DATA_PATH)
+            < body.rindex(OWNERSHIP_MARKER_PATH)
+        )
+
+    def test_remove_reuses_the_path_safe_data_removal(self) -> None:
+        """Keep the committed symlink and mount-point refusals in the composed action."""
+        body = self._remove_body()
+
+        assert "refusing to remove symlinked data path" in body
+        assert "refusing to remove mount point" in body
+        assert "rm -rf -- " in body
+
+    def test_remove_clears_mongods_log_files_before_the_data(self) -> None:
+        """Remove the log, its rotated copies and the unit's stdout/stderr first."""
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_REMOVE,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=self._DATA_PATH,
+            log_path="/srv/logs/mongod.log",
+        )
+        body = action.command[2]
+
+        assert "rm -f -- /srv/logs/mongod.log /srv/logs/mongod.log.*" in body
+        assert f"rm -f -- {MONGOD_UNIT_LOG_DIR}/mongod.stdout" in body
+        assert "/srv/logs/mongod.stdout" in body
+        assert body.index("/srv/logs/mongod.log") < body.index(self._DATA_PATH)
+        assert body.index(PSMDB_PACKAGE) < body.index("/srv/logs/mongod.log")
+
+    def test_remove_without_a_log_path_still_clears_the_units_files(self) -> None:
+        """Remove the packaged unit's stdout/stderr for a plan sealed without a log path."""
+        body = self._remove_body()
+
+        assert f"rm -f -- {MONGOD_UNIT_LOG_DIR}/mongod.stdout" in body
+        assert "mongod.log" not in body
+
+    def test_remove_is_marker_guarded(self) -> None:
+        """Do nothing unless the host's marker still holds the owning install run."""
+        body = self._remove_body()
+
+        assert OWNERSHIP_MARKER_PATH in body
+        assert str(self._OWNER) in body
+
+    def test_remove_uses_the_hosts_package_manager(self) -> None:
+        """Purge with dnf on Rocky and apt-get on Ubuntu."""
+        assert "dnf remove" in self._remove_body(OperatingSystem.ROCKY)
+        assert "apt-get remove" in self._remove_body(OperatingSystem.UBUNTU)
+
+
+class TestUninstallMarkerPreflight:
+    """Run the uninstall actions for real to prove the marker preflight's three ways."""
+
+    _OWNER = UUID("11111111-1111-1111-1111-111111111111")
+    _DATA_PATH = "/var/lib/mongo"
+
+    @pytest.fixture
+    def marker(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """Point the ownership marker at a scratch file and return its path."""
+        path = tmp_path / "mongod.om-bootstrap"
+        monkeypatch.setattr(packages, "OWNERSHIP_MARKER_PATH", str(path))
+        return path
+
+    def _calls(self, tmp_path: Path) -> list[str]:
+        """Return the faked commands the action actually ran."""
+        log = tmp_path / "calls.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def _run_stop(self, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+        """Build and run the uninstall-stop action against ``tmp_path``'s fakes."""
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_STOP,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=self._DATA_PATH,
+        )
+        return _run_step(action, tmp_path, _recording_bin(tmp_path, ["systemctl"]))
+
+    def test_stop_runs_when_the_marker_holds_the_owning_run(
+        self, tmp_path: Path, marker: Path
+    ) -> None:
+        """Stop mongod on a host whose marker still holds the owning install run."""
+        marker.write_text(f"{self._OWNER}\n")
+
+        result = self._run_stop(tmp_path)
+
+        assert result.returncode == 0, result.stderr
+        assert self._calls(tmp_path) == [f"systemctl disable --now {MONGOD_UNIT}"]
+
+    def test_stop_is_a_no_op_success_when_the_marker_is_absent(
+        self, tmp_path: Path, marker: Path
+    ) -> None:
+        """Succeed without touching mongod when the marker is already gone."""
+        assert not marker.exists()
+
+        result = self._run_stop(tmp_path)
+
+        assert result.returncode == 0, result.stderr
+        assert self._calls(tmp_path) == []
+
+    def test_stop_fails_when_the_marker_holds_another_run(
+        self, tmp_path: Path, marker: Path
+    ) -> None:
+        """Refuse to stop mongod on a host that now holds a different install."""
+        marker.write_text(f"{OTHER_RUN_ID}\n")
+
+        result = self._run_stop(tmp_path)
+
+        assert result.returncode != 0
+        assert self._calls(tmp_path) == []
+        assert str(OTHER_RUN_ID) in result.stderr
+
+    def test_remove_refuses_a_reused_host_and_removes_nothing(
+        self, tmp_path: Path, marker: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Leave a reused host's install intact when the sealed remove plan is stale."""
+        config = tmp_path / "mongod.conf"
+        config.write_text("net: {}\n")
+        monkeypatch.setattr(packages, "CONFIG_PATH", str(config))
+        marker.write_text(f"{OTHER_RUN_ID}\n")
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_REMOVE,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=str(tmp_path / "data"),
+        )
+
+        result = _run_step(
+            action, tmp_path, _recording_bin(tmp_path, ["systemctl", "apt-get"])
+        )
+
+        assert result.returncode != 0
+        assert self._calls(tmp_path) == []
+        assert config.exists()
+        assert marker.read_text() == f"{OTHER_RUN_ID}\n"
+
+
+class TestUninstallRemovesLogs:
+    """Run the uninstall-remove action for real against scratch paths."""
+
+    _OWNER = UUID("11111111-1111-1111-1111-111111111111")
+
+    @pytest.fixture
+    def host(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """Point every host path the removal touches at a scratch directory.
+
+        Returns the log directory, holding mongod's log, a rotated copy and the
+        unit's stdout/stderr, as an install leaves it.
+        """
+        root = tmp_path / "host"
+        log_dir = root / "var-log-mongodb"
+        log_dir.mkdir(parents=True)
+        for name in (
+            "mongod.log",
+            "mongod.log.2026-11-27T10-00-00",
+            "mongod.stdout",
+            "mongod.stderr",
+        ):
+            (log_dir / name).write_text("x\n")
+        marker = root / "mongod.om-bootstrap"
+        marker.write_text(f"{self._OWNER}\n")
+        monkeypatch.setattr(packages, "OWNERSHIP_MARKER_PATH", str(marker))
+        monkeypatch.setattr(packages, "CONFIG_PATH", str(root / "mongod.conf"))
+        monkeypatch.setattr(packages, "KEY_FILE_PATH", str(root / "mongod.key"))
+        monkeypatch.setattr(packages, "MONGOD_UNIT_LOG_DIR", str(log_dir))
+        return log_dir
+
+    def _remove(
+        self, tmp_path: Path, host: Path, attempt: int = 1
+    ) -> subprocess.CompletedProcess[str]:
+        """Build and run the uninstall-remove action with the scratch log path.
+
+        Each attempt gets its own work directory, for the fakes and the script.
+        """
+        work = tmp_path / f"work-{attempt}"
+        work.mkdir()
+        action = build_uninstall_action(
+            UninstallStepKind.UNINSTALL_REMOVE,
+            owner_run_id=self._OWNER,
+            os_=OperatingSystem.UBUNTU,
+            data_path=str(tmp_path / "host" / "data"),
+            log_path=str(host / "mongod.log"),
+        )
+        return _run_step(action, work, _recording_bin(work, ["apt-get"]))
+
+    def test_remove_deletes_the_logs_and_the_emptied_directory(
+        self, tmp_path: Path, host: Path
+    ) -> None:
+        """Leave no log file and no empty log directory behind."""
+        result = self._remove(tmp_path, host)
+
+        assert result.returncode == 0, result.stderr
+        assert not host.exists()
+        assert not (tmp_path / "host" / "mongod.om-bootstrap").exists()
+
+    def test_remove_keeps_a_directory_that_holds_other_files(
+        self, tmp_path: Path, host: Path
+    ) -> None:
+        """Remove only mongod's own files, never what else lives beside them."""
+        (host / "other.log").write_text("keep\n")
+
+        result = self._remove(tmp_path, host)
+
+        assert result.returncode == 0, result.stderr
+        assert sorted(path.name for path in host.iterdir()) == ["other.log"]
+
+    def test_remove_is_a_no_op_success_once_the_logs_are_gone(
+        self, tmp_path: Path, host: Path
+    ) -> None:
+        """Let a resumed teardown run again over a host it already cleared."""
+        assert self._remove(tmp_path, host).returncode == 0
+        marker = tmp_path / "host" / "mongod.om-bootstrap"
+        marker.write_text(f"{self._OWNER}\n")
+
+        result = self._remove(tmp_path, host, attempt=2)
+
+        assert result.returncode == 0, result.stderr

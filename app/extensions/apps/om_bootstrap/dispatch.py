@@ -81,8 +81,12 @@ __all__ = [
     "ROOT_INTERPRETER",
     "cleanup_run_scripts",
     "cleanup_step_script",
+    "cleanup_token_script",
     "dispatch_step",
+    "post_step_script",
     "step_scripts_dir",
+    "token_script_filename",
+    "write_argv_script",
 ]
 
 #: The pre-seeded system task that runs an artifact-downloaded script as root.
@@ -206,29 +210,74 @@ def _write_private(path: Path, data: bytes) -> None:
             os.close(fd)
 
 
-async def write_step_script(
-    run_id: str, host: str, step_name: str, action: StepAction
-) -> tuple[Path, str]:
-    """Write a step's script into the scratch directory.
+async def _write_script_file(filename: str, action: StepAction) -> tuple[Path, str]:
+    """Write a step's script into the scratch directory under ``filename``.
 
     The write itself runs off the event loop (:func:`asyncio.to_thread`): this
-    is awaited directly from every ``:dispatch`` route handler, and a blocking
-    disk write here would stall every other request that worker is serving for
-    its duration.
+    is awaited directly from a request handler, and a blocking disk write here
+    would stall every other request that worker is serving for its duration.
 
-    :param run_id: The bootstrap run this step belongs to.
-    :param host: The node name being bootstrapped.
-    :param step_name: The step's name.
+    :param filename: The script's name within :func:`step_scripts_dir`.
     :param action: The step's action.
     :return: The written file's path, and its MD5 digest —
         :class:`~app.extensions.snippets.models.snippet.SnippetExecutionMeta` requires
         the digest to verify the download on the executor side.
     """
     data = build_step_script(action).encode("utf-8")
-    path = step_scripts_dir() / step_script_filename(run_id, host, step_name)
+    path = step_scripts_dir() / filename
     await asyncio.to_thread(_write_private, path, data)
     digest = hashlib.md5(data, usedforsecurity=False).hexdigest()
     return path, digest
+
+
+async def write_step_script(
+    run_id: str, host: str, step_name: str, action: StepAction
+) -> tuple[Path, str]:
+    """Write a bootstrap run/host/step's script into the scratch directory.
+
+    :param run_id: The bootstrap run this step belongs to.
+    :param host: The node name being bootstrapped.
+    :param step_name: The step's name.
+    :param action: The step's action.
+    :return: The written file's path and its MD5 digest.
+    """
+    return await _write_script_file(
+        step_script_filename(run_id, host, step_name), action
+    )
+
+
+def token_script_filename(executor_token: str) -> str:
+    """Name the script file for one dispatch, keyed by its executor token.
+
+    The token-keyed counterpart to :func:`step_script_filename`, for a step
+    dispatched through the shared Operations executor adapter rather than
+    om_bootstrap's own run/host/step routes: the adapter has only the dispatch's
+    executor token to name the artifact by.
+
+    :param executor_token: The dispatch's executor token.
+    :return: The script's filename, unique within :func:`step_scripts_dir`.
+    """
+    return f"token_{executor_token}.sh"
+
+
+async def write_argv_script(
+    executor_token: str, argv: list[str], *, timeout_s: int | None = None
+) -> tuple[Path, str]:
+    """Write a dispatch's argv as a root script named by its executor token.
+
+    :param executor_token: The dispatch's executor token, naming the script.
+    :param argv: The command line to run on the host.
+    :param timeout_s: How long the step may run before it is killed, or ``None``
+        for :class:`~app.extensions.apps.om_bootstrap.strategy.StepAction`'s own
+        default.
+    :return: The written file's path and its MD5 digest.
+    """
+    action = (
+        StepAction(command=argv)
+        if timeout_s is None
+        else StepAction(command=argv, timeout_s=timeout_s)
+    )
+    return await _write_script_file(token_script_filename(executor_token), action)
 
 
 def cleanup_step_script(run_id: str, host: str, step_name: str) -> None:
@@ -244,6 +293,19 @@ def cleanup_step_script(run_id: str, host: str, step_name: str) -> None:
     :param step_name: The step's name.
     """
     path = step_scripts_dir() / step_script_filename(run_id, host, step_name)
+    path.unlink(missing_ok=True)
+
+
+def cleanup_token_script(executor_token: str) -> None:
+    """Remove a token-keyed dispatch script, best-effort.
+
+    The counterpart to :func:`cleanup_step_script` for a script named by
+    :func:`token_script_filename`. Best-effort for the same reason: a script
+    that fails to delete is a few stray bytes in a scratch directory.
+
+    :param executor_token: The dispatch whose script to remove.
+    """
+    path = step_scripts_dir() / token_script_filename(executor_token)
     path.unlink(missing_ok=True)
 
 
@@ -294,13 +356,13 @@ async def dispatch_step(
     filename = step_script_filename(run_id, host, step_name)
     _, digest = await write_step_script(run_id, host, step_name, action)
     try:
-        return await _post_step_script(tasks_api, request, host, filename, digest)
+        return await post_step_script(tasks_api, request, host, filename, digest)
     except Exception:
         cleanup_step_script(run_id, host, step_name)
         raise
 
 
-async def _post_step_script(
+async def post_step_script(
     tasks_api: RemoteAPI,
     request: Request | None,
     host: str,
