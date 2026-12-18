@@ -37,8 +37,11 @@ which is the reason it needs a scratch directory (:func:`step_scripts_dir`) at
 all. A script can carry a per-dispatch secret (a keyFile, a monitoring-user
 password), so the directory is ``0700`` and every script ``0600``, and a script
 is removed as soon as nothing will download it again: when its dispatch fails,
-when reconciliation sees it finish, and when the run itself is finished
-(:func:`cleanup_run_scripts`).
+when reconciliation sees it finish, when the run itself is finished
+(:func:`cleanup_run_scripts`), and once it is older than the download route's
+token lifetime (:func:`sweep_expired_step_scripts`), which covers a run that
+never finishes. On the node, a script deletes itself as its body starts
+(:func:`build_step_script`).
 
 Deliberately not modeled as a :class:`~app.extensions.snippets.models.snippet.BaseSnippet`:
 that abstraction exists for catalogued, user-parameterized scripts with a
@@ -60,8 +63,11 @@ opinion about whether the step has started, let alone finished. Polling
 
 import asyncio
 import hashlib
+import logging
 import os
+import secrets
 import shlex
+import time
 from pathlib import Path
 from tempfile import gettempdir
 
@@ -73,6 +79,7 @@ from app.extensions.apps.framework.script_helpers import (
     post_task_execution,
 )
 from app.extensions.apps.om_bootstrap.strategy import StepAction
+from app.extensions.config import extensions_settings
 from app.extensions.snippets.models.snippet import SnippetExecutionMeta
 
 __all__ = [
@@ -83,7 +90,10 @@ __all__ = [
     "cleanup_step_script",
     "dispatch_step",
     "step_scripts_dir",
+    "sweep_expired_step_scripts",
 ]
+
+logger = logging.getLogger(__name__)
 
 #: The pre-seeded system task that runs an artifact-downloaded script as root.
 EXEC_ARTIFACT_TASK = "exec-artifact"
@@ -99,6 +109,8 @@ ARTIFACT_TYPE = "om_bootstrap_step"
 TIMEOUT_GUARD_VAR = "OM_BOOTSTRAP_STEP_TIMED"
 #: Grace period between ``timeout``'s SIGTERM and its SIGKILL, in seconds.
 TIMEOUT_KILL_AFTER_S = 10
+#: Random bytes in the comment line every rendered script carries.
+SCRIPT_NONCE_BYTES = 16
 
 
 def step_scripts_dir() -> Path:
@@ -122,21 +134,26 @@ def step_scripts_dir() -> Path:
     return directory
 
 
-def step_script_filename(run_id: str, host: str, step_name: str) -> str:
-    """Name the script file for one run/host/step triple.
+def step_script_filename(
+    run_id: str, host: str, step_name: str, *, attempt: int
+) -> str:
+    """Name the script file for one attempt of one run/host/step triple.
 
-    Deterministic and reused on retry: a failed step retried under the
-    stepper's retry-then-rollback policy dispatches again under the exact same
-    name, so a retry simply overwrites the previous attempt's script rather
-    than accumulating one file per attempt.
+    Each attempt has its own name, so a retry under the stepper's
+    retry-then-rollback policy writes a new file instead of rewriting the one
+    an earlier attempt's download token names. The name is still derived, not
+    random, so a caller holding the step's
+    :attr:`~app.extensions.apps.om_bootstrap.strategy.StepRecord.attempt_count`
+    finds the file without storing its name.
 
     :param run_id: The bootstrap run this step belongs to.
     :param host: The node name being bootstrapped.
     :param step_name: The step's name, from
         :meth:`~app.extensions.apps.om_bootstrap.strategy.InstallStrategy.plan_steps`.
+    :param attempt: The dispatch attempt, counted from 1.
     :return: The script's filename, unique within :func:`step_scripts_dir`.
     """
-    return f"{run_id}_{host}_{step_name}.sh"
+    return f"{run_id}_{host}_{step_name}_{attempt}.sh"
 
 
 def build_step_script(action: StepAction) -> str:
@@ -149,11 +166,19 @@ def build_step_script(action: StepAction) -> str:
     (e.g. ``["systemctl", "enable", "--now", "mongod"]``) is ``shlex.join``-ed
     into one properly quoted line.
 
+    Every render carries a comment line of :data:`SCRIPT_NONCE_BYTES` random
+    bytes, so two renders of one action differ and the script's MD5 digest says
+    nothing about its body.
+
     The script enforces ``action.timeout_s`` itself: on its first pass it
     re-executes itself under coreutils ``timeout``, marking the re-execution
     with :data:`TIMEOUT_GUARD_VAR` so the second pass runs the body instead of
     wrapping again. ``$0`` is the script's own path because ``exec-artifact``
-    invokes it by path (see the module docstring). A step that overruns exits
+    invokes it by path (see the module docstring). The second pass deletes the
+    script before the body runs, and the shell keeps reading the body through
+    the file it already has open, so the node keeps no copy once the step has
+    started, whether it then passes, fails or times out. The first pass leaves
+    the file alone, since it re-executes that path. A step that overruns exits
     124 (137 if it also ignores SIGTERM for :data:`TIMEOUT_KILL_AFTER_S`
     seconds), which the executor reports as a failed dispatch - with exit code
     123, like every other failing step: ``exec-artifact`` launches the script
@@ -174,12 +199,14 @@ def build_step_script(action: StepAction) -> str:
         body += "\n"
     return (
         "#!/bin/sh\n"
+        f"# {secrets.token_hex(SCRIPT_NONCE_BYTES)}\n"
         "set -eu\n"
         f'if [ -z "${{{TIMEOUT_GUARD_VAR}:-}}" ]; then\n'
         f"  export {TIMEOUT_GUARD_VAR}=1\n"
         f"  exec timeout --kill-after={TIMEOUT_KILL_AFTER_S} {action.timeout_s} "
         'sh "$0"\n'
         "fi\n"
+        'rm -f -- "$0"\n'
         f"{body}"
     )
 
@@ -189,8 +216,8 @@ def _write_private(path: Path, data: bytes) -> None:
 
     ``os.open`` with mode ``0600`` rather than ``Path.write_text``, so a new
     file is never briefly world-readable under the process umask, and
-    ``fchmod`` so a file left by an earlier attempt of the same step (see
-    :func:`step_script_filename`) is tightened as well.
+    ``fchmod`` so a file that already existed under that name is tightened as
+    well.
 
     :param path: The file to write.
     :param data: Its full content.
@@ -207,7 +234,7 @@ def _write_private(path: Path, data: bytes) -> None:
 
 
 async def write_step_script(
-    run_id: str, host: str, step_name: str, action: StepAction
+    run_id: str, host: str, step_name: str, action: StepAction, *, attempt: int
 ) -> tuple[Path, str]:
     """Write a step's script into the scratch directory.
 
@@ -220,18 +247,23 @@ async def write_step_script(
     :param host: The node name being bootstrapped.
     :param step_name: The step's name.
     :param action: The step's action.
+    :param attempt: The dispatch attempt, counted from 1.
     :return: The written file's path, and its MD5 digest —
         :class:`~app.extensions.snippets.models.snippet.SnippetExecutionMeta` requires
         the digest to verify the download on the executor side.
     """
     data = build_step_script(action).encode("utf-8")
-    path = step_scripts_dir() / step_script_filename(run_id, host, step_name)
+    path = step_scripts_dir() / step_script_filename(
+        run_id, host, step_name, attempt=attempt
+    )
     await asyncio.to_thread(_write_private, path, data)
     digest = hashlib.md5(data, usedforsecurity=False).hexdigest()
     return path, digest
 
 
-def cleanup_step_script(run_id: str, host: str, step_name: str) -> None:
+def cleanup_step_script(
+    run_id: str, host: str, step_name: str, *, attempt: int
+) -> None:
     """Remove a step's script once its dispatch has reached a terminal status.
 
     Best-effort by design, matching
@@ -242,8 +274,11 @@ def cleanup_step_script(run_id: str, host: str, step_name: str) -> None:
     :param run_id: The bootstrap run this step belongs to.
     :param host: The node name being bootstrapped.
     :param step_name: The step's name.
+    :param attempt: The dispatch attempt whose script to remove, counted from 1.
     """
-    path = step_scripts_dir() / step_script_filename(run_id, host, step_name)
+    path = step_scripts_dir() / step_script_filename(
+        run_id, host, step_name, attempt=attempt
+    )
     path.unlink(missing_ok=True)
 
 
@@ -261,6 +296,28 @@ def cleanup_run_scripts(run_id: str) -> None:
         path.unlink(missing_ok=True)
 
 
+def sweep_expired_step_scripts() -> None:
+    """Remove every step script older than ``ARTIFACT_DOWNLOAD_TTL`` seconds.
+
+    The artifact download route refuses a token that old, so nothing downloads
+    such a script again. This reaches the scripts no other cleanup does, such
+    as those of a run that never finishes. Best-effort, like
+    :func:`cleanup_step_script`, and it never raises: a failure is logged, so a
+    sweep cannot fail the dispatch or the read that triggered it.
+    """
+    cutoff = time.time() - extensions_settings.ARTIFACT_DOWNLOAD_TTL
+    try:
+        for path in step_scripts_dir().glob("*.sh"):
+            try:
+                expired = path.stat().st_mtime < cutoff
+            except FileNotFoundError:
+                continue
+            if expired:
+                path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not sweep expired step scripts", exc_info=True)
+
+
 async def dispatch_step(
     tasks_api: RemoteAPI,
     request: Request | None,
@@ -268,6 +325,8 @@ async def dispatch_step(
     host: str,
     step_name: str,
     action: StepAction,
+    *,
+    attempt: int,
 ) -> int:
     """Dispatch one step's action to ``host``, as root, and return its task history id.
 
@@ -275,7 +334,8 @@ async def dispatch_step(
     polls ``GET /api/tasks/history/{id}`` for progress, the same generic endpoint
     ``om_inventory/bootstrap.py``'s PoC already established this pattern with.
 
-    Any failure after the script is written removes the script before
+    Sweeps expired scripts (:func:`sweep_expired_step_scripts`) before writing
+    this one. Any failure after the script is written removes the script before
     re-raising: no executor will download it, and it may carry a secret.
 
     :param tasks_api: The Tasks API client.
@@ -287,16 +347,21 @@ async def dispatch_step(
     :param host: The node name being bootstrapped.
     :param step_name: The step's name.
     :param action: The step's action.
+    :param attempt: The dispatch attempt, counted from 1, which names the script
+        (:func:`step_script_filename`).
     :return: The dispatched run's task history id.
     :raises RuntimeError: When the Tasks API accepts the dispatch but returns no
         history id.
     """
-    filename = step_script_filename(run_id, host, step_name)
-    _, digest = await write_step_script(run_id, host, step_name, action)
+    await asyncio.to_thread(sweep_expired_step_scripts)
+    filename = step_script_filename(run_id, host, step_name, attempt=attempt)
+    _, digest = await write_step_script(
+        run_id, host, step_name, action, attempt=attempt
+    )
     try:
         return await _post_step_script(tasks_api, request, host, filename, digest)
     except Exception:
-        cleanup_step_script(run_id, host, step_name)
+        cleanup_step_script(run_id, host, step_name, attempt=attempt)
         raise
 
 

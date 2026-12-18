@@ -56,6 +56,7 @@ from app.extensions.apps.om_bootstrap.strategy import (
 from app.extensions.apps.shared.om.task_failure import describe_task_failure
 from app.tasks.execution.executors.nomad.steps import NomadStep
 from app.tasks.models import TaskLogType
+from tests.app.extensions.apps.om_bootstrap.conftest import TIMED_OUT_EXIT
 from tests.conftest import require_gnu
 
 
@@ -130,8 +131,8 @@ def _run_step(
 ) -> subprocess.CompletedProcess[str]:
     """Run a step the way a host does: as its dispatch script, under ``set -eu``.
 
-    The script re-executes itself through ``timeout`` and ``sh``, so both are added
-    to ``bin_dir``.
+    The script re-executes itself through ``timeout`` and ``sh``, then deletes itself
+    with ``rm``, so all three are added to ``bin_dir``.
 
     :param action: The step's action.
     :param tmp_path: The test's scratch directory, where the script is written.
@@ -140,7 +141,7 @@ def _run_step(
         a stand-in script written there runs anywhere.
     :return: The finished script.
     """
-    for tool in ("sh", "timeout"):
+    for tool in ("sh", "timeout", "rm"):
         if not (bin_dir / tool).exists():
             real = shutil.which(tool)
             assert real is not None
@@ -1224,11 +1225,13 @@ class TestBuildRunStep:
         spec = _spec(OperatingSystem.UBUNTU)
         params = {"username": "dba", "password": "chosen-secret"}
 
-        admin = build_step_script(
-            strategy.build_run_step("create_admin_user", hosts, spec, params)
+        admin = _body(
+            strategy.build_run_step("create_admin_user", hosts, spec, params).command
         )
-        monitoring = build_step_script(
-            strategy.build_run_step("create_pmm_monitoring_user", hosts, spec, params)
+        monitoring = _body(
+            strategy.build_run_step(
+                "create_pmm_monitoring_user", hosts, spec, params
+            ).command
         )
 
         assert '{"role": "root", "db": "admin"}' in admin
@@ -1236,6 +1239,62 @@ class TestBuildRunStep:
             json.dumps(packages.PMM_MONITORING_USER_ROLES),
             json.dumps(packages.ADMIN_USER_ROLES),
         )
+
+
+#: What ``sh`` is on a node: dash on Ubuntu, bash on Rocky.
+_NODE_SHELLS = [shell for shell in ("dash", "bash") if shutil.which(shell)]
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="needs coreutils")
+class TestMongoshTempFile:
+    """Run a step that hands mongosh a secret through a temp file, and look for it after."""
+
+    @pytest.mark.parametrize("shell", _NODE_SHELLS)
+    def test_a_timed_out_step_leaves_no_js_file(
+        self, tmp_path: Path, shell: str
+    ) -> None:
+        """Remove the JS file when the step's timeout stops it, under dash as under bash.
+
+        dash runs no EXIT trap when a signal ends it, which is how ``timeout``
+        stops a step, so only a signal trap removes the file there.
+        """
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for tool in ("cat", "mktemp", "rm", "sleep", "timeout", shell):
+            real = shutil.which(tool)
+            assert real is not None
+            (bin_dir / ("sh" if tool == shell else tool)).symlink_to(real)
+        seen = tmp_path / "seen"
+        mongosh = bin_dir / "mongosh"
+        mongosh.write_text(
+            "#!/bin/sh\n"
+            "for arg; do js=$arg; done\n"
+            f'[ -f "$js" ] && echo "$js" > {shlex.quote(str(seen))}\n'
+            "exec sleep 30\n"
+        )
+        mongosh.chmod(0o755)
+        scratch = tmp_path / "tmp"
+        scratch.mkdir()
+        action = PackagesInstallStrategy().build_run_step(
+            "create_pmm_monitoring_user",
+            ["node00"],
+            _spec(OperatingSystem.UBUNTU),
+            params={"username": "pmm_monitor", "password": "canary-secret"},
+        )
+        script = tmp_path / "script"
+        script.write_text(build_step_script(action.model_copy(update={"timeout_s": 1})))
+
+        result = subprocess.run(
+            [str(bin_dir / "sh"), str(script)],
+            capture_output=True,
+            env={"PATH": str(bin_dir), "TMPDIR": str(scratch)},
+            timeout=30,
+            check=False,
+        )
+
+        assert result.returncode == TIMED_OUT_EXIT
+        assert Path(seen.read_text().strip()).parent == scratch
+        assert list(scratch.iterdir()) == []
 
 
 class TestPlanFinalizeSteps:
