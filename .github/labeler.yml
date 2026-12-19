@@ -124,6 +124,12 @@ app:dipper:
       - 'app/extensions/apps/dipper/**'
       - 'frontend/packages/apps/dipper/**'
       - 'tests/app/extensions/apps/dipper/**'
+app:duplicate_keys:
+- any:
+  - changed-files:
+    - any-glob-to-any-file:
+      - 'app/extensions/apps/duplicate_keys/**'
+      - 'tests/app/extensions/apps/duplicate_keys/**'
 app:inventory:
 - any:
   - changed-files:
