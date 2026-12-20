@@ -168,16 +168,14 @@ def test_reconstruct_checksums_form_defaults_file():
         _service(42, name="mysql-prod", address="10.0.0.5", port=3306),
     )
     task = _legacy_checksums_task(
-        args=(
-            "h=10.0.0.5,P=3306, --recursion-method=processlist "
-            "--defaults-file=/etc/checksum.cnf"
-        ),
+        args=("h=10.0.0.5,P=3306, --defaults-file=/etc/checksum.cnf"),
     )
 
     body = reconstruct_checksums_form(task, _ctx(lookup))
 
     assert body is not None
     assert body["defaults_file"] == "/etc/checksum.cnf"
+    assert body["recursion_method"] == "default"
     ChecksumsForm.model_validate(body)
 
 

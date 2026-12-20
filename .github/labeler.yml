@@ -158,6 +158,12 @@ app:report:
       - 'frontend/packages/apps/report/**'
       - 'tests/app/extensions/apps/report/**'
       - 'frontend/packages/e2e/tests/report*.spec.ts'
+app:schema_diff:
+- any:
+  - changed-files:
+    - any-glob-to-any-file:
+      - 'app/extensions/apps/schema_diff/**'
+      - 'tests/app/extensions/apps/schema_diff/**'
 app:snippets:
 - any:
   - changed-files:

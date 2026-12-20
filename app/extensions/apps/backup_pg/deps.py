@@ -106,8 +106,14 @@ def _parse_first_server_config(task: Task) -> dict[str, Any]:
     except yaml.YAMLError:
         logger.warning("Failed to parse config for backup_pg task %s", task.name)
         return {}
-    server_list = config.get("SERVER_LIST") or []
-    return server_list[0] if server_list else {}
+    server_list = config.get("SERVER_LIST") if isinstance(config, dict) else None
+    if (
+        isinstance(server_list, list)
+        and server_list
+        and isinstance(server_list[0], dict)
+    ):
+        return server_list[0]
+    return {}
 
 
 def build_backup_pg_api_task_response(

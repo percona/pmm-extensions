@@ -15,9 +15,17 @@
 
 """Define tests for the app.extensions.apps.checksums.deps module."""
 
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.core.exceptions import HTTPUnprocessableEntityException
 from app.extensions.apps.checksums.deps import (
     parse_checksums_task_args,
 )
+from app.extensions.apps.checksums.models import ChecksumsForm
+from app.extensions.apps.checksums.spec import resolve_checksums_target_args
+from tests.app.factories import CreatedSchemaFactory, CreatedTableFactory
 
 
 class TestParseChecksumsTaskArgs:
@@ -58,7 +66,7 @@ class TestParseChecksumsTaskArgs:
     def test_missing_or_empty_args_return_defaults(self):
         """Return the default form values when args are missing or empty."""
         defaults = parse_checksums_task_args({})
-        assert defaults["recursion_method"] == "processlist"
+        assert defaults["recursion_method"] == "default"
         assert parse_checksums_task_args({"args": ""}) == defaults
 
     def test_first_token_is_always_dropped(self):
@@ -82,3 +90,46 @@ class TestParseChecksumsTaskArgs:
         )
         assert out["databases"] == "db"
         assert out["extra_args"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong", ["service", "schema", "none"])
+async def test_inventory_targets(wrong):
+    """Validate parents and batch sibling lookups without changing the selection order."""
+    schema_id = 3
+    expected_requests = 3
+    form = ChecksumsForm.model_validate(
+        {
+            "service_id": 1,
+            "task_name": "chk",
+            "hostname": "node",
+            "databases": [3],
+            "tables": [7, "shop.manual", 6, 5],
+        }
+    )
+
+    async def get(path, **kwargs):
+        if path.startswith("/schemas/") and path.endswith("/tables/"):
+            return [{"id": i, "name": f"t{i}"} for i in (5, 6, 7)]
+        key = int(path.split("/")[-1])
+        if path.startswith("/schemas/"):
+            return CreatedSchemaFactory.build(
+                id=key,
+                service_id=2 if wrong == "service" else 1,
+                name="shop" if key == schema_id else "other",
+            ).model_dump(mode="json")
+        return CreatedTableFactory.build(
+            id=key, schema_id=4 if wrong == "schema" else 3, name=f"t{key}"
+        ).model_dump(mode="json")
+
+    api = AsyncMock()
+    api.get.side_effect = get
+    if wrong == "none":
+        assert await resolve_checksums_target_args(form, api) == (
+            "shop",
+            "shop.t7,shop.manual,shop.t6,shop.t5",
+        )
+        assert api.get.await_count == expected_requests
+    else:
+        with pytest.raises(HTTPUnprocessableEntityException):
+            await resolve_checksums_target_args(form, api)

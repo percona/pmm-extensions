@@ -97,12 +97,14 @@ class BackupConfigServer(BaseCaseInsensitiveModel):
 
     :param alias: A unique alias for the server.
     :param backup_type: The type of the backup.
-    :param host: The hostname or address of the server.
+    :param host: The PostgreSQL address to verify on the executor.
+    :param port: The selected service port.
     """
 
     alias: NonEmptyStr
     backup_type: str
     host: NonEmptyStr
+    port: int
 
 
 class BackupConfig(BaseCaseInsensitiveModel):
@@ -135,7 +137,7 @@ class BackupPgForm(TaskFormModel):
     Task-section fields and the ``alert_on_fail`` capability control are inherited
     from :class:`TaskFormModel` (``alert_on_fail`` is ``Hidden``, off-schema).
     Unknown fields are rejected by the inherited ``extra="forbid"`` (for example a
-    stale FE submitting ``host`` / ``port``, which the payload pins itself).
+    stale FE submitting ``host`` / ``port``, which come from the selected service).
     """
 
     service_id: Annotated[
@@ -143,7 +145,11 @@ class BackupPgForm(TaskFormModel):
         ServiceRef(
             service_types=(ServiceTypeEnum.POSTGRESQL,), check_connectivity=True
         ),
-        Ui(label="Database Service", section="Task"),
+        Ui(
+            label="Database Service",
+            section="Task",
+            description="Choose a local PostgreSQL service on the execution host. Its port must match the stanza.",
+        ),
     ]
     stanza: Annotated[
         SafeStanza,

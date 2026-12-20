@@ -151,8 +151,8 @@
           "type": "bool"
         },
         {
-          "default": false,
-          "description": "Show but do not execute checksum queries",
+          "default": true,
+          "description": "Preview checksum queries. Clearing this option writes results and replaces previous checksums for the selected tables.",
           "label": "Explain (dry run)",
           "name": "explain_arg",
           "required": false,
@@ -168,7 +168,8 @@
         },
         {
           "default": false,
-          "description": "Truncate the replicate table before starting",
+          "description": "Clear all checksum results before starting. Requires dry run to be off.",
+          "destructive": "This removes all previous checksum results.",
           "label": "Truncate Replicate Table",
           "name": "truncate_replicate_table",
           "required": false,

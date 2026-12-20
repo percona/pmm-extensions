@@ -31,7 +31,9 @@ connectivity meta keys, byte-uniform with the canonical hand-written envelope.
 import shlex
 from collections.abc import Iterable
 
+from app.core.exceptions import HTTPUnprocessableEntityException
 from app.core.utils.cli_args import render_value_arg
+from app.extensions.api.models import proxy_inventory_selector
 from app.extensions.apps.checksums.models import ChecksumsForm
 from app.extensions.apps.framework.form_dsl import DSN_TABLE_DEFAULT
 from app.extensions.apps.framework.spec import (
@@ -58,72 +60,48 @@ async def resolve_checksums_target_args(
     :return: ``(databases_arg, tables_arg)`` suitable for ``--databases=`` /
         ``--tables=`` emission; either may be empty when unset.
     """
-    databases_arg = await _resolve_schema_names(form.databases, inventory_api)
-    tables_arg = await _resolve_table_names(form.tables, inventory_api)
-    return databases_arg, tables_arg
+    schemas: dict[int, str] = {}
 
-
-async def _resolve_schema_names(
-    values: list[int | str],
-    inventory_api: InventoryAPI,
-) -> str:
-    """Join inventory schema ids and free-typed names into a ``--databases`` value.
-
-    :param values: The target list of inventory schema ids and/or free-typed names.
-    :param inventory_api: The inventory API client used to resolve ids to names.
-    :return: The comma-separated ``--databases`` value; empty when ``values`` is empty.
-    """
-    if not values:
-        return ""
-    names = []
-    for value in values:
-        if isinstance(value, int):
+    async def schema_name(schema_id: int) -> str:
+        if schema_id not in schemas:
             schema = await get_created_entity(
-                inventory_api,
-                SyncInventoryEntityTypeEnum.SCHEMA,
-                value,
+                inventory_api, SyncInventoryEntityTypeEnum.SCHEMA, schema_id
             )
-            names.append(schema.name)
-        else:
-            names.append(value)
-    return ",".join(names)
-
-
-async def _resolve_table_names(
-    values: list[int | str],
-    inventory_api: InventoryAPI,
-) -> str:
-    """Join inventory table ids and free-typed names into a ``--tables`` value.
-
-    :param values: The target list of inventory table ids and/or free-typed
-        ``schema.table`` names.
-    :param inventory_api: The inventory API client used to resolve ids to names.
-    :return: The comma-separated ``--tables`` value; empty when ``values`` is empty.
-    """
-    if not values:
-        return ""
-    schema_names = {}
-    entries = []
-    for value in values:
-        if isinstance(value, int):
-            table = await get_created_entity(
-                inventory_api,
-                SyncInventoryEntityTypeEnum.TABLE,
-                value,
-            )
-            schema_name = schema_names.get(table.schema_id)
-            if schema_name is None:
-                schema = await get_created_entity(
-                    inventory_api,
-                    SyncInventoryEntityTypeEnum.SCHEMA,
-                    table.schema_id,
+            if schema.service_id != form.service_id:
+                raise HTTPUnprocessableEntityException(
+                    detail="Database belongs to another service."
                 )
-                schema_name = schema.name
-                schema_names[table.schema_id] = schema_name
-            entries.append(f"{schema_name}.{table.name}")
-        else:
-            entries.append(value)
-    return ",".join(entries)
+            schemas[schema_id] = schema.name
+        return schemas[schema_id]
+
+    databases = [
+        await schema_name(db) if isinstance(db, int) else db for db in form.databases
+    ]
+    remaining = {t for t in form.tables if isinstance(t, int)}
+    tables: dict[int, str] = {}
+    while remaining:
+        # One detail lookup identifies the parent for a whole group of table IDs.
+        table_id = remaining.pop()
+        table = await get_created_entity(
+            inventory_api, SyncInventoryEntityTypeEnum.TABLE, table_id
+        )
+        name = await schema_name(table.schema_id)
+        if databases and name not in databases:
+            raise HTTPUnprocessableEntityException(
+                detail="Table belongs to an unselected database."
+            )
+        tables[table_id] = f"{name}.{table.name}"
+        if remaining:
+            for item in await proxy_inventory_selector(
+                inventory_api, f"/schemas/{table.schema_id}/tables/", None
+            ):
+                if item.id in remaining:
+                    tables[item.id] = f"{name}.{item.name}"
+                    remaining.remove(item.id)
+
+    return ",".join(databases), ",".join(
+        tables[t] if isinstance(t, int) else t for t in form.tables
+    )
 
 
 def build_checksums_command_args(
@@ -174,6 +152,8 @@ def build_checksums_arg_prefix(
         only; the model-first path passes none).
     :return: The ordered argument prefix, ready to precede the declarative args.
     """
+    if service.node is None:
+        raise HTTPUnprocessableEntityException(detail="Select a service with a host.")
     dsn = ""
     if service.port is not None:
         dsn = f"P={service.port},{dsn}"
@@ -187,7 +167,7 @@ def build_checksums_arg_prefix(
         effective_recursion_method = f"dsn={stripped_dsn},{dsn_table_part}"
 
     prefix = [dsn]
-    if effective_recursion_method:
+    if effective_recursion_method and effective_recursion_method != "default":
         prefix.append(f"--recursion-method={effective_recursion_method}")
     prefix.extend(extra_remaining_args)
     return prefix
@@ -219,6 +199,8 @@ def build_checksums_spec(
     :return: The run-command spec consumed by ``assemble_envelope``.
     """
     service = resolved.service
+    if service is None or service.node is None:
+        raise HTTPUnprocessableEntityException(detail="Select a service with a host.")
     args = build_checksums_arg_prefix(
         service,
         recursion_method=form.recursion_method,

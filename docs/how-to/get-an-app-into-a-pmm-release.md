@@ -66,7 +66,7 @@ Check the image itself, not the commit that it was built from.
    The output names your app among the packages:
 
    ```text
-   verified restricted: 8 app packages (atw, backup_pg, framework, inventory, mysql_backups, om_bootstrap, om_inventory, shared)
+   verified restricted: 11 app packages (archives, atw, backup_pg, checksums, framework, inventory, mysql_backups, om_bootstrap, om_inventory, schema_diff, shared)
    ```
 
 2. Check that the image reads its secrets from a directory:

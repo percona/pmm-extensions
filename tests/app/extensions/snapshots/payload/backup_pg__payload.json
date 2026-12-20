@@ -11,7 +11,7 @@
         "_connectivity_service_type": "postgresql",
         "_service_id": 1,
         "_service_name": "svc-backup-pg",
-        "config": "ALL_SERVERS:\n  BACKUP_DIR: /srv/backups\n  LOGGING_DIR: /var/log/pgbackrest\n  PGBACKREST_BACKUP_TYPE: diff\n  PGBACKREST_BIN: /usr/local/bin/pgbackrest\n  PGBACKREST_CONFIG_FILE: /etc/pgbackrest/pgbackrest.conf\n  PGBACKREST_DATADIR: /var/lib/postgresql/16/main\n  PGBACKREST_INCREMENTAL_CYCLE: daily\n  PGBACKREST_RETENTION_ARCHIVE: 8\n  PGBACKREST_RETENTION_FULL: 4\nSERVER_LIST:\n- ALIAS: prod-main\n  BACKUP_TYPE: P\n  HOST: localhost\n",
+        "config": "ALL_SERVERS:\n  BACKUP_DIR: /srv/backups\n  LOGGING_DIR: /var/log/pgbackrest\n  PGBACKREST_BACKUP_TYPE: diff\n  PGBACKREST_BIN: /usr/local/bin/pgbackrest\n  PGBACKREST_CONFIG_FILE: /etc/pgbackrest/pgbackrest.conf\n  PGBACKREST_DATADIR: /var/lib/postgresql/16/main\n  PGBACKREST_INCREMENTAL_CYCLE: daily\n  PGBACKREST_RETENTION_ARCHIVE: 8\n  PGBACKREST_RETENTION_FULL: 4\nSERVER_LIST:\n- ALIAS: prod-main\n  BACKUP_TYPE: P\n  HOST: db.internal\n  PORT: 5432\n",
         "requirements": "packaging\nPyYAML",
         "target": "executor-host"
       },
@@ -37,7 +37,7 @@
         "_connectivity_service_type": "postgresql",
         "_service_id": 1,
         "_service_name": "svc-backup-pg",
-        "config": "ALL_SERVERS:\n  BACKUP_DIR: /var/lib/pgbackrest\nSERVER_LIST:\n- ALIAS: extensions-test\n  BACKUP_TYPE: P\n  HOST: localhost\n",
+        "config": "ALL_SERVERS:\n  BACKUP_DIR: /var/lib/pgbackrest\nSERVER_LIST:\n- ALIAS: extensions-test\n  BACKUP_TYPE: P\n  HOST: db.internal\n  PORT: 5432\n",
         "requirements": "packaging\nPyYAML",
         "target": "executor-host"
       },
@@ -63,7 +63,7 @@
         "_connectivity_service_type": "postgresql",
         "_service_id": 1,
         "_service_name": "svc-local",
-        "config": "ALL_SERVERS:\n  BACKUP_DIR: /var/lib/pgbackrest\nSERVER_LIST:\n- ALIAS: local-stanza\n  BACKUP_TYPE: P\n  HOST: localhost\n",
+        "config": "ALL_SERVERS:\n  BACKUP_DIR: /var/lib/pgbackrest\nSERVER_LIST:\n- ALIAS: local-stanza\n  BACKUP_TYPE: P\n  HOST: localhost\n  PORT: 5432\n",
         "requirements": "packaging\nPyYAML",
         "target": "executor-host"
       },

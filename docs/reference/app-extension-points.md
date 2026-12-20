@@ -212,5 +212,5 @@ class TestChecksumsContract(DerivedRouterContractTests):
     """Assert the checksums app's full derived HTTP surface, knob by knob."""
 
     app_def = checksums_app
-    create_body_overrides = {"defaults_file": ""}
+    create_body_overrides = {"defaults_file": "", "truncate_replicate_table": False}
 ```

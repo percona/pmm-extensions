@@ -16,7 +16,7 @@
 """Define models for the Checksums plugin."""
 
 from pathlib import PurePosixPath
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -66,8 +66,7 @@ class ChecksumsForm(TaskFormModel):
     The single source of the JSON request body (the field types and defaults the
     server validates) *and* the derived ``GET /schema`` form (driven by the
     :class:`Ui` / reference / :class:`Choices` markers). Field set, types, and
-    model defaults match the previous hand-written request body; the form-display
-    defaults that differ from the model default are carried on ``Ui(default=...)``.
+    defaults govern new tasks. Saved commands retain their original flags.
 
     Field declaration order is load-bearing. The spec builder assembles
     ``--databases`` / ``--tables`` from the multi-value reference fields, then the
@@ -108,7 +107,7 @@ class ChecksumsForm(TaskFormModel):
     ] = Field(default_factory=list)
 
     recursion_method: Annotated[
-        str,
+        Literal["default", "processlist", "hosts", "dsn", "none"],
         Choices(
             (
                 ("default", "Default"),
@@ -139,13 +138,14 @@ class ChecksumsForm(TaskFormModel):
     ] = False
     explain_arg: Annotated[
         bool,
+        Field(strict=True),
         ArgFormat("--explain"),
         Ui(
             label="Explain (dry run)",
             section="Flags",
-            description="Show but do not execute checksum queries",
+            description="Preview checksum queries. Clearing this option writes results and replaces previous checksums for the selected tables.",
         ),
-    ] = False
+    ] = True
     fail_on_stopped_replication: Annotated[
         bool,
         ArgFormat(),
@@ -160,7 +160,8 @@ class ChecksumsForm(TaskFormModel):
         ArgFormat(),
         Ui(
             section="Flags",
-            description="Truncate the replicate table before starting",
+            description="Clear all checksum results before starting. Requires dry run to be off.",
+            destructive="This removes all previous checksum results.",
         ),
     ] = False
     pause_file: Annotated[
@@ -236,6 +237,15 @@ class ChecksumsForm(TaskFormModel):
             description="Print progress reports to STDERR (e.g. time,10)",
         ),
     ] = ""
+
+    @model_validator(mode="after")
+    def _protect_preview(self) -> ChecksumsForm:
+        """Reject truncation because Toolkit handles it before explain mode."""
+        if self.explain_arg and self.truncate_replicate_table:
+            raise ValueError(
+                "Turn off Explain (dry run) before truncating the checksum table."
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod
