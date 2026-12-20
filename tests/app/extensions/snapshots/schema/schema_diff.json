@@ -1,0 +1,249 @@
+{
+  "capabilities": {
+    "alert_on_fail": true,
+    "chaining": false,
+    "pii_anonymization": false,
+    "scheduling": true,
+    "stats": false
+  },
+  "description": "Compare MySQL table definitions and review risk-rated SQL for the target. No changes are applied.",
+  "display_name": "Schema Diff",
+  "forms": [
+    {
+      "advanced": false,
+      "collapsed_by_default": false,
+      "collapsible": false,
+      "fields": [
+        {
+          "label": "Task Name",
+          "min_length": 1,
+          "name": "task_name",
+          "required": true,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "label": "Execution Host",
+          "name": "hostname",
+          "required": true,
+          "target_service": "service_id",
+          "type": "host"
+        }
+      ],
+      "render_after_submit": false,
+      "title": "Task"
+    },
+    {
+      "advanced": false,
+      "collapsed_by_default": false,
+      "collapsible": false,
+      "fields": [
+        {
+          "label": "Source Service",
+          "name": "service_id",
+          "required": true,
+          "service_types": [
+            "mysql"
+          ],
+          "type": "service"
+        },
+        {
+          "allow_custom": true,
+          "depends_on": "service_id",
+          "label": "Source Database",
+          "name": "source_schema",
+          "required": true,
+          "type": "schema"
+        },
+        {
+          "description": "Absolute path to a MySQL client file on the execution host.",
+          "label": "Source Credentials File",
+          "min_length": 1,
+          "name": "source_file",
+          "pattern": "\\S",
+          "required": true,
+          "sensitive": false,
+          "type": "string"
+        }
+      ],
+      "render_after_submit": false,
+      "title": "Source (reference)"
+    },
+    {
+      "advanced": false,
+      "collapsed_by_default": false,
+      "collapsible": false,
+      "fields": [
+        {
+          "label": "Target Service",
+          "name": "target_service_id",
+          "required": true,
+          "service_types": [
+            "mysql"
+          ],
+          "type": "service"
+        },
+        {
+          "allow_custom": true,
+          "depends_on": "target_service_id",
+          "label": "Target Database",
+          "name": "target_schema",
+          "required": true,
+          "type": "schema"
+        },
+        {
+          "description": "Absolute path on the execution host. Use a read-only login.",
+          "label": "Target Credentials File",
+          "min_length": 1,
+          "name": "target_file",
+          "pattern": "\\S",
+          "required": true,
+          "sensitive": false,
+          "type": "string"
+        }
+      ],
+      "render_after_submit": false,
+      "title": "Target (compared with source)"
+    },
+    {
+      "advanced": false,
+      "collapsed_by_default": false,
+      "collapsible": false,
+      "fields": [
+        {
+          "default": "",
+          "description": "Comma-separated names. Leave blank for all tables.",
+          "label": "Include Tables",
+          "name": "tables",
+          "required": false,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "default": "",
+          "description": "Comma-separated names to skip.",
+          "label": "Exclude Tables",
+          "name": "ignore_tables",
+          "required": false,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "default": false,
+          "label": "Show Identical Tables",
+          "name": "show_same",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": true,
+          "label": "Show DDL Differences",
+          "name": "ddl_diff",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "choices": [
+            {
+              "label": "Text",
+              "value": "text"
+            },
+            {
+              "label": "Markdown",
+              "value": "markdown"
+            },
+            {
+              "label": "JSON",
+              "value": "json"
+            }
+          ],
+          "default": "text",
+          "label": "Report Format",
+          "name": "report_format",
+          "required": false,
+          "type": "choice"
+        }
+      ],
+      "render_after_submit": false,
+      "title": "Report"
+    }
+  ],
+  "item_display_name": "comparison",
+  "item_display_name_plural": "comparisons",
+  "list_view": {
+    "columns": [
+      {
+        "key": "name",
+        "label": "Name",
+        "sortable": true
+      },
+      {
+        "format": "status",
+        "key": "status",
+        "label": "Status",
+        "sortable": false
+      },
+      {
+        "format": "relative",
+        "key": "created_at",
+        "label": "Created",
+        "sortable": false
+      },
+      {
+        "format": "relative",
+        "key": "last_executed_at",
+        "label": "Last Executed",
+        "sortable": false
+      },
+      {
+        "key": "created_by",
+        "label": "Created By",
+        "sortable": false
+      }
+    ],
+    "overview_hidden_fields": []
+  },
+  "name": "schema_diff",
+  "task_statuses": [
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "failed"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "pending"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "running"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "success"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stopped"
+    },
+    {
+      "output_available": false,
+      "terminal": true,
+      "value": "lost"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stale"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "unlaunchable"
+    }
+  ]
+}

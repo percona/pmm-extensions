@@ -111,13 +111,14 @@ These rules are checked when the app is imported. A template with no `${value}` 
 ```python
     explain_arg: Annotated[
         bool,
+        Field(strict=True),
         ArgFormat("--explain"),
         Ui(
             label="Explain (dry run)",
             section="Flags",
-            description="Show but do not execute checksum queries",
+            description="Preview checksum queries. Clearing this option writes results and replaces previous checksums for the selected tables.",
         ),
-    ] = False
+    ] = True
 ```
 
 A value argument with an explicit template, constructed:
@@ -146,7 +147,7 @@ With `databases="sales,orders"` and `explain_arg=True`, the command gets `--data
 <!-- src: app/extensions/apps/checksums/models.py :: ChecksumsForm -->
 ```python
     recursion_method: Annotated[
-        str,
+        Literal["default", "processlist", "hosts", "dsn", "none"],
         Choices(
             (
                 ("default", "Default"),

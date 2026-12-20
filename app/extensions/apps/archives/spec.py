@@ -42,10 +42,11 @@ from app.extensions.apps.archives.models import (
     PurgeConfig,
     PurgeConfigAll,
     PurgeConfigItem,
-    SourceByQuery,
+    SourceByPattern,
     SourceByTable,
 )
 from app.extensions.apps.framework.spec import ResolvedEntities, RunPythonSpec
+from app.extensions.inventory import CreatedSchema, CreatedService, CreatedTable
 from app.inventory.constants import DEFAULT_MYSQL_PORT
 
 _REQUIREMENTS = "PyMySQL[rsa,ed25519]\nfilelock\nPyYAML"
@@ -58,6 +59,30 @@ def _flag_to_int(*, value: bool | None) -> int | None:
     :return: ``1`` / ``0`` / ``None`` — ``None`` is dropped by ``exclude_none``.
     """
     return None if value is None else int(value)
+
+
+def _check_ownership(
+    resolved: ResolvedEntities,
+    prefix: str,
+    service_id: int | None,
+    *,
+    reuse_source: bool = False,
+) -> None:
+    """Check the parent IDs before converting references to names."""
+    table = resolved.entities.get(prefix + "table")
+    database = resolved.entities.get(
+        "source.source_db" if reuse_source and table else prefix + "db"
+    )
+    if isinstance(database, CreatedSchema) and database.service_id != service_id:
+        raise HTTPUnprocessableEntityException(
+            detail="Database belongs to another service."
+        )
+    if isinstance(table, CreatedTable) and (
+        database is None or table.schema_id != database.id
+    ):
+        raise HTTPUnprocessableEntityException(
+            detail="Select the table from the selected database."
+        )
 
 
 def _resolved_name(
@@ -82,7 +107,7 @@ def _assert_not_self_archive(
     """Reject a destination that resolves to the same host, port, schema, and table.
 
     Skips the check when there is no destination table (file destination or a
-    delete-only run) or no resolved source table (the source-query path); the
+    delete-only run) or no resolved source table (the pattern path, checked on the host); the
     destination host / schema fall back to the source at execution time, so a
     self-archive is only flagged when host, port, schema, and table all match.
 
@@ -129,7 +154,7 @@ def build_archives_spec(
         resolve to the same identity.
     """
     service = resolved.service
-    if service is None:
+    if service is None or service.node is None:
         raise ValueError(
             "build_archives_spec requires a resolved source service; the source "
             "service_id is required and check_connectivity"
@@ -142,17 +167,18 @@ def build_archives_spec(
         "where": form.where,
         "swp_table_suffix": form.swp_table_suffix,
         "use_index": form.use_index,
-        "extra_args": form.extra_args,
         "limit": form.limit,
         "sleep": form.sleep,
         "disable_binlog": _flag_to_int(value=form.disable_binlog),
-        "disable_bulk_insert": _flag_to_int(value=form.disable_bulk_insert),
+        "apply_changes": form.apply_changes,
         "delete_data": _flag_to_int(value=form.delete_data),
     }
 
     source = form.source
-    if isinstance(source, SourceByQuery):
-        purge_item["source_query"] = source.source_query
+    _check_ownership(resolved, "source.source_", service.id)
+    if isinstance(source, SourceByPattern):
+        purge_item["source_db"] = source.source_db
+        purge_item["table_pattern"] = source.table_pattern
     elif isinstance(source, SourceByTable):
         purge_item["source_db"] = _resolved_name(
             resolved, "source.source_db", source.source_db
@@ -165,6 +191,13 @@ def build_archives_spec(
     if isinstance(destination, DestByFile):
         purge_item["dest_file"] = destination.dest_file
     elif isinstance(destination, DestByTable):
+        target = resolved.entities.get("host.dest_service") if form.host else service
+        _check_ownership(
+            resolved,
+            "destination.dest_",
+            target.id if target else None,
+            reuse_source=destination.dest_db is None,
+        )
         purge_item["dest_table"] = _resolved_name(
             resolved, "destination.dest_table", destination.dest_table
         )
@@ -175,9 +208,12 @@ def build_archives_spec(
     host = form.host
     if isinstance(host, HostByService):
         dest_service = resolved.entities.get("host.dest_service")
-        if dest_service is not None:
-            purge_item["dest_host"] = dest_service.node.address
-            purge_item["dest_port"] = dest_service.port or DEFAULT_MYSQL_PORT
+        if not isinstance(dest_service, CreatedService) or dest_service.node is None:
+            raise HTTPUnprocessableEntityException(
+                detail="Select a destination service with a host."
+            )
+        purge_item["dest_host"] = dest_service.node.address
+        purge_item["dest_port"] = dest_service.port or DEFAULT_MYSQL_PORT
     elif isinstance(host, HostManual):
         purge_item["dest_host"] = host.dest_host
         purge_item["dest_port"] = host.dest_port or DEFAULT_MYSQL_PORT

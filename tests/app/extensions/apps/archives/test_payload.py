@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 
 @pytest.fixture(scope="module")
@@ -31,6 +32,30 @@ def payload():
     mod = types.ModuleType("archives_payload")
     loader.exec_module(mod)
     return mod
+
+
+@pytest.mark.parametrize("apply", [None, False, "false", True])
+def test_preview_before_query_or_archiver(payload, tmp_path, apply, caplog):
+    """Only explicit consent can run discovery SQL or the archiver."""
+    item = {"SOURCE_DB": "db", "TABLE_PATTERN": "t%", "WHERE": "id=1", "DELETE_DATA": 1}
+    if apply is not None:
+        item["APPLY_CHANGES"] = apply
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"ALL": {}, "PURGE_LIST": [item]}))
+    with (
+        patch("sys.argv", ["payload", "-c", str(path)]),
+        patch.object(
+            payload,
+            "discover_tables",
+            return_value=[{"database": "db", "table": "tbl"}],
+        ) as query,
+        patch.object(payload, "run_cmd", return_value=0) as run,
+    ):
+        payload.main()
+    assert query.called == run.called == (apply is True)
+    if apply is not True:
+        assert "Preview" in caplog.text
+        assert "id=1" in caplog.text
 
 
 def _base_conf(overrides: dict | None = None) -> dict:
@@ -50,7 +75,6 @@ def _base_conf(overrides: dict | None = None) -> dict:
         "prg_limit": 1000,
         "prg_sleep": 1,
         "prg_purge": 0,
-        "prg_extra_args": None,
         "prg_disable_binlog": 0,
         "prg_disable_bulk_insert": 0,
         "prg_use_index": None,
@@ -60,48 +84,21 @@ def _base_conf(overrides: dict | None = None) -> dict:
     return conf
 
 
-class TestPtArchiveRunnerBulkInsert:
-    """Test --bulk-insert flag behaviour in pt_archive_runner."""
+class TestPtArchiveRunnerSafety:
+    """Keep the toolkit's safety checks on for legacy configs too."""
 
-    def test_bulk_insert_included_by_default(self, payload):
-        """--bulk-insert and --bulk-delete are both added to the dest-table branch by default."""
-        conf = _base_conf()
-        with patch.object(payload, "run_cmd", return_value=0) as mock_run:
-            payload.pt_archive_runner("pt-archiver", "mydb", "mytable", conf)
-
-        args = mock_run.call_args[0]
-        assert "--bulk-insert" in args
-        assert "--bulk-delete" in args
-
-    def test_bulk_insert_omitted_when_disabled(self, payload):
-        """--bulk-insert is not added when prg_disable_bulk_insert=1; --bulk-delete stays."""
-        conf = _base_conf({"prg_disable_bulk_insert": 1})
-        with patch.object(payload, "run_cmd", return_value=0) as mock_run:
-            payload.pt_archive_runner("pt-archiver", "mydb", "mytable", conf)
-
-        args = mock_run.call_args[0]
-        assert "--bulk-insert" not in args
-        assert "--bulk-delete" in args
-
-    def test_dest_arg_still_present_when_bulk_insert_disabled(self, payload):
-        """--dest=... is always included regardless of disable_bulk_insert."""
-        conf = _base_conf({"prg_disable_bulk_insert": 1})
-        with patch.object(payload, "run_cmd", return_value=0) as mock_run:
-            payload.pt_archive_runner("pt-archiver", "mydb", "mytable", conf)
-
-        args = mock_run.call_args[0]
-        assert any(a.startswith("--dest=") for a in args)
-
-    def test_bulk_insert_not_in_purge_branch(self, payload):
-        """--bulk-insert is never added in the purge-only (prg_purge=1) branch."""
-        conf = _base_conf({"prg_purge": 1, "prg_disable_bulk_insert": 0})
-        with patch.object(payload, "run_cmd", return_value=0) as mock_run:
-            payload.pt_archive_runner("pt-archiver", "mydb", "mytable", conf)
-
-        args = mock_run.call_args[0]
-        assert "--bulk-insert" not in args
-        assert "--bulk-delete" in args
-        assert "--purge" in args
+    def test_regular_insert(self, payload):
+        """Bulk loads can silently skip duplicates before source deletion."""
+        with patch.object(payload, "run_cmd", return_value=0) as run:
+            payload.pt_archive_runner("pt-archiver", "mydb", "mytable", _base_conf())
+        args = run.call_args.args
+        assert not {
+            "--bulk-insert",
+            "--bulk-delete",
+            "--skip-foreign-key-checks",
+            "--no-check-charset",
+        }.intersection(args)
+        assert "L=yes" not in next(arg for arg in args if arg.startswith("--dest="))
 
     def test_purge_branch_writes_nowhere(self, payload):
         """The purge-only branch archives to no destination at all."""
@@ -126,16 +123,6 @@ class TestPtArchiveRunnerBulkInsert:
         assert "--bulk-delete" in args
         assert "--buffer" in args
         assert any(a.startswith("--file=") for a in args)
-
-    def test_use_index_does_not_affect_bulk_insert_behavior(self, payload):
-        """disable_bulk_insert=1 omits --bulk-insert even when use_index is set."""
-        conf = _base_conf({"prg_disable_bulk_insert": 1, "prg_use_index": "PRIMARY"})
-        with patch.object(payload, "run_cmd", return_value=0) as mock_run:
-            payload.pt_archive_runner("pt-archiver", "mydb", "mytable", conf)
-
-        args = mock_run.call_args[0]
-        assert "--bulk-insert" not in args
-        assert any(a.startswith("--dest=") for a in args)
 
 
 class TestPtArchiveRunnerArgs:
@@ -181,15 +168,21 @@ class TestPtArchiveRunnerArgs:
         dest_arg = next(a for a in args if a.startswith("--dest="))
         assert "b=1" in dest_arg
 
-    def test_extra_args_appended_to_command(self, payload):
-        """prg_extra_args tokens are appended to the pt-archiver command."""
-        conf = _base_conf({"prg_extra_args": "--no-check-columns --dry-run"})
-        with patch.object(payload, "run_cmd", return_value=0) as mock_run:
-            payload.pt_archive_runner("pt-archiver", "mydb", "mytable", conf)
-
-        args = mock_run.call_args[0]
-        assert "--no-check-columns" in args
-        assert "--dry-run" in args
+    @pytest.mark.parametrize("field", ["SOURCE_QUERY", "EXTRA_ARGS"])
+    def test_reject_legacy_inputs(self, payload, tmp_path, field, caplog):
+        """Stop before executing or logging unreviewed legacy inputs."""
+        path = tmp_path / "config"
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    "ALL": {},
+                    "PURGE_LIST": [{field: "legacy-value", "APPLY_CHANGES": True}],
+                }
+            )
+        )
+        with patch("sys.argv", ["payload", "-c", str(path)]), pytest.raises(SystemExit):
+            payload.main()
+        assert "legacy-value" not in caplog.text
 
     def test_no_extra_args_when_none(self, payload):
         """No spurious extra tokens are added when prg_extra_args is None."""
@@ -269,3 +262,65 @@ class TestDropTableQuoting:
 
         sql = _extract_sql(mock_run.call_args)
         assert sql == "DROP TABLE `mydb`.`my_table_2026-04-29`;"
+
+
+@pytest.mark.parametrize("result", ["error", "malformed", "empty", "self", "valid"])
+def test_discovery_validates_before_archiving(payload, tmp_path, result):
+    """Fail discovery before any archive and distinguish a valid empty result."""
+    item = {
+        "SOURCE_DB": "db",
+        "TABLE_PATTERN": "t%",
+        "WHERE": "id=1",
+        "DEST_TABLE": "target",
+        "APPLY_CHANGES": True,
+    }
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"ALL": {}, "PURGE_LIST": [item]}))
+    with (
+        patch("sys.argv", ["payload", "-c", str(path)]),
+        patch.object(payload.mysql, "connect") as connect,
+        patch.object(payload, "run_cmd", return_value=0) as run,
+    ):
+        connect.return_value.unix_socket = "/wrong.sock"
+        cursor = connect.return_value.cursor.return_value
+        rows: list[tuple[str, ...]] = [("db", "table1")]
+        if result == "error":
+            connect.side_effect = payload.mysql.err.OperationalError("Discovery failed")
+        if result == "malformed":
+            rows.append(("db",))
+        if result == "self":
+            rows.append(("db", "target"))
+        cursor.fetchall.return_value = [] if result == "empty" else rows
+        if result in ("error", "malformed", "self"):
+            with pytest.raises(SystemExit) as failure:
+                payload.main()
+            assert failure.value.code != 0
+        else:
+            payload.main()
+            assert cursor.execute.call_args.args[1] == ("db", "t%")
+            assert connect.call_args.kwargs["read_default_file"].endswith("/.my.cnf")
+            assert connect.call_args.kwargs["defer_connect"] is True
+            assert connect.return_value.unix_socket is None
+            connect.return_value.connect.assert_called_once_with()
+        assert run.call_count == int(result == "valid")
+
+
+def test_legacy_pattern_file(payload, tmp_path, caplog):
+    """Refuse a shared file before querying the source."""
+    item = {
+        "SOURCE_DB": "db",
+        "TABLE_PATTERN": "%",
+        "WHERE": "id=1",
+        "DEST_FILE": "/tmp/archive",
+        "APPLY_CHANGES": True,
+    }
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"ALL": {}, "PURGE_LIST": [item]}))
+    with (
+        patch("sys.argv", ["payload", "-c", str(path)]),
+        patch.object(payload, "discover_tables") as discover,
+        pytest.raises(SystemExit),
+    ):
+        payload.main()
+    discover.assert_not_called()
+    assert "%t" in caplog.text

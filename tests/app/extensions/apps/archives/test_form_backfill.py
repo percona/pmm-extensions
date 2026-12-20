@@ -198,12 +198,12 @@ def test_reconstruct_archives_form_table_to_file():
 
     assert body is not None
     assert body["destination"] == {"mode": "file", "dest_file": "/data/out.csv"}
-    assert body["disable_bulk_insert"] is True
+    assert "disable_bulk_insert" not in body
     ArchivesCreate.model_validate(body)
 
 
-def test_reconstruct_archives_form_query_to_table_with_dest_db():
-    """Rebuild a query-source purge with an explicit destination schema."""
+def test_skip_legacy_query_source():
+    """Decline to reconstruct an unsupported SQL source."""
     lookup = _lookup(
         _service(3, name="src-svc", address="src-host", port=3306),
     )
@@ -221,14 +221,7 @@ def test_reconstruct_archives_form_query_to_table_with_dest_db():
 
     body = reconstruct_archives_form(task, _ctx(lookup))
 
-    assert body is not None
-    assert body["source"] == {"mode": "query", "source_query": "SELECT * FROM t"}
-    assert body["destination"] == {
-        "mode": "table",
-        "dest_db": "dst_db",
-        "dest_table": "dst_table",
-    }
-    ArchivesCreate.model_validate(body)
+    assert body is None
 
 
 def test_reconstruct_archives_form_delete_data_without_destination():

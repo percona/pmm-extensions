@@ -14,11 +14,14 @@ Copyright 2012 by Percona LLC or its affiliates, all rights reserved.
 from __future__ import annotations
 
 import logging
+import os
+import pwd
 import socket
 import subprocess
 import sys
 import time
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from contextlib import closing
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from tempfile import gettempdir
@@ -27,7 +30,6 @@ from typing import Any
 import pymysql as mysql
 import yaml
 from filelock import FileLock, Timeout
-from pymysql.err import OperationalError, ProgrammingError
 from yaml.parser import ParserError
 
 logger = logging.getLogger(__name__)
@@ -130,7 +132,7 @@ def main() -> None:
                 "src_port": purge.get("SOURCE_PORT", 3306),
                 "src_db": purge.get("SOURCE_DB"),
                 "src_tbl": purge.get("SOURCE_TABLE"),
-                "src_query": purge.get("SOURCE_QUERY"),
+                "pattern": purge.get("TABLE_PATTERN"),
                 "dst_host": purge.get("DEST_HOST"),
                 "dst_port": purge.get("DEST_PORT"),
                 "dst_db": purge.get("DEST_DB"),
@@ -140,9 +142,7 @@ def main() -> None:
                 "prg_limit": purge.get("LIMIT", 1000),
                 "prg_sleep": purge.get("SLEEP", 1),
                 "prg_purge": purge.get("DELETE_DATA", 0),
-                "prg_extra_args": purge.get("EXTRA_ARGS"),
                 "prg_disable_binlog": purge.get("DISABLE_BINLOG", 0),
-                "prg_disable_bulk_insert": purge.get("DISABLE_BULK_INSERT", 0),
                 "prg_use_index": purge.get("USE_INDEX", None),
                 "prg_send_notifications": purge.get("SLACK_NOTIFICATIONS", 0),
                 "swp_drp": purge.get("SWAP_DROP", 0),
@@ -154,6 +154,23 @@ def main() -> None:
             for key in ("host", "port", "db", "tbl"):
                 if not conf["dst_" + key]:
                     conf["dst_" + key] = conf["src_" + key]
+
+            if conf["pattern"] and conf["dst_file"] and "%t" not in conf["dst_file"]:
+                sys.exit("Pattern archives require %t in the destination file path.")
+            if purge.get("SOURCE_QUERY") or purge.get("EXTRA_ARGS"):
+                sys.exit("Reconfigure this task. Custom discovery SQL and extra options are unsupported.")
+            for key in ("src_db", "src_tbl", "dst_db", "dst_tbl", "prg_use_index", "src_host", "dst_host"):
+                if conf[key] and any(c in conf[key] for c in ",="):
+                    sys.exit("Invalid delimiter in an archiver connection field.")
+            if purge.get("APPLY_CHANGES") is not True:
+                source = "{}.{}".format(conf["src_db"], conf["pattern"] or conf["src_tbl"])
+                destination = conf["dst_file"] or "{dst_host}:{dst_port}/{dst_db}.{dst_tbl}".format(**conf)
+                logger.info(
+                    "Preview only. Source %s on %s, WHERE %s, archive to %s, then remove matching rows. No changes made.",
+                    source, conf["src_host"], conf["prg_where"],
+                    "no destination (delete only)" if conf["prg_purge"] else destination,
+                )
+                continue
 
             start_time = time.time()
             logger.info(">>>>>>>>>>>>>>>>>> Purge started.")
@@ -169,15 +186,13 @@ def main() -> None:
                 logger.error("<%s> Please add a WHERE clause.", conf["prg_alias"])
                 sys.exit(1)
 
-            tables_to_purge = []
-            if conf["src_query"]:
-                tables_to_purge = get_tables_from_query(
-                    conf["src_host"], conf["src_port"], conf["src_query"]
-                )
+            if conf["pattern"]:
+                tables_to_purge = discover_tables(conf)
+                if not tables_to_purge:
+                    logger.info("No base tables matched. No changes made.")
+                    continue
             else:
-                tables_to_purge.append(
-                    {"database": conf["src_db"], "table": conf["src_tbl"]}
-                )
+                tables_to_purge = [{"database": conf["src_db"], "table": conf["src_tbl"]}]
 
             error_on_alias = []
             for table in tables_to_purge:
@@ -239,7 +254,6 @@ def main() -> None:
 
 def run_cmd(cmd: str, *args: str) -> int:
     """Run command and log the output."""
-    logger.info("Executing command %s with args %s", cmd, args)
     proc = subprocess.run([cmd, *args], capture_output=True, text=True, check=False)
     if proc.stdout:
         logger.info("Command %s returned output:\n%s", cmd, proc.stdout)
@@ -340,14 +354,9 @@ def pt_archive_runner(cmd: str, src_db: str, src_tbl: str, conf: dict[str, Any])
         "--header",
         "--sleep={}".format(conf["prg_sleep"]),
         "--statistics",
-        "--skip-foreign-key-checks",
         "--commit-each",
-        "--no-check-charset",
     ]
 
-    # --bulk-insert implies --bulk-delete which implies --commit-each
-    # so we need to just care about --limit (default: 1000)
-    # ^^ from documentation but because of a bug we need to set --commit-each
     if conf["prg_purge"]:
         pt_archiver_cmd.extend(["--bulk-delete", "--purge"])
     elif conf["dst_file"]:
@@ -355,50 +364,50 @@ def pt_archive_runner(cmd: str, src_db: str, src_tbl: str, conf: dict[str, Any])
             ["--buffer", "--bulk-delete", "--file={}".format(conf['dst_file'])]
         )
     else:
-        dest_args = []
-        if not conf["prg_disable_bulk_insert"]:
-            dest_args.append("--bulk-insert")
-        dest_args.extend([
-            "--bulk-delete",
-            "--dest=h={},P={},D={},t={},b={},L=yes".format(
-                conf["dst_host"],
-                conf["dst_port"],
-                conf["dst_db"],
-                conf["dst_tbl"],
-                conf["prg_disable_binlog"],
-            ),
-        ])
-        pt_archiver_cmd.extend(dest_args)
+        # LOAD DATA LOCAL can skip duplicates and still allow source deletion.
+        pt_archiver_cmd.append(
+            "--dest=h={},P={},D={},t={},b={}".format(
+                conf["dst_host"], conf["dst_port"], conf["dst_db"],
+                conf["dst_tbl"], conf["prg_disable_binlog"],
+            )
+        )
 
-    if conf["prg_extra_args"]:
-        pt_archiver_cmd.extend(conf["prg_extra_args"].split(" "))
-
-    output = "{}".format(" ".join(pt_archiver_cmd))
-    logger.info("<%s> ---> Running: %s", conf["prg_alias"], output)
+    logger.info("<%s> Running pt-archiver", conf["prg_alias"])
 
     return run_cmd(cmd, *pt_archiver_cmd)
 
 
-def get_tables_from_query(host: str, port: int, sql: str) -> list[dict[str, Any]]:
-    """Return a list dicts of tables to be purged.
+def discover_tables(conf):
+    """Validate every discovery result before running the first archive."""
+    client_file = Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".my.cnf"
+    connection = mysql.connect(
+        read_default_file=str(client_file),
+        read_default_group="client",
+        host=conf["src_host"],
+        port=conf["src_port"],
+        defer_connect=True,
+    )
+    # Keep client credentials and TLS settings, but never let a socket override TCP.
+    connection.unix_socket = None
+    connection.connect()
+    with closing(connection) as conn:
+        with closing(conn.cursor()) as cursor:
+            cursor.execute(
+                "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES "
+                "WHERE BINARY TABLE_SCHEMA = %s AND TABLE_NAME LIKE %s AND TABLE_TYPE = 'BASE TABLE'",
+                (conf["src_db"], conf["pattern"]),
+            )
+            rows = cursor.fetchall()
 
-    Query must return DATABASE on the first column and TABLE on the second column.
-    """
     tables = []
-    try:
-        conn = mysql.connect(read_default_group="client", host=host, port=port)
-        curs = conn.cursor()
-        curs.execute(sql)
-        res = curs.fetchall()
-    except (OperationalError, ProgrammingError):
-        logger.exception("Error fetching info from MySQL")
-        return tables
-
-    try:
-        tables.extend([{"database": row[0], "table": row[1]} for row in res])
-    except IndexError:
-        logger.exception("Error parsing info from MySQL")
-
+    for database, table in rows:
+        if database != conf["src_db"] or not table or "," in table or "=" in table:
+            raise ValueError("Invalid table returned by discovery.")
+        if (conf["dst_tbl"] and conf["dst_db"].casefold() == database.casefold()
+                and conf["dst_tbl"].casefold() == table.casefold()
+                and conf["dst_host"] == conf["src_host"] and conf["dst_port"] == conf["src_port"]):
+            raise ValueError("The destination is among the discovered source tables.")
+        tables.append({"database": database, "table": table})
     return tables
 
 

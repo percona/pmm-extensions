@@ -13,7 +13,7 @@
         "_service_id": 1,
         "_service_name": "svc-checksums",
         "_service_port": 3306,
-        "args": "h=db.internal,P=3306, --recursion-method=processlist --databases=db1,db2 --tables=db1.t1,db1.t2 --pause-file=/var/run/checksums.pause --set-vars=sql_mode=STRICT_ALL_TABLES --max-load=Threads_running=50 --chunk-time=0.5 --max-lag=150 --progress=time,10 --binary-index --explain --fail-on-stopped-replication --truncate-replicate-table",
+        "args": "h=db.internal,P=3306, --recursion-method=processlist --databases=db1,db2 --tables=db1.t1,db1.t2 --pause-file=/var/run/checksums.pause --set-vars=sql_mode=STRICT_ALL_TABLES --max-load=Threads_running=50 --chunk-time=0.5 --max-lag=150 --progress=time,10 --binary-index --fail-on-stopped-replication --truncate-replicate-table",
         "command": "pt-table-checksum",
         "target": "executor-host"
       },
@@ -40,7 +40,7 @@
         "_service_id": 1,
         "_service_name": "svc-checksums",
         "_service_port": 3306,
-        "args": "h=db.internal,P=3306, --recursion-method=processlist --defaults-file=/etc/checksum.cnf",
+        "args": "h=db.internal,P=3306, --recursion-method=processlist --defaults-file=/etc/checksum.cnf --explain",
         "command": "pt-table-checksum",
         "target": "executor-host"
       },
@@ -67,7 +67,7 @@
         "_service_id": 1,
         "_service_name": "svc-checksums",
         "_service_port": 3306,
-        "args": "h=db.internal,P=3306, --recursion-method=processlist",
+        "args": "h=db.internal,P=3306, --recursion-method=processlist --explain",
         "command": "pt-table-checksum",
         "target": "executor-host"
       },
@@ -94,7 +94,7 @@
         "_service_id": 1,
         "_service_name": "svc-checksums",
         "_service_port": 3306,
-        "args": "h=db.internal,P=3306, --recursion-method=dsn=h=db.internal,P=3306,D=mydb,t=custom_dsns",
+        "args": "h=db.internal,P=3306, --recursion-method=dsn=h=db.internal,P=3306,D=mydb,t=custom_dsns --explain",
         "command": "pt-table-checksum",
         "target": "executor-host"
       },
@@ -121,7 +121,7 @@
         "_service_id": 1,
         "_service_name": "svc-checksums",
         "_service_port": 3306,
-        "args": "h=db.internal,P=3306, --recursion-method=dsn=h=db.internal,P=3306,D=percona,t=dsns",
+        "args": "h=db.internal,P=3306, --recursion-method=dsn=h=db.internal,P=3306,D=percona,t=dsns --explain",
         "command": "pt-table-checksum",
         "target": "executor-host"
       },
@@ -148,7 +148,7 @@
         "_service_id": 1,
         "_service_name": "svc-local",
         "_service_port": null,
-        "args": "'' --recursion-method=dsn=,D=percona,t=dsns",
+        "args": "'' --recursion-method=dsn=,D=percona,t=dsns --explain",
         "command": "pt-table-checksum",
         "target": "executor-host"
       },
@@ -175,7 +175,7 @@
         "_service_id": 1,
         "_service_name": "svc-checksums",
         "_service_port": 3306,
-        "args": "h=db.internal,P=3306, --recursion-method=none",
+        "args": "h=db.internal,P=3306, --recursion-method=none --explain",
         "command": "pt-table-checksum",
         "target": "executor-host"
       },
@@ -202,7 +202,7 @@
         "_service_id": 1,
         "_service_name": "svc-checksums",
         "_service_port": 3306,
-        "args": "h=db.internal,P=3306, --recursion-method=processlist '--databases=reporting db' '--set-vars=sql_mode='\"'\"'ONLY FULL'\"'\"''",
+        "args": "h=db.internal,P=3306, --recursion-method=processlist '--databases=reporting db' '--set-vars=sql_mode='\"'\"'ONLY FULL'\"'\"'' --explain",
         "command": "pt-table-checksum",
         "target": "executor-host"
       },

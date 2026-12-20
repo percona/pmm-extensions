@@ -20,18 +20,27 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from app.core.exceptions import HTTPUnprocessableEntityException
 from app.core.utils.fields import TCP_PORT_MAX, TCP_PORT_MIN
 from app.extensions.apps.archives.constants import SwapDropEnum
 from app.extensions.apps.archives.models import (
     ArchivesCreate,
     DestByTable,
     HostManual,
-    SourceByQuery,
+    SourceByPattern,
     SourceByTable,
 )
+from app.extensions.apps.archives.spec import build_archives_spec
 from app.extensions.apps.archives.views import archives_views
 from app.extensions.apps.framework.form_dsl.derivation import derive_form_sections
 from app.extensions.apps.framework.schema import FormSection, OneOfGroup
+from app.extensions.apps.framework.spec import ResolvedEntities
+from tests.app.factories import (
+    CreatedNodeFactory,
+    CreatedSchemaFactory,
+    CreatedServiceFactory,
+    CreatedTableFactory,
+)
 
 _MANUAL_PORT = 3307
 _SCHEMA_ID = 5
@@ -65,13 +74,15 @@ class TestArchivesCreateBranches:
         assert isinstance(form.destination, DestByTable)
         assert form.host is None
 
-    def test_source_query_branch(self) -> None:
-        """Accept a query source branch."""
+    def test_source_pattern_branch(self) -> None:
+        """Accept a pattern source branch."""
         form = ArchivesCreate.model_validate(
-            _valid(source={"mode": "query", "source_query": "SELECT 1"})
+            _valid(
+                source={"mode": "pattern", "source_db": "shop", "table_pattern": "old%"}
+            )
         )
-        assert isinstance(form.source, SourceByQuery)
-        assert form.source.source_query == "SELECT 1"
+        assert isinstance(form.source, SourceByPattern)
+        assert form.source.table_pattern == "old%"
 
     def test_host_manual_branch(self) -> None:
         """Accept a manual destination-host branch with a port."""
@@ -309,3 +320,57 @@ class TestArchivesDestinationGates:
     def test_source_group_stays_ungated(self) -> None:
         """Leave the required source group reachable on a delete-only run."""
         assert _section("Source").forbidden is None
+
+
+def test_legacy_bulk_flag():
+    """Discard the obsolete checkbox on edit."""
+    form = ArchivesCreate.model_validate(_valid(disable_bulk_insert=False))
+    assert "disable_bulk_insert" not in form.model_dump()
+
+
+def test_pattern_requires_per_table_file():
+    """Keep distinct table layouts in separate files."""
+    body = _valid(
+        source={"mode": "pattern", "source_db": "db", "table_pattern": "%"},
+        destination={"mode": "file", "dest_file": "/tmp/out"},
+    )
+    with pytest.raises(ValidationError, match="%t"):
+        ArchivesCreate.model_validate(body)
+    body["destination"]["dest_file"] += "-%t"
+    ArchivesCreate.model_validate(body)
+
+
+@pytest.mark.parametrize("side", ["source", "destination"])
+@pytest.mark.parametrize("wrong", ["schema", "table", "none"])
+def test_inventory_ownership(side, wrong):
+    """Check each parent before discarding the IDs."""
+    form = ArchivesCreate.model_validate(
+        _valid(
+            **{
+                side: (
+                    {"mode": "table", "source_db": 3, "source_table": 4}
+                    if side == "source"
+                    else {"mode": "table", "dest_db": 3, "dest_table": 4}
+                )
+            }
+        )
+    )
+    prefix = "source.source_" if side == "source" else "destination.dest_"
+    resolved = ResolvedEntities(
+        service=CreatedServiceFactory.build(
+            id=1, node=CreatedNodeFactory.build(), port=3306
+        ),
+        entities={
+            prefix + "db": CreatedSchemaFactory.build(
+                id=3, service_id=2 if wrong == "schema" else 1, name="shop"
+            ),
+            prefix + "table": CreatedTableFactory.build(
+                id=4, schema_id=5 if wrong == "table" else 3, name="items"
+            ),
+        },
+    )
+    if wrong == "none":
+        build_archives_spec(form, resolved)
+    else:
+        with pytest.raises(HTTPUnprocessableEntityException):
+            build_archives_spec(form, resolved)

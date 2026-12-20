@@ -231,3 +231,72 @@ class TestDirectoriesOnAPmmClientHost:
             "Textfile Collector directory %s cannot be inspected: permission denied.",
             pg.backup_textfile_collector_dir.parent,
         )
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["address", "port", "remote", "missing", "cluster", "none"]
+)
+def test_verify_local_cluster(
+    payload_module: ModuleType, tmp_path: Path, mismatch: str
+) -> None:
+    """Refuse an unverified service or remote stanza before pgBackRest starts."""
+    cfg = tmp_path / "pgbackrest.conf"
+    cfg.write_text(
+        f"[test-pg]\npg1-path={tmp_path}\n"
+        + ("pg1-host=remote\n" if mismatch == "remote" else "")
+    )
+    (tmp_path / "postmaster.pid").write_text(
+        f"42\n{tmp_path}\n1234\n5432\n/run/postgresql\n"
+    )
+    pg = _make_pgbackrest(
+        payload_module,
+        tmp_path,
+        HOST="192.0.2.1" if mismatch == "address" else "127.0.0.1",
+        PORT=None if mismatch == "missing" else 5433 if mismatch == "port" else 5432,
+        PGBACKREST_CONFIG_FILE=str(cfg),
+    )
+    with (
+        patch.object(payload_module.socket, "socket") as socket_factory,
+        patch.object(
+            payload_module.subprocess,
+            "check_output",
+            side_effect=[
+                f"1|{tmp_path}",
+                f"2|{tmp_path}" if mismatch == "cluster" else f"1|{tmp_path}",
+            ],
+        ),
+        patch.object(pg, "_check_stanza") as check,
+        patch.object(pg, "_run_backup_command") as backup,
+        patch.object(pg, "notify"),
+    ):
+        bind = socket_factory.return_value.__enter__.return_value.bind
+        if mismatch == "address":
+            bind.side_effect = OSError("Cannot assign requested address")
+        if mismatch == "none":
+            pg.run()
+            bind.assert_called_once_with(("127.0.0.1", 0))
+            check.assert_called_once()
+            backup.assert_called_once()
+        else:
+            with pytest.raises(payload_module.BackupError):
+                pg.run()
+            check.assert_not_called()
+            backup.assert_not_called()
+
+
+def test_runner_propagates_target_failure(
+    payload_module: ModuleType, tmp_path: Path
+) -> None:
+    """Propagate a refused backup to PMM even after writing the failure metric."""
+    with (
+        patch.object(payload_module, "LocalConfig") as config,
+        patch.object(payload_module, "logging_setup"),
+        patch.object(payload_module, "PgBackRest") as tool,
+    ):
+        config.return_value.raw_cfg_data = {"ALL_SERVERS": {}}
+        config.return_value.server_data_list = [{"BACKUP_TYPE": "P"}]
+        tool.return_value.run.side_effect = payload_module.BackupError("wrong target")
+        runner = payload_module.PgBackRestRunner(None, tmp_path / "config")
+        with pytest.raises(payload_module.BackupError, match="wrong target"):
+            runner.run()
+        tool.return_value.notify.assert_called_once()

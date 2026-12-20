@@ -3126,11 +3126,16 @@
       },
       "archives__ArchivesCreate": {
         "additionalProperties": false,
-        "description": "Represent an Archives creation form as a model-first ``TaskFormModel``.\n\nSource, destination, and destination-host are discriminated-union one-of groups;\nthe schema / table / database references are collapsed free-solo fields\n(``int`` inventory id or free-typed ``str`` name). The ``task_name`` /\n``hostname`` Task-section fields and the ``alert_on_fail`` capability control\nare inherited from :class:`TaskFormModel`.\n\n:param task_name: The human-readable task name; required and non-empty\n    (inherited from :class:`TaskFormModel`).\n:param hostname: The executor host the task runs on; required and non-empty\n    (inherited from :class:`TaskFormModel`).\n:param service_id: The inventory id of the source MySQL service (the host whose\n    rows are archived; the connectivity probe targets it).\n:param swap_drop: The archive type; only ``PURGE_ONLY`` is currently supported.\n:param source: The source rows, by schema+table or by query.\n:param destination: The destination table or file; ``None`` when ``delete_data``.\n:param host: The destination host, by service or manual entry; ``None`` reuses\n    the source host.\n:param swp_table_suffix: The swap-table date suffix (SWAP_ARCHIVE_DROP only).\n:param where: The WHERE clause filtering rows; required unless SWAP_DROP.\n:param use_index: An index hint to optimise the query.\n:param extra_args: Additional pt-archiver CLI arguments.\n:param limit: The maximum rows per archiver run.\n:param sleep: The sleep duration between chunk operations (seconds).\n:param disable_binlog: Whether to disable binary logging for the operation.\n:param disable_bulk_insert: Whether to disable the bulk-insert optimisation.\n:param delete_data: Whether to delete source rows without archiving them.",
+        "description": "Represent an Archives creation form as a model-first ``TaskFormModel``.\n\nSource, destination, and destination-host are discriminated-union one-of groups;\nthe schema / table / database references are collapsed free-solo fields\n(``int`` inventory id or free-typed ``str`` name). The ``task_name`` /\n``hostname`` Task-section fields and the ``alert_on_fail`` capability control\nare inherited from :class:`TaskFormModel`.\n\n:param task_name: The human-readable task name; required and non-empty\n    (inherited from :class:`TaskFormModel`).\n:param hostname: The executor host the task runs on; required and non-empty\n    (inherited from :class:`TaskFormModel`).\n:param service_id: The inventory id of the source MySQL service (the host whose\n    rows are archived; the connectivity probe targets it).\n:param swap_drop: The archive type; only ``PURGE_ONLY`` is currently supported.\n:param source: The source table or table pattern.\n:param destination: The destination table or file; ``None`` when ``delete_data``.\n:param host: The destination host, by service or manual entry; ``None`` reuses\n    the source host.\n:param swp_table_suffix: The swap-table date suffix (SWAP_ARCHIVE_DROP only).\n:param where: The WHERE clause filtering rows; required unless SWAP_DROP.\n:param use_index: An index hint to optimise the query.\n:param limit: The maximum rows per archiver run.\n:param sleep: The sleep duration between chunk operations (seconds).\n:param disable_binlog: Whether to disable binary logging for the operation.\n:param apply_changes: Explicitly allow this task to remove matching source rows.\n:param delete_data: Whether to delete source rows without archiving them.",
         "properties": {
           "alert_on_fail": {
             "default": false,
             "title": "Alert On Fail",
+            "type": "boolean"
+          },
+          "apply_changes": {
+            "default": false,
+            "title": "Apply Changes",
             "type": "boolean"
           },
           "delete_data": {
@@ -3179,29 +3184,6 @@
               }
             ],
             "title": "Disable Binlog"
-          },
-          "disable_bulk_insert": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Disable Bulk Insert"
-          },
-          "extra_args": {
-            "anyOf": [
-              {
-                "minLength": 1,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Extra Args"
           },
           "host": {
             "anyOf": [
@@ -3264,7 +3246,7 @@
           "source": {
             "discriminator": {
               "mapping": {
-                "query": "#/components/schemas/archives__SourceByQuery",
+                "pattern": "#/components/schemas/archives__SourceByPattern",
                 "table": "#/components/schemas/archives__SourceByTable"
               },
               "propertyName": "mode"
@@ -3274,7 +3256,7 @@
                 "$ref": "#/components/schemas/archives__SourceByTable"
               },
               {
-                "$ref": "#/components/schemas/archives__SourceByQuery"
+                "$ref": "#/components/schemas/archives__SourceByPattern"
               }
             ],
             "title": "Source"
@@ -3455,25 +3437,31 @@
         "title": "HostManual",
         "type": "object"
       },
-      "archives__SourceByQuery": {
-        "description": "Represent a custom-query source selection.\n\n:param mode: The one-of discriminator (``\"query\"``).\n:param source_query: The query defining the rows to archive.",
+      "archives__SourceByPattern": {
+        "description": "Discover base tables in a single database.\n\n:param mode: Select pattern matching.\n:param source_db: The database to search.\n:param table_pattern: A MySQL LIKE pattern for table names.",
         "properties": {
           "mode": {
-            "const": "query",
-            "default": "query",
+            "const": "pattern",
+            "default": "pattern",
             "title": "Mode",
             "type": "string"
           },
-          "source_query": {
+          "source_db": {
             "minLength": 1,
-            "title": "Source Query",
+            "title": "Source Db",
+            "type": "string"
+          },
+          "table_pattern": {
+            "minLength": 1,
+            "title": "Table Pattern",
             "type": "string"
           }
         },
         "required": [
-          "source_query"
+          "source_db",
+          "table_pattern"
         ],
-        "title": "SourceByQuery",
+        "title": "SourceByPattern",
         "type": "object"
       },
       "archives__SourceByTable": {
@@ -5698,7 +5686,7 @@
       },
       "backup_pg__BackupPgForm": {
         "additionalProperties": false,
-        "description": "Define the model-first create/update body and schema source for backup_pg.\n\nThe single source of the JSON request body (the field types and defaults the\nserver validates) *and* the derived ``GET /schema`` form (driven by the\n:class:`Ui` / reference / :class:`Choices` markers). Field set, types, and\nmodel defaults match the JSON create contract; the form-display defaults that\ndiffer from the model default (the pgBackRest tool paths, the default backup\ntype) are carried on ``Ui(default=...)`` so the runtime payload stays\nunchanged while the schema renders those form defaults.\n\nField declaration order is load-bearing: it drives the derived form's\nsection and field order. ``backup_type`` is not a form field — the spec\nbuilder injects :attr:`BackupType.PGBACKREST`. The ``task_name`` / ``hostname``\nTask-section fields and the ``alert_on_fail`` capability control are inherited\nfrom :class:`TaskFormModel` (``alert_on_fail`` is ``Hidden``, off-schema).\nUnknown fields are rejected by the inherited ``extra=\"forbid\"`` (for example a\nstale FE submitting ``host`` / ``port``, which the payload pins itself).",
+        "description": "Define the model-first create/update body and schema source for backup_pg.\n\nThe single source of the JSON request body (the field types and defaults the\nserver validates) *and* the derived ``GET /schema`` form (driven by the\n:class:`Ui` / reference / :class:`Choices` markers). Field set, types, and\nmodel defaults match the JSON create contract; the form-display defaults that\ndiffer from the model default (the pgBackRest tool paths, the default backup\ntype) are carried on ``Ui(default=...)`` so the runtime payload stays\nunchanged while the schema renders those form defaults.\n\nField declaration order is load-bearing: it drives the derived form's\nsection and field order. ``backup_type`` is not a form field — the spec\nbuilder injects :attr:`BackupType.PGBACKREST`. The ``task_name`` / ``hostname``\nTask-section fields and the ``alert_on_fail`` capability control are inherited\nfrom :class:`TaskFormModel` (``alert_on_fail`` is ``Hidden``, off-schema).\nUnknown fields are rejected by the inherited ``extra=\"forbid\"`` (for example a\nstale FE submitting ``host`` / ``port``, which come from the selected service).",
         "properties": {
           "alert_on_fail": {
             "default": false,
@@ -6225,7 +6213,7 @@
       },
       "checksums__ChecksumsForm": {
         "additionalProperties": false,
-        "description": "Define the model-first create/update body and schema source for Checksums.\n\nThe single source of the JSON request body (the field types and defaults the\nserver validates) *and* the derived ``GET /schema`` form (driven by the\n:class:`Ui` / reference / :class:`Choices` markers). Field set, types, and\nmodel defaults match the previous hand-written request body; the form-display\ndefaults that differ from the model default are carried on ``Ui(default=...)``.\n\nField declaration order is load-bearing. The spec builder assembles\n``--databases`` / ``--tables`` from the multi-value reference fields, then the\nframework's ``build_command_args`` emits the remaining ``ArgFormat`` value args\n(in field order) followed by all flag args (in field order). Section order\n(Task, Data, Recursion, Flags, Advanced) follows each section's first field.\n``progress`` is declared last to land at the end of the value args, and\n``Ui(order=...)`` pins the Advanced section's display order where it diverges\nfrom declaration order. The ``task_name`` / ``hostname`` Task-section fields\nand the ``alert_on_fail`` capability control are inherited from\n:class:`TaskFormModel` (``alert_on_fail`` is ``Hidden``, off-schema).",
+        "description": "Define the model-first create/update body and schema source for Checksums.\n\nThe single source of the JSON request body (the field types and defaults the\nserver validates) *and* the derived ``GET /schema`` form (driven by the\n:class:`Ui` / reference / :class:`Choices` markers). Field set, types, and\ndefaults govern new tasks. Saved commands retain their original flags.\n\nField declaration order is load-bearing. The spec builder assembles\n``--databases`` / ``--tables`` from the multi-value reference fields, then the\nframework's ``build_command_args`` emits the remaining ``ArgFormat`` value args\n(in field order) followed by all flag args (in field order). Section order\n(Task, Data, Recursion, Flags, Advanced) follows each section's first field.\n``progress`` is declared last to land at the end of the value args, and\n``Ui(order=...)`` pins the Advanced section's display order where it diverges\nfrom declaration order. The ``task_name`` / ``hostname`` Task-section fields\nand the ``alert_on_fail`` capability control are inherited from\n:class:`TaskFormModel` (``alert_on_fail`` is ``Hidden``, off-schema).",
         "properties": {
           "alert_on_fail": {
             "default": false,
@@ -6268,7 +6256,7 @@
             "type": "string"
           },
           "explain_arg": {
-            "default": false,
+            "default": true,
             "title": "Explain Arg",
             "type": "boolean"
           },
@@ -6304,6 +6292,13 @@
           },
           "recursion_method": {
             "default": "processlist",
+            "enum": [
+              "default",
+              "processlist",
+              "hosts",
+              "dsn",
+              "none"
+            ],
             "title": "Recursion Method",
             "type": "string"
           },
@@ -15341,6 +15336,115 @@
         "title": "UptimeSection",
         "type": "object"
       },
+      "schema_diff__SchemaDiffForm": {
+        "additionalProperties": false,
+        "description": "Compare two live MySQL schemas using credentials on the execution host.\n\n:param service_id: The reference MySQL service.\n:param source_schema: The reference database ID or name.\n:param source_file: The reference login's client file on the executor.\n:param target_service_id: The MySQL service to compare with the reference.\n:param target_schema: The target database ID or name.\n:param target_file: The target login's client file on the executor.\n:param tables: Comma-separated table names to include.\n:param ignore_tables: Comma-separated table names to exclude.\n:param show_same: Whether to include identical tables.\n:param ddl_diff: Whether to display changes in table definitions.\n:param report_format: The output format for the comparison.",
+        "properties": {
+          "alert_on_fail": {
+            "default": false,
+            "title": "Alert On Fail",
+            "type": "boolean"
+          },
+          "ddl_diff": {
+            "default": true,
+            "title": "Ddl Diff",
+            "type": "boolean"
+          },
+          "hostname": {
+            "minLength": 1,
+            "title": "Hostname",
+            "type": "string"
+          },
+          "ignore_tables": {
+            "default": "",
+            "title": "Ignore Tables",
+            "type": "string"
+          },
+          "report_format": {
+            "default": "text",
+            "enum": [
+              "text",
+              "markdown",
+              "json"
+            ],
+            "title": "Report Format",
+            "type": "string"
+          },
+          "service_id": {
+            "title": "Service Id",
+            "type": "integer"
+          },
+          "show_same": {
+            "default": false,
+            "title": "Show Same",
+            "type": "boolean"
+          },
+          "source_file": {
+            "minLength": 1,
+            "pattern": "^/[^,=\\x00\\r\\n]+$",
+            "title": "Source File",
+            "type": "string"
+          },
+          "source_schema": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              }
+            ],
+            "title": "Source Schema"
+          },
+          "tables": {
+            "default": "",
+            "title": "Tables",
+            "type": "string"
+          },
+          "target_file": {
+            "minLength": 1,
+            "pattern": "^/[^,=\\x00\\r\\n]+$",
+            "title": "Target File",
+            "type": "string"
+          },
+          "target_schema": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              }
+            ],
+            "title": "Target Schema"
+          },
+          "target_service_id": {
+            "title": "Target Service Id",
+            "type": "integer"
+          },
+          "task_name": {
+            "minLength": 1,
+            "title": "Task Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_name",
+          "hostname",
+          "service_id",
+          "source_schema",
+          "source_file",
+          "target_service_id",
+          "target_schema",
+          "target_file"
+        ],
+        "title": "SchemaDiffForm",
+        "type": "object"
+      },
       "tasks__ExecutorHostMetadata": {
         "description": "Represent one executor host option for display on the task detail page.\n\n:param value: The executor host value submitted with task execution\n    requests (Nomad node name).\n:type value: str\n:param label: The human-readable label for the host (often an inventory\n    display name).\n:type label: str",
         "properties": {
@@ -22631,6 +22735,323 @@
         "summary": "Report Upload Job Api",
         "tags": [
           "report"
+        ]
+      }
+    },
+    "/api/apps/schema_diff/": {
+      "get": {
+        "operationId": "schema_diff__list_paginated_api_apps_schema_diff__get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__PaginatedResponse_BaseTaskResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List",
+        "tags": [
+          "schema_diff"
+        ]
+      },
+      "post": {
+        "operationId": "schema_diff__create_api_apps_schema_diff__post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "check_connectivity",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Check Connectivity",
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/schema_diff__SchemaDiffForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__BaseTaskResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create",
+        "tags": [
+          "schema_diff"
+        ]
+      }
+    },
+    "/api/apps/schema_diff/schema": {
+      "get": {
+        "description": "Return the plugin schema captured at registration time.\n\n:return: The plugin schema instance.",
+        "operationId": "schema_diff_get_schema_api_apps_schema_diff_schema_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__AppSchema"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Schema",
+        "tags": [
+          "schema_diff"
+        ]
+      }
+    },
+    "/api/apps/schema_diff/{task_name}": {
+      "delete": {
+        "operationId": "schema_diff__delete_api_apps_schema_diff__task_name__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete",
+        "tags": [
+          "schema_diff"
+        ]
+      },
+      "get": {
+        "operationId": "schema_diff__detail_api_apps_schema_diff__task_name__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__BaseTaskResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Detail",
+        "tags": [
+          "schema_diff"
+        ]
+      },
+      "put": {
+        "operationId": "schema_diff__update_api_apps_schema_diff__task_name__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "check_connectivity",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Check Connectivity",
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/schema_diff__SchemaDiffForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__BaseTaskResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update",
+        "tags": [
+          "schema_diff"
+        ]
+      }
+    },
+    "/api/apps/schema_diff/{task_name}/execute": {
+      "post": {
+        "description": "Resolve, dispatch, and wrap a standard task execution.",
+        "operationId": "schema_diff_schema_diff_api_execute_api_apps_schema_diff__task_name__execute_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/framework__TaskExecuteWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__TaskExecutionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Schema Diff Api Execute",
+        "tags": [
+          "schema_diff"
         ]
       }
     },

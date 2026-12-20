@@ -40,7 +40,7 @@ class TestChecksumsContract(DerivedRouterContractTests):
     """Assert the checksums app's full derived HTTP surface, knob by knob."""
 
     app_def = checksums_app
-    create_body_overrides = {"defaults_file": ""}
+    create_body_overrides = {"defaults_file": "", "truncate_replicate_table": False}
 
 
 def test_update_protected_task_returns_409(regular_user: CasdoorUser) -> None:
@@ -56,7 +56,7 @@ def test_update_protected_task_returns_409(regular_user: CasdoorUser) -> None:
     body = build_valid_create_body(
         checksums_app,
         task_name="protected-checksum",
-        create_body_overrides={"defaults_file": ""},
+        create_body_overrides={"defaults_file": "", "truncate_replicate_table": False},
     )
 
     response = client.put(

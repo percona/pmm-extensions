@@ -177,13 +177,31 @@ class TestArchivesApiCreate:
         assert "connectivity_warning" in response.json()
         assert response.json()["created_by"] == "Service account"
 
-    def test_create_query_source(self, client: Any) -> None:
-        """Create an archive task from a query source branch."""
-        body = _create_body(source={"mode": "query", "source_query": "SELECT 1"})
+    def test_create_pattern_source(self, client: Any) -> None:
+        """Reject raw SQL and extra arguments, and accept a table pattern."""
+        for body in (
+            _create_body(source={"mode": "query", "source_query": "SELECT 1"}),
+            _create_body(extra_args="--dry-run"),
+        ):
+            assert (
+                client.post(f"{_BASE}/", json=body).status_code
+                == status.HTTP_422_UNPROCESSABLE_CONTENT
+            )
+        body = _create_body(
+            source={"mode": "pattern", "source_db": "shop", "table_pattern": "old%"}
+        )
+        assert (
+            client.post(f"{_BASE}/", json=body).status_code
+            == status.HTTP_422_UNPROCESSABLE_CONTENT
+        )
+        body["destination"]["dest_table"] = "saved"
         response = client.post(f"{_BASE}/", json=body)
         assert response.status_code == status.HTTP_201_CREATED
 
-    def test_create_stamps_form_input(self, regular_user: CasdoorUser) -> None:
+    @pytest.mark.parametrize("options", [{}, {"apply_changes": True}])
+    def test_create_stamps_form_input(
+        self, regular_user: CasdoorUser, options: dict[str, bool]
+    ) -> None:
         """Persist the validated one-of create body under ``data['_form']``."""
         tasks_api = MockTaskAPI()
         client = build_contract_client(
@@ -192,13 +210,18 @@ class TestArchivesApiCreate:
             tasks_api=tasks_api,
             inventory_api=_inventory(),
         )
-        body = _create_body()
+        body = _create_body(**options)
 
         response = client.post(f"{_BASE}/", json=body)
 
         assert response.status_code == status.HTTP_201_CREATED
         expected = ArchivesCreate.model_validate(body).model_dump(mode="json")
-        assert tasks_api.last_create_payload["data"][RESERVED_FORM_KEY] == expected
+        data = tasks_api.last_create_payload["data"]
+        assert data[RESERVED_FORM_KEY] == expected
+        config = yaml.safe_load(data["meta"]["config"])
+        assert config["PURGE_LIST"][0]["APPLY_CHANGES"] is options.get(
+            "apply_changes", False
+        )
 
     def test_create_rejects_non_purge_swap_drop(self, client: Any) -> None:
         """Reject a create with an unsupported archive type."""

@@ -110,7 +110,7 @@ def test_derived_create_assembles_exact_args(regular_user: CasdoorUser) -> None:
     assert meta["command"] == "pt-table-checksum"
     assert (
         meta["args"]
-        == f"{_DSN_PREFIX} --recursion-method=processlist --databases=db1,db2"
+        == f"{_DSN_PREFIX} --recursion-method=processlist --databases=db1,db2 --explain"
     )
 
 
@@ -139,7 +139,7 @@ def test_derived_create_emits_defaults_file(regular_user: CasdoorUser) -> None:
     meta = tasks_api.last_create_payload["data"]["meta"]
     assert meta["args"] == (
         f"{_DSN_PREFIX} --recursion-method=processlist "
-        "--defaults-file=/etc/checksum.cnf"
+        "--defaults-file=/etc/checksum.cnf --explain"
     )
 
 
@@ -171,7 +171,7 @@ def test_derived_create_accepts_legacy_comma_separated_targets(
     meta = tasks_api.last_create_payload["data"]["meta"]
     assert (
         meta["args"] == f"{_DSN_PREFIX} --recursion-method=processlist "
-        "--databases=db1,db2 --tables=db1.t1"
+        "--databases=db1,db2 --tables=db1.t1 --explain"
     )
 
 
@@ -205,7 +205,7 @@ def test_derived_update_assembles_exact_args(regular_user: CasdoorUser) -> None:
     assert response.json()["last_updated_by"] == "Service account"
     assert (
         response.json()["data"]["meta"]["args"]
-        == f"{_DSN_PREFIX} --recursion-method=hosts --tables=db.t1"
+        == f"{_DSN_PREFIX} --recursion-method=hosts --tables=db.t1 --explain"
     )
 
 

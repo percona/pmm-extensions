@@ -78,9 +78,8 @@ def test_backup_pg_form_rejects_empty_backup_dir() -> None:
 def test_backup_pg_form_rejects_extra_host_port_fields() -> None:
     """Reject ``host``/``port`` so silent drops surface as 422.
 
-    The payload pins ``host="localhost"`` and uses ``service.port`` from the
-    inventory lookup; accepting these fields would let a stale FE caller
-    submit values that vanish.
+    The selected inventory service supplies the address and port. Reject
+    conflicting values from older clients.
     """
     with pytest.raises(ValidationError):
         BackupPgForm(

@@ -70,7 +70,7 @@ async def build_checksums_payload(
 
 
 _CHECKSUMS_DEFAULTS = {
-    "recursion_method": "processlist",
+    "recursion_method": "default",
     "databases": "",
     "tables": "",
     "pause_file": "",

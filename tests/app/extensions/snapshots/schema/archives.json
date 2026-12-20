@@ -136,17 +136,25 @@
             {
               "fields": [
                 {
-                  "description": "Custom query defining source rows.",
-                  "label": "Source Query",
+                  "label": "Database name",
                   "min_length": 1,
-                  "name": "source.source_query",
+                  "name": "source.source_db",
+                  "required": true,
+                  "sensitive": false,
+                  "type": "string"
+                },
+                {
+                  "description": "MySQL LIKE pattern. % matches any sequence and _ matches one character. Every matching base table is included.",
+                  "label": "Table name pattern",
+                  "min_length": 1,
+                  "name": "source.table_pattern",
                   "required": true,
                   "sensitive": false,
                   "type": "string"
                 }
               ],
-              "label": "Query",
-              "value": "query"
+              "label": "Pattern",
+              "value": "pattern"
             }
           ],
           "default": "table",
@@ -193,7 +201,7 @@
             {
               "fields": [
                 {
-                  "description": "File path for archiving rows instead of a table.",
+                  "description": "Include %t for the table name when archiving by pattern.",
                   "label": "Destination File",
                   "min_length": 1,
                   "name": "destination.dest_file",
@@ -318,6 +326,15 @@
           ],
           "sensitive": false,
           "type": "string"
+        },
+        {
+          "default": false,
+          "description": "Leave off to preview the plan without running queries or pt-archiver.",
+          "destructive": "Every run of this task will remove matching source rows, even when archiving a copy.",
+          "label": "Apply Changes",
+          "name": "apply_changes",
+          "required": false,
+          "type": "bool"
         }
       ],
       "render_after_submit": false,
@@ -332,14 +349,6 @@
           "label": "Use Index",
           "min_length": 1,
           "name": "use_index",
-          "required": false,
-          "sensitive": false,
-          "type": "string"
-        },
-        {
-          "label": "Extra Args",
-          "min_length": 1,
-          "name": "extra_args",
           "required": false,
           "sensitive": false,
           "type": "string"
@@ -363,12 +372,6 @@
         {
           "label": "Disable Binlog",
           "name": "disable_binlog",
-          "required": false,
-          "type": "bool"
-        },
-        {
-          "label": "Disable Bulk Insert",
-          "name": "disable_bulk_insert",
           "required": false,
           "type": "bool"
         },
