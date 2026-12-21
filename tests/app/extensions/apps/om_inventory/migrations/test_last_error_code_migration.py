@@ -32,21 +32,12 @@ from sqlalchemy.exc import IntegrityError
 from app.extensions.apps.shared.om.config import om_schema
 from app.extensions.config import extensions_settings
 from tests.app.alembic_paths import ALEMBIC_INI
+from tests.app.extensions.apps.om_inventory.migrations.conftest import om_table
 
 REVISION = "309bd5bdeec9"
 PREVIOUS = "a3f1c8d24b71"
 TABLES = ("om_host", "om_service")
 COLUMN = "last_error_code"
-
-
-def _table(table: str) -> str:
-    """Name a table as raw SQL has to, with the schema OM's tables resolve to.
-
-    :param table: The table.
-    :return: Its name, schema-qualified where OM has a schema of its own.
-    """
-    schema = om_schema(extensions_settings.DATABASE)
-    return f"{schema}.{table}" if schema else table
 
 
 def _shape(url: str | URL) -> dict[str, tuple[bool, int]]:
@@ -89,7 +80,7 @@ def _insert_host(url: str | URL, node_id: str, code: str) -> None:
         with engine.begin() as connection:
             connection.execute(
                 text(
-                    f"INSERT INTO {_table('om_host')} "
+                    f"INSERT INTO {om_table('om_host')} "
                     f"(node_id, name, first_seen_at, updated_at, {COLUMN}) "
                     "VALUES (:node_id, 'db00', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, "
                     ":code)"

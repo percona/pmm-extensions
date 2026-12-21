@@ -626,6 +626,60 @@ class TestRunScan:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "profile", [ScanProfile.PBM_INSTALL_CHECK, ScanProfile.PBM_UNINSTALL_CHECK]
+    )
+    async def test_folds_in_host_facts_for_a_pbm_check(
+        self, session: AsyncSession, profile: ScanProfile
+    ) -> None:
+        """Carry a member's elevation and PBM host facts, whatever its database answered.
+
+        A PBM check reads host-level facts only, so the member is stored though its
+        service returned no usable record, and no other profile's facts ride along.
+
+        :param session: The database session.
+        :param profile: The PBM check the run collects.
+        """
+        run = await ProbeRunManager.save(
+            session, ProbeRun(profile=profile, subjects=[_subject("m-1", "host-a")])
+        )
+        result = HostProbeResult(
+            executor_host="host-a",
+            host_record={
+                "capability_report": "nnp=0\neuid=1000\nsudo_any=1\nsudo_all=1\n"
+                "user=pmm-agent\n",
+                "pbm_host": {
+                    "installed": True,
+                    "package_version": "2.17.0",
+                    "uri_path": "/etc/pbm-agent/pbm_connection.yaml",
+                },
+                "owned_packages": ["percona-server-mongodb"],
+                "system": {"os_id": "ubuntu"},
+            },
+            records={"svc-m-1": {"status": "failed"}},
+        )
+
+        async with _patched(session, {"host-a": result}) as ingest:
+            await run_scan(run.id)
+
+        probed, ingested = ingest.probe_all.await_args, ingest.await_args
+        assert probed is not None
+        assert ingested is not None
+        assert probed.kwargs["collect_capability"] is True
+        kwargs = ingested.kwargs
+        assert kwargs["profile"] is profile
+        kept = ingestible_facts(
+            kwargs["probe_facts"]["facts"], kwargs["probe_facts"]["classes"]
+        )
+        assert kept == {
+            "agent.elevation": AgentElevation.SUDO_ALL.value,
+            "agent.user": "pmm-agent",
+            "pbm.host.installed": True,
+            "pbm.host.package_version": "2.17.0",
+            "pbm.host.uri_path": "/etc/pbm-agent/pbm_connection.yaml",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("capability_report", "can_elevate", "elevation"),
         [
             (
