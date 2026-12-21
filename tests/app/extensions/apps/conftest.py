@@ -23,25 +23,40 @@ inherits them by supplying only its definition — not only tests under
 ``framework/``. Each reads the definition under test from ``request.cls.app_def``
 and mounts it through the per-process cache, installing its dependency overrides
 per test and clearing them on teardown so nothing leaks to the next test.
+
+:func:`api_client` mounts one app's API router as production does, and
+:func:`fake_tasks_api` stands in for the Tasks API client its routes authenticate.
 """
 
 import asyncio
 from collections.abc import Iterator
+from contextlib import nullcontext
 from typing import get_args
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import APIRouter, FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from pytest_mock import MockerFixture
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.celery import celery
 from app.core.auth.exceptions import HTTPUnauthorizedException
+from app.core.auth.models import BaseUser
 from app.core.auth.providers.casdoor.models import CasdoorUser
 from app.core.exceptions import HTTPConflictException
+from app.core.requests import RemoteAPI
 from app.extensions.apps.framework.apps import TaskExecutionApp
-from app.extensions.deps import check_for_conflicted_running_tasks, get_current_user
-from app.extensions.main import extensions_app
+from app.extensions.deps import (
+    check_for_conflicted_running_tasks,
+    get_current_user,
+    get_session,
+    get_tasks_client,
+    IsApiAuthenticated,
+)
+from app.extensions.main import extensions_app, request_validation_exception_handler
 from app.tasks.models import TaskBackendEnum, TaskWrite
 from tests.app.extensions.apps.framework.contract_suite import (
     borrow_shared_mount,
@@ -72,6 +87,52 @@ def literal_members(model: type[BaseModel], field: str) -> tuple[str, ...]:
         for arg in get_args(member)
         if isinstance(arg, str)
     )
+
+
+def api_client(
+    router: APIRouter,
+    uri_path: str,
+    user: BaseUser,
+    session: AsyncSession | None = None,
+    tasks_client: RemoteAPI | MagicMock | None = None,
+) -> TestClient:
+    """Mount one app's API router behind the production auth guard and 422 handler.
+
+    :param router: The app's API router.
+    :param uri_path: The app's URI prefix, under ``/api/apps``.
+    :param user: The authenticated user.
+    :param session: The database session the routes should use; left to the real
+        dependency when ``None``.
+    :param tasks_client: The Tasks API client the routes should use; left to the
+        real dependency when ``None``.
+    :return: The client.
+    """
+    apps_router = APIRouter(prefix="/apps")
+    apps_router.include_router(router, prefix=uri_path)
+    api_router = APIRouter(prefix="/api", dependencies=[IsApiAuthenticated])
+    api_router.include_router(apps_router)
+    fastapi_app = FastAPI(
+        exception_handlers={
+            RequestValidationError: request_validation_exception_handler
+        }
+    )
+    fastapi_app.include_router(api_router)
+    fastapi_app.dependency_overrides[get_current_user] = lambda: user
+    if session is not None:
+        fastapi_app.dependency_overrides[get_session] = lambda: session
+    if tasks_client is not None:
+        fastapi_app.dependency_overrides[get_tasks_client] = lambda: tasks_client
+    return TestClient(fastapi_app, raise_server_exceptions=False)
+
+
+def fake_tasks_api() -> MagicMock:
+    """Build a stand-in Tasks API client whose ``.auth()`` is a real context manager.
+
+    :return: The client.
+    """
+    client = MagicMock(spec=RemoteAPI)
+    client.auth.return_value = nullcontext()
+    return client
 
 
 @pytest.fixture(autouse=True)

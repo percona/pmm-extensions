@@ -95,6 +95,8 @@ SERVICE_PRINCIPAL_ROUTES: Final = frozenset(
         ("extensions", "POST", "/api/apps/om_dbops/drop-runs"),
         ("extensions", "POST", "/api/apps/om_dbops/service-user-runs"),
         ("extensions", "POST", "/api/apps/om_dbops/service-user-drop-runs"),
+        # pmm-managed: the om_backup app runs the PBM host steps.
+        ("extensions", "POST", "/api/apps/om_backup/host-steps"),
         # Inventory syncers.
         ("inventory", "POST", "/nodes/"),
         ("inventory", "PUT", "/nodes/{node_id}"),

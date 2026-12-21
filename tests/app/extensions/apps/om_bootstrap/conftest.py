@@ -33,6 +33,7 @@ from app.extensions.deps import (
 BASE = "/api/apps/om_bootstrap"
 
 
+# scaffolding-dup-ok: om_bootstrap and om_dbops move onto the shared fixtures later
 def api_client(
     user: CasdoorUser,
     session: AsyncSession | None = None,

@@ -35,6 +35,7 @@ from app.extensions.main import request_validation_exception_handler
 BASE = "/api/apps/om_dbops"
 
 
+# scaffolding-dup-ok: om_bootstrap and om_dbops move onto the shared fixtures later
 def api_client(
     user: CasdoorUser,
     session: AsyncSession | None = None,

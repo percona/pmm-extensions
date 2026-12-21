@@ -111,6 +111,7 @@ async def dispatch_session(postgres_async_url, monkeypatch):
             sync.dispose()
 
 
+# scaffolding-dup-ok: om_bootstrap and om_dbops move onto the shared fixtures later
 def _tasks_client() -> MagicMock:
     """Build a Tasks API stand-in whose ``auth()`` is a real context manager.
 

@@ -125,6 +125,11 @@ PBM_UNIT_PROPERTIES = (
     "ActiveState,SubState,UnitFileState,LoadState,NRestarts,MainPID,"
     "DropInPaths,FragmentPath,EnvironmentFiles"
 )
+#: The unit properties ``systemctl show`` prints on one line per entry, read as lists.
+SYSTEMD_LIST_PROPERTIES = ("EnvironmentFiles",)
+#: The environment files the PBM packages install, the only ones the host facts open.
+#: Any other file the unit loads, such as a file of storage keys, is never read.
+PBM_PACKAGE_ENV_FILES = ("/etc/default/pbm-agent", "/etc/sysconfig/pbm-agent")
 #: The PBM agent systemd unit and the package that installs it.
 PBM_AGENT_UNIT = "pbm-agent"
 PBM_PACKAGE = "percona-backup-mongodb"
@@ -1325,7 +1330,8 @@ def _systemd_show(unit, properties):
     :param unit: The systemd unit to query.
     :param properties: The comma-separated property list to request with ``-p``.
     :return: The requested properties and ``LoadState`` as a mapping, empty when the
-        unit is not found or the query fails.
+        unit is not found or the query fails. A :data:`SYSTEMD_LIST_PROPERTIES` property
+        maps to the list of its lines' values, every other one to its value.
     """
     requested = properties.split(",")
     if "LoadState" not in requested:
@@ -1336,7 +1342,9 @@ def _systemd_show(unit, properties):
     parsed = {}
     for line in output.splitlines():
         key, sep, value = line.partition("=")
-        if sep:
+        if sep and key in SYSTEMD_LIST_PROPERTIES:
+            parsed.setdefault(key, []).append(value)
+        elif sep:
             parsed[key] = value
     if parsed.get("LoadState") == "not-found":
         return {}
@@ -1443,26 +1451,52 @@ def _read_proc_bytes(pid, name):
 
 
 def _env_file_sets_uri(env_files):
-    """Return whether any of the unit's environment files set the connection string.
+    """Return whether one of the package's environment files the unit loads sets the URI.
 
-    A boolean only: the line's value is never read. A commented line does not count.
+    Only a :data:`PBM_PACKAGE_ENV_FILES` path is opened; any other file the unit loads is
+    never read.
 
     :param env_files: The paths from the unit's ``EnvironmentFiles``, each possibly
         suffixed with systemd's ``(ignore_errors=...)`` annotation.
-    :return: Whether an uncommented ``PBM_MONGODB_URI=`` line is present in any file.
+    :return: ``True`` when an uncommented ``PBM_MONGODB_URI=`` line is in any of them,
+        ``None`` when none has one but one of them could not be read, else ``False``.
     """
-    prefix = PBM_URI_ENV + "="
+    sets_uri = False
     for raw in env_files:
         path = raw.split(" ", 1)[0]
-        try:
-            with open(path, encoding="utf-8") as handle:
-                lines = handle.read(PBM_OUTPUT_CAP).splitlines()
-        except OSError:
+        if path not in PBM_PACKAGE_ENV_FILES:
             continue
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith(prefix) or stripped.startswith("export " + prefix):
-                return True
+        found = _file_sets_uri(path)
+        if found:
+            return True
+        if found is None:
+            sets_uri = None
+    return sets_uri
+
+
+def _file_sets_uri(path):
+    """Return whether an environment file has an uncommented ``PBM_MONGODB_URI=`` line.
+
+    A flag only: the line's value is never read. The file is read as bytes, so a value
+    that is not UTF-8 cannot hide the line, and a missing file, which the unit skips,
+    sets nothing.
+
+    :param path: The environment file's path.
+    :return: Whether the file assigns the connection string, or ``None`` when it exists
+        but cannot be read.
+    """
+    prefix = PBM_URI_ENV.encode() + b"="
+    try:
+        with open(path, "rb") as handle:
+            lines = handle.read(PBM_OUTPUT_CAP).splitlines()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(prefix) or stripped.startswith(b"export " + prefix):
+            return True
     return False
 
 
@@ -1704,7 +1738,7 @@ def collect_pbm_host_facts():
     unit = _systemd_show(PBM_AGENT_UNIT, PBM_UNIT_PROPERTIES)
     package_version = _pbm_package_version()
     installed = bool(package_version) or bool(unit)
-    env_files = [unit["EnvironmentFiles"]] if unit.get("EnvironmentFiles") else []
+    env_files = unit.get("EnvironmentFiles") or []
     uri, connection = _resolve_pbm_connection(unit)
     facts: dict[str, Any] = {
         "installed": installed,

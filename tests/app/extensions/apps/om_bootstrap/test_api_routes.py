@@ -74,6 +74,7 @@ from tests.app.extensions.apps.om_bootstrap.factories import BootstrapRunFactory
 FAKE_TASK_HISTORY_ID = 7
 
 
+# scaffolding-dup-ok: om_bootstrap and om_dbops move onto the shared fixtures later
 def _fake_tasks_api() -> MagicMock:
     """Build a stand-in Tasks API client whose ``.auth()`` is a real context manager.
 

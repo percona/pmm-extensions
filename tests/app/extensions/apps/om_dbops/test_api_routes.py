@@ -69,6 +69,7 @@ _SHARED_URL = "app.extensions.apps.shared.om.exec_artifact.build_artifact_downlo
 _SERVICE_PWD = "service-secret-password"
 
 
+# scaffolding-dup-ok: om_bootstrap and om_dbops move onto the shared fixtures later
 def _fake_tasks_api() -> MagicMock:
     """Build a stand-in Tasks API client whose ``.auth()`` is a real context manager.
 

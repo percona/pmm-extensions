@@ -138,12 +138,24 @@ app:mysql_backups:
       - 'app/extensions/apps/mysql_backups/**'
       - 'tests/app/extensions/apps/mysql_backups/**'
       - 'frontend/packages/e2e/tests/mysql-backups*.spec.ts'
+app:om_backup:
+- any:
+  - changed-files:
+    - any-glob-to-any-file:
+      - 'app/extensions/apps/om_backup/**'
+      - 'tests/app/extensions/apps/om_backup/**'
 app:om_bootstrap:
 - any:
   - changed-files:
     - any-glob-to-any-file:
       - 'app/extensions/apps/om_bootstrap/**'
       - 'tests/app/extensions/apps/om_bootstrap/**'
+app:om_dbops:
+- any:
+  - changed-files:
+    - any-glob-to-any-file:
+      - 'app/extensions/apps/om_dbops/**'
+      - 'tests/app/extensions/apps/om_dbops/**'
 app:om_inventory:
 - any:
   - changed-files:
