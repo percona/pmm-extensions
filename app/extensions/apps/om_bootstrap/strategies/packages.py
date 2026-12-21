@@ -994,16 +994,19 @@ def _record_and_claim(spec: BootstrapSpec, run_id: str) -> str:
 
 
 def _unempty_data_refusal(step: str, data_path: str) -> str:
-    """Build the line failing ``step`` when ``data_path`` is a directory with anything in it.
+    """Build the line failing ``step`` when ``data_path`` is a directory with anything in it, or one ``ls`` cannot list.
 
     :param step: The step the message names.
     :param data_path: The data path; a link to a directory counts as that directory.
     :return: The shell line.
     """
     quoted = shlex.quote(data_path)
+    # The dot keeps a name made only of newlines from being stripped with the listing's own.
     return (
-        f'if [ -d {quoted} ] && [ -n "$(ls -A {quoted})" ]; then '
-        f'echo "{step}: "{quoted}" is not empty" >&2; exit 1; fi'
+        f"if [ -d {quoted} ]; then entries=$(ls -A {quoted} && echo .) || "
+        f'{{ echo "{step}: "{quoted}" could not be listed" >&2; exit 1; }}; '
+        f'if [ "$entries" != . ]; then '
+        f'echo "{step}: "{quoted}" is not empty" >&2; exit 1; fi; fi'
     )
 
 

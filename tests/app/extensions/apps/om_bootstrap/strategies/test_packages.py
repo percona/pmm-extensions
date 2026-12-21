@@ -925,9 +925,10 @@ class TestBuildStep:
         [
             ([], False, True),
             (["WiredTiger"], False, False),
+            (["\n"], False, False),
             (["WiredTiger"], True, True),
         ],
-        ids=["empty", "written-to", "retry"],
+        ids=["empty", "written-to", "newline-name", "retry"],
     )
     def test_starts_the_install_only_on_an_empty_data_directory(
         self,
@@ -962,6 +963,32 @@ class TestBuildStep:
         assert (
             f"install_package: {data} is not empty" in result.stderr
         ) is not installs
+
+    def test_does_not_start_the_install_when_the_data_directory_cannot_be_listed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fail a first attempt, before writing ``install-started``, when ``ls`` fails on the data directory."""
+        _scratch_host(tmp_path, monkeypatch)
+        record = tmp_path / "record"
+        record.mkdir()
+        (record / "planned").write_text("")
+        data = tmp_path / "data"
+        data.mkdir()
+        monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(tmp_path / "debs"))
+        bin_dir = _recording_bin(tmp_path, ["apt-get"], real=("mkdir",))
+        (bin_dir / "ls").write_text(
+            "#!/bin/sh\necho 'ls: cannot open directory' >&2\nexit 2\n"
+        )
+        (bin_dir / "ls").chmod(0o755)
+        spec = _spec(OperatingSystem.UBUNTU).model_copy(update={"data_path": str(data)})
+        action = PackagesInstallStrategy().build_step("install_package", "node00", spec)
+
+        result = _run_step(action, tmp_path, bin_dir)
+
+        assert result.returncode == 1, result.stderr
+        assert f"install_package: {data} could not be listed" in result.stderr
+        assert not (record / "install-started").exists()
+        assert not (tmp_path / "calls.log").exists()
 
     @pytest.mark.parametrize(
         "host",
@@ -2643,6 +2670,27 @@ class TestPreCheckCommand:
 
         assert result.returncode != 0
         assert "is not empty" in result.stderr
+
+    def test_fails_when_the_data_directory_cannot_be_listed(
+        self, tmp_path: Path, paths: tuple[Path, Path]
+    ) -> None:
+        """Fail when ``ls`` fails on the data directory, rather than taking it as empty."""
+        paths[1].mkdir()
+        bin_dir = _fake_bin(tmp_path, with_mongod=False)
+        (bin_dir / "ls").unlink()
+        (bin_dir / "ls").write_text(
+            "#!/bin/sh\necho 'ls: cannot open directory' >&2\nexit 2\n"
+        )
+        (bin_dir / "ls").chmod(0o755)
+        spec = _spec(OperatingSystem.UBUNTU).model_copy(
+            update={"data_path": str(paths[1])}
+        )
+        action = PackagesInstallStrategy().build_step("pre_check", "node00", spec)
+
+        result = _run_step(action, tmp_path, bin_dir)
+
+        assert result.returncode == 1
+        assert f"pre_check: {paths[1]} could not be listed" in result.stderr
 
     def test_fails_without_enough_disk_space(
         self,
