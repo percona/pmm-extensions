@@ -68,18 +68,36 @@ SERVICE_PRINCIPAL = User.build_service_principal(
     role=UserRole.VIEWER,
 )
 
+PMM_SERVER_PRINCIPAL_ID = UUID("00000000-0000-4000-8000-000000000001")
+PMM_SERVER_PRINCIPAL = User.build_service_principal(
+    user_id=PMM_SERVER_PRINCIPAL_ID,
+    username="pmm-server",
+    first_name="PMM",
+    last_name="Server",
+    role=UserRole.VIEWER,
+)
 
-def _build_service_principal(secret: str) -> BaseUser:
-    """Return a per-request copy of the service principal with ``access_token`` set.
+#: The 403 detail for ``EXTENSIONS_INTERNAL_TOKEN`` presented on a route that
+#: admits PMM Server's token, which is what a PMM Server sending the internal
+#: token looks like, reads included.
+PMM_SERVER_ROUTE_REFUSAL_DETAIL: Final = (
+    "This route takes PMM Server's token, not EXTENSIONS_INTERNAL_TOKEN: set "
+    "PMM_EXTENSIONS_TOKEN on PMM Server to PMM Extensions' EXTENSIONS_PMM_SERVER_TOKEN."
+)
+
+
+def _principal_with_token(principal: BaseUser, secret: str) -> BaseUser:
+    """Return a per-request copy of a synthetic principal with ``access_token`` set.
 
     ``access_token`` is a property-backed private attribute on ``BaseUser``;
     Pydantic v2's ``model_copy(update=...)`` silently drops non-field keys, so
     the value must be assigned via the property setter after the copy.
 
-    :param secret: The unwrapped ``EXTENSIONS_INTERNAL_TOKEN`` value.
+    :param principal: The singleton to copy.
+    :param secret: The unwrapped token the principal authenticated with.
     :return: A fresh copy of the singleton with ``access_token`` populated.
     """
-    user = SERVICE_PRINCIPAL.model_copy()
+    user = principal.model_copy()
     user.access_token = secret
     return user
 
@@ -87,12 +105,13 @@ def _build_service_principal(secret: str) -> BaseUser:
 async def authenticate_bearer_token(token: str) -> BaseUser:
     """Return the authenticated user from an OAuth2 token.
 
-    When ``settings.EXTENSIONS_INTERNAL_TOKEN`` is non-empty and the incoming Bearer
-    token matches it (constant-time comparison), return a synthetic non-admin
-    "service principal" user instead of contacting the OAuth provider. This
-    allows PMM Extensions internal service-to-service calls (e.g. scheduled inventory
-    sync) to authenticate with a stable deployment-level secret rather than a
-    short-lived personal access token.
+    A Bearer token matching ``settings.EXTENSIONS_INTERNAL_TOKEN`` resolves to the
+    synthetic non-admin :data:`SERVICE_PRINCIPAL`, which PMM Extensions' own
+    service-to-service calls (e.g. scheduled inventory sync) authenticate as. One
+    matching ``settings.EXTENSIONS_PMM_SERVER_TOKEN`` resolves to
+    :data:`PMM_SERVER_PRINCIPAL`, which :func:`get_current_user` admits only on the
+    routes registered for it. Both comparisons are constant-time, an empty secret
+    matches nothing, and neither contacts the OAuth provider.
 
     Otherwise the token is validated through ``User.from_bearer``, which accepts
     the credential types the active provider honors on its Bearer surface — for
@@ -107,10 +126,14 @@ async def authenticate_bearer_token(token: str) -> BaseUser:
     :raises BaseAuthProviderException: If the auth provider errors while
         validating the credential.
     """
-    secret = settings.EXTENSIONS_INTERNAL_TOKEN.get_secret_value()
-    if secret and secrets.compare_digest(token, secret):
-        set_log_context(user=SERVICE_PRINCIPAL.username)
-        return _build_service_principal(secret)
+    for principal, configured in (
+        (SERVICE_PRINCIPAL, settings.EXTENSIONS_INTERNAL_TOKEN),
+        (PMM_SERVER_PRINCIPAL, settings.EXTENSIONS_PMM_SERVER_TOKEN),
+    ):
+        secret = configured.get_secret_value()
+        if secret and secrets.compare_digest(token, secret):
+            set_log_context(user=principal.username)
+            return _principal_with_token(principal, secret)
     try:
         user = await User.from_bearer(token)
     except ValidationError as exc:
@@ -136,21 +159,31 @@ async def get_current_user(request: Request, token: AuthToken) -> BaseUser:
     """Return the authenticated user, resolving each credential once per request.
 
     The cache is keyed on a digest of the credential, so a resolution is never
-    served to a caller presenting a different one, and holds successes only, so a
-    refused credential is re-derived rather than remembered. It lives under a
-    private key in the request scope, which the ASGI server builds per request, so
-    it cannot outlive the request that created it.
+    served to a caller presenting a different one, and holds authentications that
+    succeeded only, so a credential that fails to authenticate is re-derived rather
+    than remembered. The route checks below run on every call, cached or not. The
+    cache lives under a private key in the request scope, which the ASGI server
+    builds per request, so it cannot outlive the request that created it.
 
     A hit re-establishes the log identity the resolution it replaces would have
     set, since that identity is a context variable the last resolution wrote
     rather than something the returned user carries.
 
-    :param request: The incoming HTTP request, whose scope holds the cache.
+    :data:`PMM_SERVER_PRINCIPAL` is refused on every route that does not
+    :func:`admits_pmm_server`, reads included, and on a request no route matched.
+    :data:`SERVICE_PRINCIPAL` is refused on every route that does, with
+    :data:`PMM_SERVER_ROUTE_REFUSAL_DETAIL`. Every authenticated route resolves
+    its caller here, so this is the one place that keeps the two tokens apart.
+
+    :param request: The incoming HTTP request, whose scope holds the cache and
+        the matched route.
     :param token: The OAuth2 token to authenticate the user.
     :return: The authenticated user, resolved here or on an earlier call.
     :raises HTTPUnauthorizedException: If the token is invalid and authentication fails.
     :raises InactiveUserException: If authentication succeeds but the user is not
         active.
+    :raises HTTPForbiddenException: If the token is PMM Server's and the matched
+        route does not admit it, or the internal token's and the route does.
     :raises BaseAuthProviderException: If the auth provider errors while
         validating the credential.
     """
@@ -158,8 +191,13 @@ async def get_current_user(request: Request, token: AuthToken) -> BaseUser:
     key = sha256(token.encode()).digest()
     if (user := resolved.get(key)) is not None:
         set_log_context(user=user.username)
-        return user
-    resolved[key] = user = await authenticate_bearer_token(token)
+    else:
+        resolved[key] = user = await authenticate_bearer_token(token)
+    route = request.scope.get("route")
+    if user.id == PMM_SERVER_PRINCIPAL_ID and not admits_pmm_server(route):
+        raise HTTPForbiddenException
+    if user.id == SERVICE_PRINCIPAL_ID and admits_pmm_server(route):
+        raise HTTPForbiddenException(PMM_SERVER_ROUTE_REFUSAL_DETAIL)
     return user
 
 
@@ -202,6 +240,24 @@ async def get_current_service_principal(current_user: CurrentUser) -> BaseUser:
 
 
 IsServicePrincipalDep = Depends(get_current_service_principal)
+
+
+async def get_current_pmm_server(current_user: CurrentUser) -> BaseUser:
+    """Return the authenticated caller only when it is PMM Server's principal.
+
+    Gates a write pmm-managed makes with no user behind it, so a human credential
+    is refused on identity rather than ranked.
+
+    :param current_user: The current logged-in user.
+    :return: PMM Server's principal.
+    :raises HTTPForbiddenException: If the caller is not PMM Server's principal.
+    """
+    if current_user.id != PMM_SERVER_PRINCIPAL_ID:
+        raise HTTPForbiddenException
+    return current_user
+
+
+IsPmmServerDep = Depends(get_current_pmm_server)
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -383,12 +439,61 @@ def admits_service_principal(route: object | None) -> bool:
         without an ``endpoint`` or a ``dependant`` admits nothing.
     :return: ``True`` when the principal passes the gate on the route.
     """
-    if getattr(route, "endpoint", None) in _SERVICE_PRINCIPAL_ENDPOINTS:
+    return _admits(route, _SERVICE_PRINCIPAL_ENDPOINTS, get_current_service_principal)
+
+
+_PMM_SERVER_ENDPOINTS: set[Callable[..., Any]] = set()
+
+
+def admit_pmm_server(endpoint: F) -> F:
+    """Admit ``EXTENSIONS_PMM_SERVER_TOKEN``'s principal on a route, read or write.
+
+    For a route pmm-managed calls with no user behind it. The principal is
+    refused on every route not registered here, so registering one hands it to
+    whoever holds PMM Server's token, and takes the route from
+    ``EXTENSIONS_INTERNAL_TOKEN``. It keys on the function ``APIRoute.endpoint``
+    holds, like :func:`admit_service_principal`, and belongs above any decorator
+    that returns a new function for the same reason.
+
+    :param endpoint: The route handler.
+    :return: The handler, unchanged.
+    """
+    _PMM_SERVER_ENDPOINTS.add(endpoint)
+    return endpoint
+
+
+def admits_pmm_server(route: object | None) -> bool:
+    """Return whether a matched route admits PMM Server's principal.
+
+    A route admits it by registering through :func:`admit_pmm_server`, or by
+    accepting nobody else through :data:`IsPmmServerDep`.
+
+    :param route: The matched route from the request scope, if any. Anything
+        without an ``endpoint`` or a ``dependant`` admits nothing.
+    :return: ``True`` when the principal may use the route.
+    """
+    return _admits(route, _PMM_SERVER_ENDPOINTS, get_current_pmm_server)
+
+
+def _admits(
+    route: object | None,
+    registered: Collection[Callable[..., Any]],
+    identity_check: Callable[..., Any],
+) -> bool:
+    """Return whether a route is registered for a principal or requires it.
+
+    :param route: The matched route from the request scope, if any.
+    :param registered: The endpoints registered for the principal.
+    :param identity_check: The dependency that accepts nobody but the principal.
+    :return: ``True`` when the endpoint is registered, or the route's dependency
+        tree resolves ``identity_check``.
+    """
+    if getattr(route, "endpoint", None) in registered:
         return True
     dependant = getattr(route, "dependant", None)
-    return isinstance(
-        dependant, Dependant
-    ) and get_current_service_principal in resolved_callables(dependant)
+    return isinstance(dependant, Dependant) and identity_check in resolved_callables(
+        dependant
+    )
 
 
 async def require_minimum_role_for_unsafe_methods(request: Request) -> None:
@@ -414,14 +519,18 @@ async def require_minimum_role_for_unsafe_methods(request: Request) -> None:
     ``EXTENSIONS_INTERNAL_TOKEN``'s service principal holds ``UserRole.VIEWER``
     and is ranked like anyone else, except on a route that
     :func:`admits_service_principal`: the writes background work makes with the
-    token. Admitting it there stays scoped to this gate, leaving every
-    ``IsApiAdmin`` / ``IsAdminDep`` check refusing it.
+    token. ``EXTENSIONS_PMM_SERVER_TOKEN``'s principal, also ``VIEWER``, passes on
+    a route that :func:`admits_pmm_server`, and :func:`get_current_user` has
+    already refused it everywhere else, and the internal token on those routes.
+    Admitting either stays scoped to this gate, leaving every ``IsApiAdmin`` /
+    ``IsAdminDep`` check refusing it.
 
     :param request: The incoming HTTP request.
     :raises HTTPUnauthorizedException: When the method is unsafe and the request
         carries no Bearer credential, or the credential does not validate.
     :raises HTTPForbiddenException: When the resolved user ranks below the
-        route's minimum, or is inactive.
+        route's minimum, is inactive, is PMM Server's principal on a route that
+        does not admit it, or is the internal token's on a route that does.
     :raises BaseAuthProviderException: When the auth provider errors while
         validating the credential.
     """
@@ -434,7 +543,9 @@ async def require_minimum_role_for_unsafe_methods(request: Request) -> None:
     if not is_bearer_authenticated(request):
         raise HTTPUnauthorizedException
     user = await get_current_user(request, await oauth2_scheme(request))
-    if user.id == SERVICE_PRINCIPAL_ID and admits_service_principal(route):
+    if (user.id == SERVICE_PRINCIPAL_ID and admits_service_principal(route)) or (
+        user.id == PMM_SERVER_PRINCIPAL_ID and admits_pmm_server(route)
+    ):
         return
     if user.role < minimum:
         raise HTTPForbiddenException

@@ -110,7 +110,9 @@ async def get_current_user(
     :return: The authenticated user.
     :raises HTTPUnauthorizedException: If no Bearer token is present, or the
         token is invalid.
-    :raises HTTPForbiddenException: If the resolved user is inactive.
+    :raises HTTPForbiddenException: If the resolved user is inactive, is PMM
+        Server's principal on a route that does not admit it, or is the internal
+        token's on a route that does.
     """
     if not is_bearer_authenticated(request):
         raise HTTPUnauthorizedException

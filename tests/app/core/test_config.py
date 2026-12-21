@@ -24,7 +24,7 @@ import secrets
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -476,6 +476,92 @@ def test_create_app_forwards_root_path():
     assert create_app(root_path="/extensions").root_path == "/extensions"
 
 
+@pytest.mark.parametrize(
+    "name", ["EXTENSIONS_INTERNAL_TOKEN", "EXTENSIONS_PMM_SERVER_TOKEN"]
+)
+class TestExplicitToken:
+    """Cover how each derived token resolves when it is configured explicitly."""
+
+    def test_explicit_token_takes_precedence(self, name):
+        """Use an explicitly configured token verbatim, never derived.
+
+        :param name: The token's setting name.
+        """
+        instance = Settings(
+            SECRET_KEY=SecretStr("any-secret"), **{name: SecretStr("explicit-token")}
+        )
+
+        assert getattr(instance, name).get_secret_value() == "explicit-token"
+
+    def test_token_resolves_from_environment(self, name, monkeypatch):
+        """Resolve an explicit token from the canonical environment variable.
+
+        :param name: The token's setting name.
+        :param monkeypatch: The environment patcher.
+        """
+        monkeypatch.setenv(name, "environment-token")
+
+        assert getattr(Settings(), name).get_secret_value() == "environment-token"
+
+    def test_token_resolves_from_dotenv(self, name, tmp_path, monkeypatch):
+        """Resolve an explicit token from a dotenv entry.
+
+        :param name: The token's setting name.
+        :param tmp_path: The directory holding the dotenv file.
+        :param monkeypatch: The environment patcher.
+        """
+        monkeypatch.delenv(name, raising=False)
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"{name}=dotenv-token\n", encoding="utf-8")
+
+        instance = Settings(_env_file=env_file)
+
+        assert getattr(instance, name).get_secret_value() == "dotenv-token"
+
+    def test_token_resolves_from_secret_file(self, name, tmp_path, monkeypatch):
+        """Resolve an explicit token from a file mounted under ``SECRETS_DIR``.
+
+        :param name: The token's setting name.
+        :param tmp_path: The directory mounted as ``SECRETS_DIR``.
+        :param monkeypatch: The environment patcher.
+        """
+        monkeypatch.delenv(name, raising=False)
+        (tmp_path / name).write_text("file-token\n", encoding="utf-8")
+
+        instance = Settings(_secrets_dir=tmp_path)
+
+        assert getattr(instance, name).get_secret_value() == "file-token"
+
+    def test_token_resolves_from_yaml_profile(self, name, tmp_path, monkeypatch):
+        """Resolve an explicit token from the YAML profile block.
+
+        :param name: The token's setting name.
+        :param tmp_path: The directory holding the profile.
+        :param monkeypatch: The working-directory and environment patcher.
+        """
+        monkeypatch.delenv(name, raising=False)
+        _use_profile(
+            tmp_path, monkeypatch, CELERY_PROFILE_BLOCK + f"  {name}: yaml-token\n"
+        )
+
+        assert getattr(Settings(), name).get_secret_value() == "yaml-token"
+
+    def test_token_is_masked(self, name):
+        """Mask the token everywhere a settings dump could carry it.
+
+        :param name: The token's setting name.
+        """
+        instance = Settings(**{name: SecretStr("masked-token")})
+        dumps = [
+            repr(instance),
+            str(instance.model_dump()),
+            instance.model_dump_json(),
+        ]
+
+        assert instance.model_dump()[name].get_secret_value() == "masked-token"
+        assert not [dump for dump in dumps if "masked-token" in dump]
+
+
 class TestDeriveInternalToken:
     """Cover EXTENSIONS_INTERNAL_TOKEN derivation from SECRET_KEY."""
 
@@ -484,14 +570,6 @@ class TestDeriveInternalToken:
         return hmac.new(
             secret_key.encode(), b"extensions-internal-token", hashlib.sha256
         ).hexdigest()
-
-    def test_explicit_token_takes_precedence(self):
-        """An explicitly configured token is used verbatim, never derived."""
-        instance = Settings(
-            SECRET_KEY=SecretStr("any-secret"),
-            EXTENSIONS_INTERNAL_TOKEN=SecretStr("explicit-token"),
-        )
-        assert instance.EXTENSIONS_INTERNAL_TOKEN.get_secret_value() == "explicit-token"
 
     def test_derives_from_secret_key_when_unset(self):
         """An unset token is derived as HMAC-SHA256 over the secret key."""
@@ -533,78 +611,82 @@ class TestDeriveInternalToken:
         with pytest.raises(ValidationError, match="SECRET_KEY must be set"):
             Settings(SECRET_KEY=SecretStr(""), EXTENSIONS_INTERNAL_TOKEN=None)
 
-    def test_token_resolves_from_environment(self, monkeypatch):
-        """Resolve an explicit token from the canonical environment variable.
 
-        :param monkeypatch: The environment patcher.
+class TestDerivePmmServerToken:
+    """Cover EXTENSIONS_PMM_SERVER_TOKEN derivation from SECRET_KEY."""
+
+    #: pmm-managed derives the same token from the same key, so both sides pin
+    #: this vector rather than recomputing it with the label under test.
+    VECTOR_KEY: Final = (
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    )
+    VECTOR_TOKEN: Final = (
+        "3072e94192f8596d894f6aeb1a9c5486eba59b6435452f7be789b57b1768458f"
+    )
+
+    @pytest.mark.parametrize(
+        "configured", [None, SecretStr("")], ids=["unset", "empty"]
+    )
+    def test_derives_the_pinned_vector_when_unset(self, configured):
+        """An unset or empty token is derived under its own label.
+
+        :param configured: The token as configured.
         """
-        monkeypatch.setenv("EXTENSIONS_INTERNAL_TOKEN", "environment-token")
+        instance = Settings(
+            SECRET_KEY=SecretStr(self.VECTOR_KEY),
+            EXTENSIONS_INTERNAL_TOKEN=None,
+            EXTENSIONS_PMM_SERVER_TOKEN=configured,
+        )
+
+        token = instance.EXTENSIONS_PMM_SERVER_TOKEN.get_secret_value()
+        assert token == self.VECTOR_TOKEN
+        assert token != instance.EXTENSIONS_INTERNAL_TOKEN.get_secret_value()
+
+    def test_empty_secret_key_without_token_raises(self):
+        """An empty secret key with no explicit token fails fast at construction."""
+        with pytest.raises(ValidationError, match="SECRET_KEY must be set"):
+            Settings(
+                SECRET_KEY=SecretStr(""),
+                EXTENSIONS_INTERNAL_TOKEN=SecretStr("internal"),
+                EXTENSIONS_PMM_SERVER_TOKEN=None,
+            )
+
+    @pytest.mark.parametrize(
+        ("internal", "pmm_server"),
+        [
+            (SecretStr("same-token"), SecretStr("same-token")),
+            (SecretStr(VECTOR_TOKEN), None),
+        ],
+        ids=["both-explicit", "internal-set-to-the-derived-value"],
+    )
+    def test_a_token_equal_to_the_internal_token_is_refused(self, internal, pmm_server):
+        """Refuse settings where PMM Server's token is the internal token.
+
+        :param internal: The configured ``EXTENSIONS_INTERNAL_TOKEN``.
+        :param pmm_server: The configured ``EXTENSIONS_PMM_SERVER_TOKEN``.
+        """
+        with pytest.raises(ValidationError, match="must differ"):
+            Settings(
+                SECRET_KEY=SecretStr(self.VECTOR_KEY),
+                EXTENSIONS_INTERNAL_TOKEN=internal,
+                EXTENSIONS_PMM_SERVER_TOKEN=pmm_server,
+            )
+
+    def test_deleting_an_override_restores_the_derived_token(self):
+        """Resolve back to the derived token once an override is deleted."""
+        instance = Settings(
+            SECRET_KEY=SecretStr(self.VECTOR_KEY),
+            EXTENSIONS_INTERNAL_TOKEN=None,
+            EXTENSIONS_PMM_SERVER_TOKEN=None,
+        )
+        instance.EXTENSIONS_PMM_SERVER_TOKEN = SecretStr("override")
+        assert instance.EXTENSIONS_PMM_SERVER_TOKEN.get_secret_value() == "override"
+
+        del instance.EXTENSIONS_PMM_SERVER_TOKEN
 
         assert (
-            Settings().EXTENSIONS_INTERNAL_TOKEN.get_secret_value()
-            == "environment-token"
+            instance.EXTENSIONS_PMM_SERVER_TOKEN.get_secret_value() == self.VECTOR_TOKEN
         )
-
-    def test_token_resolves_from_dotenv(self, tmp_path, monkeypatch):
-        """Resolve an explicit token from a dotenv entry.
-
-        :param tmp_path: The directory holding the dotenv file.
-        :param monkeypatch: The environment patcher.
-        """
-        monkeypatch.delenv("EXTENSIONS_INTERNAL_TOKEN", raising=False)
-        env_file = tmp_path / ".env"
-        env_file.write_text(
-            "EXTENSIONS_INTERNAL_TOKEN=dotenv-token\n", encoding="utf-8"
-        )
-
-        instance = Settings(_env_file=env_file)
-
-        assert instance.EXTENSIONS_INTERNAL_TOKEN.get_secret_value() == "dotenv-token"
-
-    def test_token_resolves_from_secret_file(self, tmp_path, monkeypatch):
-        """Resolve an explicit token from a file mounted under ``SECRETS_DIR``.
-
-        :param tmp_path: The directory mounted as ``SECRETS_DIR``.
-        :param monkeypatch: The environment patcher.
-        """
-        monkeypatch.delenv("EXTENSIONS_INTERNAL_TOKEN", raising=False)
-        (tmp_path / "EXTENSIONS_INTERNAL_TOKEN").write_text(
-            "file-token\n", encoding="utf-8"
-        )
-
-        instance = Settings(_secrets_dir=tmp_path)
-
-        assert instance.EXTENSIONS_INTERNAL_TOKEN.get_secret_value() == "file-token"
-
-    def test_token_resolves_from_yaml_profile(self, tmp_path, monkeypatch):
-        """Resolve an explicit token from the YAML profile block.
-
-        :param tmp_path: The directory holding the profile.
-        :param monkeypatch: The working-directory and environment patcher.
-        """
-        monkeypatch.delenv("EXTENSIONS_INTERNAL_TOKEN", raising=False)
-        _use_profile(
-            tmp_path,
-            monkeypatch,
-            CELERY_PROFILE_BLOCK + "  EXTENSIONS_INTERNAL_TOKEN: yaml-token\n",
-        )
-
-        assert Settings().EXTENSIONS_INTERNAL_TOKEN.get_secret_value() == "yaml-token"
-
-    def test_token_is_masked(self):
-        """Mask the token everywhere a settings dump could carry it."""
-        instance = Settings(EXTENSIONS_INTERNAL_TOKEN=SecretStr("masked-token"))
-        dumps = [
-            repr(instance),
-            str(instance.model_dump()),
-            instance.model_dump_json(),
-        ]
-
-        assert (
-            instance.model_dump()["EXTENSIONS_INTERNAL_TOKEN"].get_secret_value()
-            == "masked-token"
-        )
-        assert not [dump for dump in dumps if "masked-token" in dump]
 
 
 class TestEncryptionKey:

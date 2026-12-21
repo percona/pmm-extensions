@@ -18,10 +18,11 @@
 Every role reads the configuration through the app's own ``GET /config``; an admin
 changes it through ``/api/extensions/admin/settings`` like any other class. The one
 write served here is ``PUT /enabled``, because pmm-managed sets ``ENABLED`` from PMM's
-switch with no user behind the call, and **PMM's principal is not an admin**: the
-token resolves to the synthetic ``extensions-service`` user, so the settings router
-refuses it. That is asserted here rather than described, because a later change
-making the principal an admin would silently remove the reason.
+switch with no user behind the call, and **PMM's principal cannot use the settings
+router**: the token resolves to the synthetic ``pmm-server`` user, which is not an
+admin and is admitted only on the routes pmm-managed calls. The first is asserted
+here and the second in ``tests/app/api/test_role_gate.py``, because a change to
+either would silently remove the reason.
 """
 
 import logging
@@ -41,7 +42,7 @@ from sqlalchemy import event
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.deps import get_current_user as resolve_bearer
-from app.api.deps import SERVICE_PRINCIPAL
+from app.api.deps import PMM_SERVER_PRINCIPAL, PMM_SERVER_ROUTE_REFUSAL_DETAIL
 from app.core.auth.providers.casdoor.models import CasdoorUser
 from app.core.celery.models import IntervalSchedule, Period
 from app.core.config import settings
@@ -81,7 +82,10 @@ ADMIN_SETTINGS = f"/api/extensions/admin/settings/{OmInventorySettings.__name__}
 #: The class's two relationships, in declaration order.
 PROBE_RULE, STALE_RULE = OmInventorySettings.CROSS_FIELD_RULES
 
-#: The ``EXTENSIONS_INTERNAL_TOKEN`` the real-gate tests present.
+#: The ``EXTENSIONS_PMM_SERVER_TOKEN`` the real-gate tests present.
+PMM_SERVER_TOKEN = "pmm-server-test-token"
+
+#: The ``EXTENSIONS_INTERNAL_TOKEN`` a PMM Server from an earlier release still sends.
 INTERNAL_TOKEN = "internal-test-token"
 
 
@@ -104,15 +108,19 @@ async def gated_api(
 ) -> AsyncIterator[AsyncClient]:
     """Yield a client whose requests pass the real authentication and role gate.
 
-    Only the database session is overridden, and ``EXTENSIONS_INTERNAL_TOKEN`` is set
-    so that ``INTERNAL_TOKEN`` resolves to PMM Extensions' service principal.
+    Only the database session is overridden, and both tokens are set so that
+    ``PMM_SERVER_TOKEN`` resolves to PMM Server's principal and ``INTERNAL_TOKEN`` to
+    PMM Extensions' service principal.
 
     :param session: The database session the routes should use.
-    :param mocker: Sets the internal token for the test's duration.
+    :param mocker: Sets the tokens for the test's duration.
     :return: The client.
     """
     mocker.patch.object(
         settings, "EXTENSIONS_INTERNAL_TOKEN", SecretStr(INTERNAL_TOKEN)
+    )
+    mocker.patch.object(
+        settings, "EXTENSIONS_PMM_SERVER_TOKEN", SecretStr(PMM_SERVER_TOKEN)
     )
     extensions_app.dependency_overrides[get_session] = lambda: session
     client = AsyncClient(
@@ -138,7 +146,7 @@ async def _switch(
     return await client.put(
         f"{BASE}/enabled",
         json={"enabled": enabled, "scan": scan},
-        headers={"Authorization": f"Bearer {INTERNAL_TOKEN}"},
+        headers={"Authorization": f"Bearer {PMM_SERVER_TOKEN}"},
     )
 
 
@@ -154,18 +162,18 @@ class TestSetEnabled:
         """
         return mocker.patch.object(run_om_probe, "delay")
 
-    def test_the_extensions_token_principal_is_not_an_admin(self) -> None:
+    def test_pmm_servers_principal_is_not_an_admin(self) -> None:
         """Confirm PMM's principal is shut out of the admin settings router.
 
-        Not a statement about the current deployment's configuration — the service
-        principal is constructed in code with no ``is_admin`` argument, so this holds
-        in every deployment. If it ever stops holding, the argument for a route of
-        its own weakens and this test is where that gets noticed.
+        Not a statement about the current deployment's configuration — PMM
+        Server's principal is constructed in code with no ``is_admin`` argument, so
+        this holds in every deployment. If it ever stops holding, the argument for
+        a route of its own weakens and this test is where that gets noticed.
         """
-        assert SERVICE_PRINCIPAL.is_admin is False
+        assert PMM_SERVER_PRINCIPAL.is_admin is False
 
     @pytest.mark.asyncio
-    async def test_the_service_token_flips_the_switch(
+    async def test_pmm_servers_token_flips_the_switch(
         self, gated_api: AsyncClient, session: AsyncSession
     ) -> None:
         """Store and apply the new state, recording the principal as its author.
@@ -179,7 +187,7 @@ class TestSetEnabled:
         assert response.json()["value"] is not DEFAULTS.ENABLED
         assert om_inventory_settings.ENABLED is not DEFAULTS.ENABLED
         assert [(row.key, row.updated_by) for row in await _active_rows(session)] == [
-            ("ENABLED", SERVICE_PRINCIPAL.username)
+            ("ENABLED", PMM_SERVER_PRINCIPAL.username)
         ]
 
     @pytest.mark.asyncio
@@ -285,7 +293,7 @@ class TestSetEnabled:
         response = await gated_api.put(
             f"{BASE}/enabled",
             json=body,
-            headers={"Authorization": f"Bearer {INTERNAL_TOKEN}"},
+            headers={"Authorization": f"Bearer {PMM_SERVER_TOKEN}"},
         )
 
         assert response.status_code == status.HTTP_200_OK
@@ -414,13 +422,13 @@ class TestSetEnabled:
         await gated_api.put(
             f"{BASE}/enabled",
             json={"enabled": True},
-            headers={"Authorization": f"Bearer {INTERNAL_TOKEN}"},
+            headers={"Authorization": f"Bearer {PMM_SERVER_TOKEN}"},
         )
 
         response = await gated_api.put(
             f"{BASE}/enabled",
             json={"enabled": False},
-            headers={"Authorization": f"Bearer {INTERNAL_TOKEN}"},
+            headers={"Authorization": f"Bearer {PMM_SERVER_TOKEN}"},
         )
 
         assert response.status_code == status.HTTP_200_OK
@@ -440,12 +448,50 @@ class TestSetEnabled:
         response = await gated_api.put(
             f"{BASE}/enabled",
             json={},
-            headers={"Authorization": f"Bearer {INTERNAL_TOKEN}"},
+            headers={"Authorization": f"Bearer {PMM_SERVER_TOKEN}"},
         )
 
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
         assert om_inventory_settings.ENABLED is DEFAULTS.ENABLED
         assert await _active_rows(session) == []
+
+    @pytest.mark.asyncio
+    async def test_the_internal_token_is_refused_naming_the_fix(
+        self, gated_api: AsyncClient, session: AsyncSession
+    ) -> None:
+        """Refuse a PMM Server still sending the internal token, saying which to send.
+
+        :param gated_api: The client passing the real gate.
+        :param session: The database session.
+        """
+        response = await gated_api.put(
+            f"{BASE}/enabled",
+            json={"enabled": not DEFAULTS.ENABLED},
+            headers={"Authorization": f"Bearer {INTERNAL_TOKEN}"},
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert response.json()["detail"] == PMM_SERVER_ROUTE_REFUSAL_DETAIL
+        assert om_inventory_settings.ENABLED is DEFAULTS.ENABLED
+        assert await _active_rows(session) == []
+
+    @pytest.mark.asyncio
+    async def test_the_internal_token_cannot_read_the_configuration(
+        self, gated_api: AsyncClient
+    ) -> None:
+        """Refuse the internal token on PMM Server's reads as well.
+
+        pmm-managed's availability check is a read, so a read admitted here would
+        let a PMM Server sending the old token turn Operations on and fail later.
+
+        :param gated_api: The client passing the real gate.
+        """
+        response = await gated_api.get(
+            f"{BASE}/config", headers={"Authorization": f"Bearer {INTERNAL_TOKEN}"}
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert response.json()["detail"] == PMM_SERVER_ROUTE_REFUSAL_DETAIL
 
     @pytest.mark.asyncio
     async def test_a_person_is_refused_even_as_an_admin(
@@ -648,7 +694,7 @@ class TestChangeConfig:
     async def test_a_change_records_the_admin_who_made_it(
         self, admin_api: AsyncClient, admin_user: CasdoorUser, session: AsyncSession
     ) -> None:
-        """Stamp the row with the admin's own name, not PMM's service principal.
+        """Stamp the row with the admin's own name, not PMM Server's principal.
 
         :param admin_api: The authenticated admin client.
         :param admin_user: The admin it is authenticated as.

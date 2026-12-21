@@ -23,6 +23,7 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
 from app.api.deps import (
+    admits_pmm_server,
     admits_service_principal,
     get_current_user,
     minimum_role_for,
@@ -56,34 +57,6 @@ NON_ADMIN_MINIMUMS: Final = {
 #: keyed like :data:`NON_ADMIN_MINIMUMS`.
 SERVICE_PRINCIPAL_ROUTES: Final = frozenset(
     {
-        # pmm-managed: inventory sync after an install.
-        ("extensions", "POST", "/api/apps/inventory/sync/"),
-        # pmm-managed: the switch, and a scoped refresh after an install.
-        ("extensions", "PUT", "/api/apps/om_inventory/enabled"),
-        ("extensions", "POST", "/api/apps/om_inventory/runs"),
-        # pmm-managed: the bootstrap stepper.
-        (
-            "extensions",
-            "POST",
-            "/api/apps/om_bootstrap/runs/{run_id}/hosts/{host}/steps/{step_name}:dispatch",
-        ),
-        (
-            "extensions",
-            "POST",
-            "/api/apps/om_bootstrap/runs/{run_id}/hosts/{host}/finalize/{step_name}:dispatch",
-        ),
-        (
-            "extensions",
-            "POST",
-            "/api/apps/om_bootstrap/runs/{run_id}/run-steps/{step_name}:dispatch",
-        ),
-        (
-            "extensions",
-            "POST",
-            "/api/apps/om_bootstrap/runs/{run_id}/hosts/{host}/rollback/{step_name}:dispatch",
-        ),
-        ("extensions", "POST", "/api/apps/om_bootstrap/runs/{run_id}:finish"),
-        ("extensions", "POST", "/api/apps/om_bootstrap/runs/{run_id}:cancel"),
         # Inventory syncers.
         ("inventory", "POST", "/nodes/"),
         ("inventory", "PUT", "/nodes/{node_id}"),
@@ -123,6 +96,48 @@ SERVICE_PRINCIPAL_ROUTES: Final = frozenset(
 )
 
 
+#: Every route ``EXTENSIONS_PMM_SERVER_TOKEN``'s principal may use, reads included,
+#: keyed like :data:`NON_ADMIN_MINIMUMS`. It is refused on every other route.
+PMM_SERVER_ROUTES: Final = frozenset(
+    {
+        # The Operations for MongoDB switch.
+        ("extensions", "GET", "/api/apps/om_inventory/config"),
+        ("extensions", "PUT", "/api/apps/om_inventory/enabled"),
+        # The scheduled collection.
+        ("extensions", "GET", "/api/apps/om_inventory/services"),
+        # The scan and inventory sync after an install.
+        ("extensions", "GET", "/api/apps/om_inventory/hosts"),
+        ("extensions", "POST", "/api/apps/om_inventory/runs"),
+        ("extensions", "POST", "/api/apps/inventory/sync/"),
+        # The bootstrap stepper.
+        ("extensions", "GET", "/api/apps/om_bootstrap/runs"),
+        ("extensions", "GET", "/api/apps/om_bootstrap/runs/{run_id}"),
+        (
+            "extensions",
+            "POST",
+            "/api/apps/om_bootstrap/runs/{run_id}/hosts/{host}/steps/{step_name}:dispatch",
+        ),
+        (
+            "extensions",
+            "POST",
+            "/api/apps/om_bootstrap/runs/{run_id}/hosts/{host}/finalize/{step_name}:dispatch",
+        ),
+        (
+            "extensions",
+            "POST",
+            "/api/apps/om_bootstrap/runs/{run_id}/run-steps/{step_name}:dispatch",
+        ),
+        (
+            "extensions",
+            "POST",
+            "/api/apps/om_bootstrap/runs/{run_id}/hosts/{host}/rollback/{step_name}:dispatch",
+        ),
+        ("extensions", "POST", "/api/apps/om_bootstrap/runs/{run_id}:finish"),
+        ("extensions", "POST", "/api/apps/om_bootstrap/runs/{run_id}:cancel"),
+    }
+)
+
+
 def _gate_callables(route: APIRoute) -> set[Callable[..., Any]]:
     """Return the callables the route's top-level dependencies resolve to.
 
@@ -156,6 +171,18 @@ def _gated_unsafe_routes() -> Iterator[tuple[tuple[str, str, str], APIRoute]]:
             if require_minimum_role_for_unsafe_methods in _gate_callables(route):
                 for method in route.methods - SAFE_HTTP_METHODS:
                     yield (name, method, route.path), route
+
+
+def _every_route() -> Iterator[tuple[tuple[str, str, str], APIRoute]]:
+    """Yield each route of every gated service keyed like :data:`PMM_SERVER_ROUTES`.
+
+    :return: One ``(service, method, path)`` key and route per method, safe ones
+        included.
+    """
+    for name, app in GATED_APPS.items():
+        for route in _api_routes(app):
+            for method in route.methods:
+                yield (name, method, route.path), route
 
 
 @pytest.mark.parametrize("app", [inventory_app, tasks_app], ids=["inventory", "tasks"])
@@ -257,6 +284,28 @@ def test_the_service_principal_is_admitted_only_where_classified() -> None:
     }
 
     assert admitted == SERVICE_PRINCIPAL_ROUTES
+
+
+def test_pmm_server_is_admitted_only_where_classified() -> None:
+    """Assert PMM Server's principal may use exactly the routes pinned for it.
+
+    Reads are walked too: the principal is refused on every route it is not
+    registered for, so a read opened to it has to mean editing the list as well.
+    """
+    admitted = {key for key, route in _every_route() if admits_pmm_server(route)}
+
+    assert admitted == PMM_SERVER_ROUTES
+
+
+def test_the_two_principals_share_no_route() -> None:
+    """Assert no write is registered for both ``EXTENSIONS_INTERNAL_TOKEN`` and PMM Server.
+
+    The internal token is refused wherever PMM Server's is admitted, so a route
+    registered for both would carry an admission that never takes effect.
+    """
+    assert SERVICE_PRINCIPAL_ROUTES
+    assert PMM_SERVER_ROUTES
+    assert SERVICE_PRINCIPAL_ROUTES.isdisjoint(PMM_SERVER_ROUTES)
 
 
 def test_a_registration_reaches_the_endpoint_object_fastapi_matched() -> None:

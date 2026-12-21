@@ -32,17 +32,19 @@ Auth is applied at the mount level: ``/api/apps`` carries the ``IsApiAuthenticat
 router guard, and unsafe methods additionally require a bearer and the rank
 :func:`app.api.deps.require_minimum_role` registers per route. An unregistered route
 resolves to ``DEFAULT_MINIMUM_ROLE`` (admin), so every unsafe route here registers its
-rank explicitly rather than inheriting one, except ``PUT /enabled``, which only the
-service principal may call. Every other one is admin: in Operations for MongoDB
+rank explicitly rather than inheriting one, except ``PUT /enabled``, which only
+PMM Server's principal may call. Every other one is admin: in Operations for MongoDB
 admins act and every other role only reads. pmm-managed calls on a user's
 behalf with that user's own credential, so these ranks hold for PMM's callers too.
-``POST /runs`` also admits the service principal, for the scan pmm-managed starts
-after an install.
+What pmm-managed does with no user behind it, it does with
+``EXTENSIONS_PMM_SERVER_TOKEN``, admitted only on the routes registered through
+:func:`app.api.deps.admit_pmm_server` or requiring ``IsPmmServerDep``, such as
+``POST /runs`` for the scan it starts after an install.
 
 Configuration writes are not served here: an admin changes ``OmInventorySettings``
 through ``/api/extensions/admin/settings`` like any other class. The exception is
 ``ENABLED``, which pmm-managed sets from PMM's own switch with no user behind the call,
-so it has a route of its own that only the service principal may use.
+so it has a route of its own that only PMM Server's principal may use.
 """
 
 import logging
@@ -58,8 +60,8 @@ from sqlmodel import col
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.deps import (
-    admit_service_principal,
-    IsServicePrincipalDep,
+    admit_pmm_server,
+    IsPmmServerDep,
     require_minimum_role,
 )
 from app.core.auth.models import BaseUser, UserRole
@@ -278,6 +280,7 @@ def _run_response(run: ProbeRun, receipt: Iterable[ProbeNode]) -> ProbeRunRespon
 
 
 @router.get("/hosts")
+@admit_pmm_server
 async def list_estate_hosts(
     session: SessionDep,
     pagination: PaginationDep,
@@ -380,6 +383,7 @@ async def get_estate_host(node_id: str, session: SessionDep) -> HostResponse:
 
 
 @router.get("/services")
+@admit_pmm_server
 async def list_estate_services(
     session: SessionDep,
     pagination: PaginationDep,
@@ -546,7 +550,7 @@ async def get_probe_run(run_id: UUID, session: SessionDep) -> ProbeRunDetail:
     status_code=http_status.HTTP_202_ACCEPTED,
 )
 @require_minimum_role(UserRole.ADMIN)
-@admit_service_principal
+@admit_pmm_server
 async def trigger_probe(
     session: SessionDep, request: TriggerRequest | None = None
 ) -> ProbeRunAccepted:
@@ -632,6 +636,7 @@ async def _queue_sweep(
 
 
 @router.get("/config")
+@admit_pmm_server
 # pagination-ok: one row per hot field on OmInventorySettings, so the cardinality is
 # the class's field count and cannot grow with the estate.
 async def get_config(session: SessionDep) -> list[SettingResponse]:
@@ -663,13 +668,13 @@ async def set_enabled(
     request: Request,
     body: EnabledWrite,
     session: SessionDep,
-    actor: Annotated[BaseUser, IsServicePrincipalDep],
+    actor: Annotated[BaseUser, IsPmmServerDep],
 ) -> SettingResponse:
     """Follow PMM's Operations for MongoDB switch.
 
     pmm-managed calls this at startup, whenever the switch changes, and whenever it
     finds ``ENABLED`` differing from the switch, with no user behind the call, so only
-    the service principal may use it; a person changes this app's configuration
+    PMM Server's principal may use it; a person changes this app's configuration
     through ``/api/extensions/admin/settings`` instead.
 
     It flips ``ENABLED`` independently of ``SCHEDULE``, so the configured cadence
@@ -689,7 +694,7 @@ async def set_enabled(
         callbacks fired for ``ENABLED``.
     :param body: The switch's new state, and whether to sweep with it.
     :param session: The database session.
-    :param actor: The service principal, recorded on the row written.
+    :param actor: PMM Server's principal, recorded on the row written.
     :return: The ``ENABLED`` row as written.
     """
     (row,) = await apply_class_overrides(
