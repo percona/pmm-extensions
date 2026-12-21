@@ -13,24 +13,28 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Serve one run's ``createUser`` script to ``exec-artifact`` and dispatch it.
+"""Serve one run's step script to ``exec-artifact`` and dispatch it.
 
 The ``exec-artifact`` system task downloads its script as a Nomad artifact rather
 than a dispatch payload, so the script has to exist as a real file at a real URL
 before dispatch. This module writes it into a ``0700`` scratch directory, each
 file ``0600``, and removes it once the dispatch is terminal: the script carries
-the operator's administrator credential and the automation user's password, so it
-must not outlive the run that needs it.
+the credentials its step authenticates with and sets, so it must not outlive the
+run that needs it.
 
 Unlike ``om_bootstrap``, which provisions MongoDB and needs root for every step,
-this step is a plain client call to a running mongod, so it runs under the
-unprivileged :data:`INTERPRETER` rather than ``sudo``. The file-serving mechanics
-here parallel ``om_bootstrap``'s, kept per-app because a cross-app import of
-another app's package is a boundary violation and this app owns its own scratch
-directory and artifact type; promote them to ``shared/om`` if a third consumer
-appears. Dispatch is fire-and-forget: it returns once the Tasks API accepts the
-job, and the run's outcome is read later through :mod:`~app.extensions.apps.
-om_dbops.executor`.
+these steps are plain client calls to a running mongod, so they run under the
+unprivileged :data:`INTERPRETER` rather than ``sudo``. The ``createUser`` and
+``dropUser`` file serving here parallels ``om_bootstrap``'s; the service-user runs
+serve theirs through the shared
+:class:`~app.extensions.apps.shared.om.exec_artifact.ScriptScratch`, in the same
+directory and under the same artifact type. A service-user script is removed once
+its run is observed terminal (:func:`cleanup_service_user_script`), and every
+service-user dispatch first sweeps away the scripts whose download URL has expired.
+A repeated service-user dispatch adopts the job an earlier attempt left queued
+rather than starting a second.
+Dispatch is fire-and-forget: it returns once the Tasks API accepts the job, and the
+run's outcome is read later through :mod:`~app.extensions.apps.om_dbops.executor`.
 """
 
 import asyncio
@@ -47,14 +51,19 @@ from app.extensions.apps.framework.script_helpers import (
     build_artifact_download_url,
     post_task_execution,
 )
+from app.extensions.apps.shared.om.exec_artifact import ScriptScratch
 from app.extensions.snippets.models.snippet import SnippetExecutionMeta
 
 __all__ = [
     "ARTIFACT_TYPE",
     "EXEC_ARTIFACT_TASK",
     "INTERPRETER",
+    "SERVICE_USER_SCRATCH",
+    "STEP_SCRIPTS_DIR_NAME",
     "cleanup_run_script",
+    "cleanup_service_user_script",
     "dispatch_create_user",
+    "dispatch_service_user",
     "run_script_filename",
     "step_scripts_dir",
 ]
@@ -68,6 +77,15 @@ INTERPRETER = "bash"
 #: The ``artifact_base_dirs`` discriminator ``om_dbops`` registers
 #: :func:`step_scripts_dir` under -- see ``app.py``.
 ARTIFACT_TYPE = "om_dbops_step"
+#: The scratch directory's name under the system temp directory.
+STEP_SCRIPTS_DIR_NAME = "extensions-om-dbops-steps"
+#: The scratch the service-user runs serve their scripts from: the directory and
+#: artifact type :func:`step_scripts_dir` serves, each script named by its run.
+SERVICE_USER_SCRATCH = ScriptScratch(
+    artifact_type=ARTIFACT_TYPE,
+    dir_name=STEP_SCRIPTS_DIR_NAME,
+    interpreter=INTERPRETER,
+)
 
 
 def step_scripts_dir() -> Path:
@@ -81,7 +99,7 @@ def step_scripts_dir() -> Path:
 
     :return: The scratch directory, created if it did not already exist.
     """
-    directory = Path(gettempdir()) / "extensions-om-dbops-steps"
+    directory = Path(gettempdir()) / STEP_SCRIPTS_DIR_NAME
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.chmod(0o700)
     return directory
@@ -196,3 +214,51 @@ async def dispatch_create_user(
         cleanup_run_script(run_id)
         raise RuntimeError("Tasks API did not return a task history id")
     return task_id
+
+
+async def dispatch_service_user(
+    tasks_api: RemoteAPI,
+    request: Request | None,
+    *,
+    run_id: UUID,
+    target_host: str,
+    script: str,
+) -> int:
+    """Serve a service-user run's script and dispatch it to ``target_host``.
+
+    Sweeps :data:`SERVICE_USER_SCRATCH` of expired scripts, then runs the script,
+    named by the run, through ``exec-artifact`` on the target member once
+    (:meth:`~app.extensions.apps.shared.om.exec_artifact.ScriptScratch.dispatch`): a
+    job an earlier attempt for the run left queued is adopted, a dispatch refused
+    because the member is not connected removes the script, and any other failed
+    dispatch leaves it for the sweep, since that job may still download it.
+
+    :param tasks_api: The Tasks API client, authenticated by the caller.
+    :param request: The current request, whose host builds the artifact download
+        URL, or ``None`` to fall back to the configured base URL.
+    :param run_id: The run being dispatched.
+    :param target_host: The member the script runs on, as the executor names it.
+    :param script: The script's full text.
+    :return: The job's Tasks history id.
+    :raises HTTPBadGatewayException: When the history lookup answers out of
+        contract.
+    :raises HTTPException: Propagated from the Tasks API when it refuses the lookup
+        or the dispatch.
+    :raises RuntimeError: When the Tasks API accepts the dispatch but returns no
+        history id.
+    """
+    await SERVICE_USER_SCRATCH.sweep()
+    return await SERVICE_USER_SCRATCH.dispatch(
+        tasks_api, request, target_host, str(run_id), lambda: script
+    )
+
+
+def cleanup_service_user_script(run_id: UUID) -> None:
+    """Remove a service-user run's script; a run that has none is left as it is.
+
+    Only the name :func:`dispatch_service_user` writes is removed, so a ``createUser``
+    or ``dropUser`` run's script, named by :func:`run_script_filename`, is untouched.
+
+    :param run_id: The run whose script to remove.
+    """
+    SERVICE_USER_SCRATCH.cleanup(str(run_id))

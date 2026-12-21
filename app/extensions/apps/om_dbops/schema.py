@@ -32,9 +32,10 @@ om_dbops_schema = AppSchema(
     display_name="Operations DB-ops",
     item_display_name="db-ops run",
     description=(
-        "Runs one credentialed MongoDB admin step -- creating the automation user "
-        "on an already-running replica set -- against the primary PMM resolves, and "
-        "tracks the run's typed outcome so PMM can drive and recover it."
+        "Runs one credentialed MongoDB admin step on an already-running replica "
+        "set, against the primary PMM resolves: creating or dropping the automation "
+        "user, or a service user and its custom roles. Tracks the run's typed "
+        "outcome so PMM can drive and recover it."
     ),
     forms=[],
     list_view=ListView(

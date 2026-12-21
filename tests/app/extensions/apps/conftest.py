@@ -25,6 +25,7 @@ and mounts it through the per-process cache, installing its dependency overrides
 per test and clearing them on teardown so nothing leaks to the next test.
 """
 
+import asyncio
 from collections.abc import Iterator
 from typing import get_args
 from unittest.mock import AsyncMock
@@ -34,6 +35,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from pytest_mock import MockerFixture
 
+from app.celery import celery
 from app.core.auth.exceptions import HTTPUnauthorizedException
 from app.core.auth.providers.casdoor.models import CasdoorUser
 from app.core.exceptions import HTTPConflictException
@@ -257,3 +259,16 @@ def history_lookup_api(*history_ids: int) -> AsyncMock:
     client = AsyncMock()
     client.get.return_value = history_page(*history_ids)
     return client
+
+
+@pytest.fixture
+def worker_loop(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Give the Celery app a fresh event loop, as a worker child has.
+
+    :param monkeypatch: Swaps the loop in for the test only.
+    :return: Nothing; the loop is closed once the test ends.
+    """
+    loop = asyncio.new_event_loop()
+    monkeypatch.setattr(celery, "loop", loop)
+    yield
+    loop.close()

@@ -15,14 +15,14 @@
 
 """Define Operations DB-ops' persistence model: one credentialed step per run.
 
-A run is one ``createUser`` dispatch against the single member pmm-managed
+A run is one user-management step dispatched against the single member pmm-managed
 resolved as the primary; it is immutable once created except for the transport
 facts and typed result reconciliation writes back. pmm-managed drives one run per
 attempt and re-resolves the primary itself, so this table holds no retry history
 and no per-member fan-out.
 
-It holds **no credential**: the administrator and automation passwords ride the
-dispatched script and are never persisted. Only the dispatch ``nonce`` is kept,
+It holds **no credential**: the passwords a run carries ride the dispatched
+script and are never persisted. Only the dispatch ``nonce`` is kept,
 so a later read can recognise the one outcome line that script prints.
 
 Alembic loads this module through ``spec_from_file_location`` without running the
@@ -37,18 +37,20 @@ from enum import StrEnum
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, Field, SecretStr, StringConstraints
-from sqlalchemy import Column, Text
+from pydantic import BaseModel, Field, model_validator, SecretStr, StringConstraints
+from sqlalchemy import Column, false, Text
 from sqlalchemy import Enum as EnumField
 from sqlmodel import Field as SQLField
 
 from app.core.db.models import BaseUUIDSQLModel, DateTimeWithTimezone
 from app.core.utils.date_time import utc_now
 from app.core.utils.fields import NonEmptyStr, UTCDatetime
+from app.extensions.apps.shared.om.secret_route import StepPassword
 from app.extensions.apps.shared.om.step_contract import StepResultKind
 
 __all__ = [
     "OM_SCHEMA",
+    "CustomRoleTemplate",
     "DbopsRun",
     "DbopsRunBase",
     "DbopsRunResponse",
@@ -56,6 +58,10 @@ __all__ = [
     "DbopsRunWrite",
     "DropUserWrite",
     "RoleSpec",
+    "ServiceUserBase",
+    "ServiceUserDropWrite",
+    "ServiceUserReason",
+    "ServiceUserWrite",
 ]
 
 #: A replica-set member name as the executor knows it, excluding anything that
@@ -77,8 +83,8 @@ OM_SCHEMA = "om_schema"
 class DbopsRunStatus(StrEnum):
     """Name the lifecycle state of one DB-ops run.
 
-    :cvar RUNNING: The ``createUser`` dispatch is in flight, or not yet observed to
-        a terminal transport state.
+    :cvar RUNNING: The step's dispatch is in flight, or not yet observed to a
+        terminal transport state.
     :cvar DONE: The dispatch reached a terminal transport state and the run's typed
         result is set.
     """
@@ -87,13 +93,26 @@ class DbopsRunStatus(StrEnum):
     DONE = "done"
 
 
+class ServiceUserReason(StrEnum):
+    """Name why a service-user run ended without its effect.
+
+    PMM maps each value to its own text, so no text from the member reaches it.
+
+    :cvar NO_OUTCOME: The script stopped before it reported an outcome.
+    """
+
+    NOT_PRIMARY = "not_primary"
+    UNAUTHORIZED = "unauthorized"
+    NO_OUTCOME = "no_outcome"
+
+
 class DbopsRun(BaseUUIDSQLModel, table=True):
-    """Record one ``createUser`` dispatch against a resolved primary member.
+    """Record one user-management step dispatched against a resolved primary member.
 
     :param idempotency_key: pmm-managed's step-attempt key for this dispatch; the
         natural identity a re-sent trigger dedupes on, so a repeat returns this run
         rather than dispatching a second time.
-    :param replica_set_name: The replica set the automation user is created on.
+    :param replica_set_name: The replica set the run's step runs on.
     :param target_host: The member the dispatch runs on, named as the executor
         knows it; pmm-managed resolves the current primary and passes it here.
     :param port: The port the member's mongod listens on.
@@ -105,6 +124,11 @@ class DbopsRun(BaseUUIDSQLModel, table=True):
     :param result_kind: The typed outcome pmm-managed copies onto its step, set once
         the run is :attr:`DbopsRunStatus.DONE`; ``None`` while running.
     :param result_detail: A bounded, redacted account of the outcome, or ``None``.
+        A service-user run's is fixed text.
+    :param service_user: Whether the run manages a service user, whose result keeps
+        no text from the member.
+    :param result_reason: Why a done service-user run ended without its effect, or
+        ``None``.
     :param started_at: When the run was created.
     :param finished_at: When it reached :attr:`DbopsRunStatus.DONE`; ``None`` while
         running.
@@ -135,6 +159,16 @@ class DbopsRun(BaseUUIDSQLModel, table=True):
         ),
     )
     result_detail: str | None = SQLField(default=None, sa_type=Text)
+    service_user: bool = SQLField(
+        default=False, sa_column_kwargs={"server_default": false()}
+    )
+    result_reason: ServiceUserReason | None = SQLField(
+        default=None,
+        sa_column=Column(
+            EnumField(ServiceUserReason, native_enum=False, create_constraint=True),
+            nullable=True,
+        ),
+    )
     started_at: UTCDatetime = SQLField(
         sa_type=DateTimeWithTimezone, default_factory=utc_now, index=True
     )
@@ -208,15 +242,78 @@ class DropUserWrite(DbopsRunBase):
     """
 
 
+class CustomRoleTemplate(StrEnum):
+    """Name a custom role defined from a fixed template on ``admin``.
+
+    The template's privileges are fixed on the server, so no free-form privilege
+    crosses the API; a request names a template, never a privilege.
+
+    :cvar PBM_ANY_ACTION: The ``pbmAnyAction`` role, any action on any resource, which
+        PBM's documentation has its user hold.
+    """
+
+    PBM_ANY_ACTION = "pbm_any_action"
+
+
+class ServiceUserBase(DbopsRunBase):
+    """Carry the inputs every service-user run shares.
+
+    The run authenticates as the automation user it inherits and acts on a different
+    user, so the automation user can never be the one it changes or drops.
+
+    :param username: The service user the run acts on; never the automation user.
+    :param custom_roles: The custom roles the run creates or drops, by template.
+    """
+
+    username: _SafeName
+    custom_roles: list[CustomRoleTemplate] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_not_the_automation_user(self) -> ServiceUserBase:
+        """Refuse a run that would act on the automation user itself.
+
+        :return: The validated request.
+        :raises ValueError: When ``username`` names the automation user.
+        """
+        if self.username == self.automation_username:
+            raise ValueError("username must not be the automation user")
+        return self
+
+
+class ServiceUserWrite(ServiceUserBase):
+    """Request one run that creates or updates a service user and its custom roles.
+
+    Each named custom role is created, or updated to exactly its template, before the
+    user is created or updated with ``password`` and ``roles``. The password reaches
+    the dispatched script and is never persisted.
+
+    :param password: The password to set on the service user.
+    :param roles: The roles to grant the service user; at least one.
+    """
+
+    password: StepPassword
+    roles: Annotated[list[RoleSpec], Field(min_length=1)]
+
+
+class ServiceUserDropWrite(ServiceUserBase):
+    """Request one run that drops a service user and its custom roles if present.
+
+    A user or role already absent is not an error, so a repeat converges.
+    """
+
+
 class DbopsRunResponse(BaseModel):
-    """Describe one ``createUser`` run's state and typed result.
+    """Describe one DB-ops run's state and typed result.
 
     :param id: The run's id.
     :param status: The run's lifecycle state.
     :param result_kind: The typed outcome once the run is
         :attr:`DbopsRunStatus.DONE`; ``None`` while running.
-    :param result_detail: A bounded account of the outcome, or ``None``.
-    :param replica_set_name: The replica set the automation user is created on.
+    :param result_detail: A bounded account of the outcome, or ``None``. A
+        service-user run's is fixed text.
+    :param result_reason: Why a done service-user run ended without its effect, or
+        ``None``.
+    :param replica_set_name: The replica set the run's step runs on.
     :param target_host: The member the run ran against.
     :param started_at: When the run was created.
     :param finished_at: When it reached :attr:`DbopsRunStatus.DONE`, if it has.
@@ -226,6 +323,7 @@ class DbopsRunResponse(BaseModel):
     status: DbopsRunStatus
     result_kind: StepResultKind | None
     result_detail: str | None
+    result_reason: ServiceUserReason | None = None
     replica_set_name: str
     target_host: str
     started_at: UTCDatetime

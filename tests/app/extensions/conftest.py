@@ -25,6 +25,9 @@ surface stays in the app package, so ``tests/app/extensions/snippets/`` and
 ``tests/app/extensions/apps/snippets/`` both consume them and this is their nearest common
 ancestor.
 
+The Alembic fixtures point the extensions track at a temporary SQLite file or at the
+real test PostgreSQL database, for every app's migration tests in the subtree.
+
 This module also holds shared PMM Extensions subtree test constants. ``REDUCED_ACTIVATION``
 mirrors the side-car embedded activation profile
 (``sidecar/settings.yaml``), which several modules across the subtree
@@ -32,7 +35,7 @@ assert against; defining it once here keeps those copies from drifting away from
 the profile as apps are activated or dropped.
 """
 
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -40,12 +43,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from alembic.config import Config
+from pydantic import SecretStr
 from pytest_mock import MockerFixture
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url, URL
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.config import Settings
 from app.core.requests import RemoteAPI
 from app.core.requests.registry import ClientRegistry
+from app.core.utils.fields import AsyncDatabaseEngine
 from app.extensions.config import App, extensions_settings
 from app.extensions.snippets.crud import SnippetManager
 from app.extensions.snippets.models import Snippet
@@ -57,6 +64,7 @@ from tests.app.conftest import (  # noqa: F401
     dummy_request,
     mock_inventory_api_dep,
     mock_task_api_dep,
+    postgres_dsn_or_skip,
     session_fixture,
     test_client,
     unauthenticated_client,
@@ -91,6 +99,40 @@ def extensions_alembic_config(
 
     cfg = Config(str(ALEMBIC_INI), ini_section="extensions")
     return cfg, sync_url
+
+
+@pytest.fixture
+def extensions_postgres_db(monkeypatch: pytest.MonkeyPatch) -> Iterator[URL]:
+    """Point the extensions Alembic track at the real test PostgreSQL database.
+
+    ``command.upgrade`` builds its own engine from ``extensions_settings.DATABASE``
+    through the track's ``env.py``, so redirecting the settings is what moves the
+    migration off SQLite. The schema is dropped on teardown so the tables do not
+    leak into sibling tests.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :return: The sync URL of the database migrated.
+    """
+    url = make_url(postgres_dsn_or_skip()).set(drivername="postgresql+psycopg2")
+    database = extensions_settings.DATABASE
+    monkeypatch.setattr(database, "ENGINE", AsyncDatabaseEngine.POSTGRESQL)
+    monkeypatch.setattr(database, "USER", url.username)
+    monkeypatch.setattr(
+        database, "PASSWORD", SecretStr(url.password) if url.password else None
+    )
+    monkeypatch.setattr(database, "HOST", url.host)
+    monkeypatch.setattr(database, "PORT", url.port)
+    monkeypatch.setattr(database, "NAME", url.database)
+    try:
+        yield url
+    finally:
+        engine = create_engine(url)
+        try:
+            with engine.begin() as connection:
+                connection.exec_driver_sql("DROP SCHEMA public CASCADE")
+                connection.exec_driver_sql("CREATE SCHEMA public")
+        finally:
+            engine.dispose()
 
 
 @pytest.fixture

@@ -16,6 +16,7 @@
 """Share the scaffolding every om_dbops API test module needs."""
 
 from fastapi import APIRouter, FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -28,6 +29,7 @@ from app.extensions.deps import (
     get_tasks_client,
     IsApiAuthenticated,
 )
+from app.extensions.main import request_validation_exception_handler
 
 #: The app's mount point, which every route in these tests hangs off.
 BASE = "/api/apps/om_dbops"
@@ -38,7 +40,7 @@ def api_client(
     session: AsyncSession | None = None,
     tasks_client: RemoteAPI | None = None,
 ) -> TestClient:
-    """Mount the app's API router behind the production auth guard.
+    """Mount the app's API router behind the production auth guard and 422 handler.
 
     :param user: The authenticated user.
     :param session: The database session the routes should use; left to the real
@@ -51,7 +53,11 @@ def api_client(
     apps_router.include_router(om_dbops_app.api_router, prefix=om_dbops_app.uri_path)
     api_router = APIRouter(prefix="/api", dependencies=[IsApiAuthenticated])
     api_router.include_router(apps_router)
-    fastapi_app = FastAPI()
+    fastapi_app = FastAPI(
+        exception_handlers={
+            RequestValidationError: request_validation_exception_handler
+        }
+    )
     fastapi_app.include_router(api_router)
     fastapi_app.dependency_overrides[get_current_user] = lambda: user
     if session is not None:

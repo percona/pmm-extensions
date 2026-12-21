@@ -1,0 +1,64 @@
+{
+  "description": "Runs one credentialed MongoDB admin step on an already-running replica set, against the primary PMM resolves: creating or dropping the automation user, or a service user and its custom roles. Tracks the run's typed outcome so PMM can drive and recover it.",
+  "detail_view": {
+    "sections": []
+  },
+  "display_name": "Operations DB-ops",
+  "forms": [],
+  "item_display_name": "db-ops run",
+  "item_display_name_plural": "db-ops runs",
+  "list_view": {
+    "columns": [
+      {
+        "key": "run_id",
+        "label": "Run",
+        "sortable": false
+      }
+    ],
+    "default_sort": "run_id",
+    "overview_hidden_fields": []
+  },
+  "name": "om_dbops",
+  "task_statuses": [
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "failed"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "pending"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "running"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "success"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stopped"
+    },
+    {
+      "output_available": false,
+      "terminal": true,
+      "value": "lost"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stale"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "unlaunchable"
+    }
+  ]
+}

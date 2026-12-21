@@ -15,9 +15,11 @@
 
 """Render the credentialed DB-ops step scripts and read back their typed outcome.
 
-Two steps share this module: ``createUser`` provisions PMM's automation user on an
+Four steps share this module: ``createUser`` provisions PMM's automation user on an
 already-running replica set, and ``dropUser`` removes it again when the cluster is
-released. Each runs once against the member the dispatch targets and connects
+released; the service-user steps create or update another user and its custom roles
+as the automation user, and drop them again. Each runs once against the member the
+dispatch targets and connects
 ``directConnection`` to that member's local mongod rather than through a replica-set
 URI: ``createUser`` carries the new user's password in clear inside the command
 (SCRAM protects only the login handshake), so a routed connection would send it
@@ -42,21 +44,36 @@ to a ``0600`` ``mktemp`` file under ``umask 077`` and read with ``--file``. The
 script deletes itself as its first action so the credential-bearing body does not
 outlive the run on the node, and a per-dispatch nonce keeps its content unique so
 its digest cannot be used to brute-force a human-chosen password offline.
+
+The service-user scripts are rendered by the shared runner
+(:func:`~app.extensions.apps.shared.om.exec_artifact.render_script`): ``bash`` under
+``set -euo pipefail`` and ``timeout``, salted per render, with the JS staged in a
+private directory on the ``/dev/shm`` tmpfs. A member without that tmpfs fails the
+step before anything is written.
 """
 
 import json
 import secrets
+import shlex
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
+from app.extensions.apps.om_dbops.models import CustomRoleTemplate
+from app.extensions.apps.shared.om.exec_artifact import DEFAULT_TIMEOUT_S, render_script
 from app.extensions.apps.shared.om.step_contract import StepResult, StepResultKind
 
 __all__ = [
+    "CUSTOM_ROLE_DEFINITIONS",
     "OUTCOME_MARKER",
     "OUTCOME_RESULT_KIND",
+    "CustomRoleDefinition",
     "DbopsOutcome",
     "build_create_user_script",
+    "build_drop_service_user_script",
     "build_drop_user_script",
+    "build_service_user_script",
     "new_dispatch_nonce",
     "outcome_result",
     "parse_outcome",
@@ -76,11 +93,11 @@ CONNECT_TIMEOUT_MS = 10000
 class DbopsOutcome(StrEnum):
     """Name the typed outcome one DB-ops dispatch reports.
 
-    Document the value space the two step scripts share: ``createUser`` reports
-    created, updated, not-primary or unauthorized; ``dropUser`` reports dropped,
-    not-found, not-primary or unauthorized. A member's own name tells the rest.
+    Document the value space the step scripts share: a create reports created,
+    updated, not-primary or unauthorized; a drop reports dropped, not-found,
+    not-primary or unauthorized. A member's own name tells the rest.
 
-    :cvar NOT_FOUND: The automation user was already absent, so a drop converges on
+    :cvar NOT_FOUND: What the drop removes was already absent, so a drop converges on
         a retry after a dropped reply.
     :cvar NOT_PRIMARY: The targeted member is not the writable primary, so nothing
         was written; pmm-managed re-resolves the primary and dispatches again.
@@ -108,6 +125,35 @@ OUTCOME_RESULT_KIND: Mapping[DbopsOutcome, StepResultKind] = {
     DbopsOutcome.NOT_FOUND: StepResultKind.OK,
     DbopsOutcome.NOT_PRIMARY: StepResultKind.TIMED_OUT,
     DbopsOutcome.UNAUTHORIZED: StepResultKind.BLOCKED,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CustomRoleDefinition:
+    """Define one custom role on ``admin``, with no inherited roles.
+
+    :param name: The role's name in MongoDB.
+    :param privileges: The role's privilege documents, in MongoDB's own form.
+    """
+
+    name: str
+    privileges: tuple[Mapping[str, Any], ...]
+
+    def document(self) -> dict[str, Any]:
+        """Return the role as the document ``createRole`` takes.
+
+        :return: The role's name, privileges and an empty inherited-roles list.
+        """
+        return {"role": self.name, "privileges": list(self.privileges), "roles": []}
+
+
+#: The fixed definition behind each custom role template. A request names a template;
+#: only this mapping says what the role may do.
+CUSTOM_ROLE_DEFINITIONS: Mapping[CustomRoleTemplate, CustomRoleDefinition] = {
+    CustomRoleTemplate.PBM_ANY_ACTION: CustomRoleDefinition(
+        name="pbmAnyAction",
+        privileges=({"resource": {"anyResource": True}, "actions": ["anyAction"]},),
+    ),
 }
 
 
@@ -205,6 +251,108 @@ def build_drop_user_script(
     return _wrap_script(nonce=nonce, port=port, js=js)
 
 
+def build_service_user_script(
+    *,
+    nonce: str,
+    port: int,
+    automation_username: str,
+    automation_password: str,
+    username: str,
+    password: str,
+    roles: Sequence[Mapping[str, str]],
+    custom_roles: Sequence[CustomRoleTemplate],
+) -> str:
+    """Render the service-user step as a self-deleting bash script.
+
+    On the writable primary the script authenticates as the automation user, creates
+    each custom role or updates it to exactly its template, then creates or updates
+    ``username`` with ``password`` and ``roles``, printing one :data:`OUTCOME_MARKER`
+    line keyed by ``nonce``. Credentials, roles and role definitions are embedded
+    through :func:`json.dumps`, so they reach no process's argv.
+
+    :param nonce: The per-dispatch nonce stamped on the outcome marker.
+    :param port: The port the member's mongod listens on.
+    :param automation_username: The automation user the connection authenticates as.
+    :param automation_password: The automation user's password, used to authenticate.
+    :param username: The service user to create or update.
+    :param password: The password to set on the service user.
+    :param roles: The roles to grant the service user, each a ``{"role", "db"}``
+        mapping.
+    :param custom_roles: The custom roles to create or update first.
+    :return: The script's full text, including the shebang.
+    """
+    js = _SERVICE_USER_JS.format(
+        marker=json.dumps(f"{OUTCOME_MARKER}:{nonce}"),
+        auto_user=json.dumps(automation_username),
+        auto_pwd=json.dumps(automation_password),
+        user=json.dumps(username),
+        pwd=json.dumps(password),
+        roles=json.dumps(list(roles)),
+        custom_roles=json.dumps(
+            [CUSTOM_ROLE_DEFINITIONS[template].document() for template in custom_roles]
+        ),
+        created=DbopsOutcome.CREATED.value,
+        updated=DbopsOutcome.UPDATED.value,
+        not_primary=DbopsOutcome.NOT_PRIMARY.value,
+        unauthorized=DbopsOutcome.UNAUTHORIZED.value,
+    )
+    return _service_user_script(port=port, js=js)
+
+
+def build_drop_service_user_script(
+    *,
+    nonce: str,
+    port: int,
+    automation_username: str,
+    automation_password: str,
+    username: str,
+    custom_roles: Sequence[CustomRoleTemplate],
+) -> str:
+    """Render the service-user drop step as a self-deleting bash script.
+
+    On the writable primary the script authenticates as the automation user and drops
+    ``username`` and then each custom role, each only if present. It reports
+    :attr:`DbopsOutcome.DROPPED` when it dropped anything and
+    :attr:`DbopsOutcome.NOT_FOUND` when everything was already absent, so a repeat
+    converges.
+
+    :param nonce: The per-dispatch nonce stamped on the outcome marker.
+    :param port: The port the member's mongod listens on.
+    :param automation_username: The automation user the connection authenticates as.
+    :param automation_password: The automation user's password, used to authenticate.
+    :param username: The service user to drop.
+    :param custom_roles: The custom roles to drop.
+    :return: The script's full text, including the shebang.
+    """
+    js = _DROP_SERVICE_USER_JS.format(
+        marker=json.dumps(f"{OUTCOME_MARKER}:{nonce}"),
+        auto_user=json.dumps(automation_username),
+        auto_pwd=json.dumps(automation_password),
+        user=json.dumps(username),
+        role_names=json.dumps(
+            [CUSTOM_ROLE_DEFINITIONS[template].name for template in custom_roles]
+        ),
+        dropped=DbopsOutcome.DROPPED.value,
+        not_found=DbopsOutcome.NOT_FOUND.value,
+        not_primary=DbopsOutcome.NOT_PRIMARY.value,
+        unauthorized=DbopsOutcome.UNAUTHORIZED.value,
+    )
+    return _service_user_script(port=port, js=js)
+
+
+def _local_uri(port: int) -> str:
+    """Return the URI of the member's own mongod, connected to directly.
+
+    :param port: The port the member's mongod listens on.
+    :return: The URI, with the connect and server-selection timeouts.
+    """
+    return (
+        f"mongodb://127.0.0.1:{port}/?directConnection=true"
+        f"&connectTimeoutMS={CONNECT_TIMEOUT_MS}"
+        f"&serverSelectionTimeoutMS={CONNECT_TIMEOUT_MS}"
+    )
+
+
 def _wrap_script(*, nonce: str, port: int, js: str) -> str:
     """Wrap a step's JS body in the self-deleting shell script that runs it.
 
@@ -221,11 +369,6 @@ def _wrap_script(*, nonce: str, port: int, js: str) -> str:
     :param js: The step's JS body, run through ``mongosh --file``.
     :return: The script's full text, including the shebang.
     """
-    uri = (
-        f"mongodb://127.0.0.1:{port}/?directConnection=true"
-        f"&connectTimeoutMS={CONNECT_TIMEOUT_MS}"
-        f"&serverSelectionTimeoutMS={CONNECT_TIMEOUT_MS}"
-    )
     return (
         "#!/bin/sh\n"
         f"# dispatch nonce {nonce}\n"
@@ -237,8 +380,40 @@ def _wrap_script(*, nonce: str, port: int, js: str) -> str:
         "cat > \"$js\" <<'OM_DBOPS_JS'\n"
         f"{js}\n"
         "OM_DBOPS_JS\n"
-        f'mongosh --quiet "{uri}" --file "$js"\n'
+        f'mongosh --quiet "{_local_uri(port)}" --file "$js"\n'
     )
+
+
+def _service_user_script(*, port: int, js: str) -> str:
+    """Render a service-user step's JS as a shared-runner script that runs it.
+
+    The body writes the JS with the ``printf`` builtin, which stages nothing in
+    ``$TMPDIR`` as a here-document can, into a private ``mktemp`` directory on the
+    ``/dev/shm`` tmpfs under ``umask 077``, so no staged copy of a credential reaches
+    a disk. ``mongosh`` runs with that directory as ``HOME``, so what it keeps there
+    goes with it. A trap on ``EXIT`` removes it, with ``HUP``, ``INT`` and ``TERM``
+    exiting through it, and ``mongosh`` runs without ``exec`` so the trap outlives
+    it. A member whose ``/dev/shm`` is not a tmpfs fails the step, saying so on
+    stderr.
+
+    :param port: The port the member's mongod listens on.
+    :param js: The step's JS body, run through ``mongosh --file``.
+    :return: The script's full text, including the shebang.
+    """
+    body = (
+        "umask 077\n"
+        "tmpfs=/dev/shm\n"
+        'if [ "$(stat -f -c %T "$tmpfs" 2>/dev/null)" != tmpfs ] '
+        '|| ! work=$(mktemp -d -p "$tmpfs"); then\n'
+        '  echo "no tmpfs at $tmpfs for the step" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        "trap 'rm -rf -- \"$work\"' EXIT\n"
+        "trap 'exit 1' HUP INT TERM\n"
+        f"printf '%s\\n' {shlex.quote(js)} > \"$work/step.js\"\n"
+        f'HOME=$work mongosh --quiet "{_local_uri(port)}" --file "$work/step.js"\n'
+    )
+    return render_script(["bash", "-c", body], timeout_s=DEFAULT_TIMEOUT_S)
 
 
 #: The JS the script runs through ``mongosh --file``. Refuses a non-primary target
@@ -310,6 +485,95 @@ try {{
   }}
   if (e.codeName === "UserNotFound") {{
     print(marker + ":{not_found}");
+    quit(0);
+  }}
+  throw e;
+}}"""
+
+
+#: The JS the service-user script runs through ``mongosh --file``. Refuses a
+#: non-primary target before authenticating, authenticates as the automation user,
+#: brings each custom role to exactly its definition, then creates or updates the
+#: user. A duplicate on a concurrent create (code 11000 or 51003) re-asserts, and an
+#: authorization failure (code 13) reads as blocked; it always quits 0 so the outcome
+#: travels in the output.
+_SERVICE_USER_JS = """\
+var marker = {marker};
+var admin = db.getSiblingDB("admin");
+if (!admin.hello().isWritablePrimary) {{
+  print(marker + ":{not_primary}");
+  quit(0);
+}}
+admin.auth({auto_user}, {auto_pwd});
+var roles = {roles};
+try {{
+  {custom_roles}.forEach(function (role) {{
+    if (admin.getRole(role.role) === null) {{
+      admin.createRole(role);
+    }} else {{
+      admin.updateRole(role.role, {{privileges: role.privileges, roles: role.roles}});
+    }}
+  }});
+  if (admin.getUser({user}) === null) {{
+    admin.createUser({{user: {user}, pwd: {pwd}, roles: roles}});
+    print(marker + ":{created}");
+  }} else {{
+    admin.updateUser({user}, {{pwd: {pwd}, roles: roles}});
+    print(marker + ":{updated}");
+  }}
+  quit(0);
+}} catch (e) {{
+  if (e.code === 13) {{
+    print(marker + ":{unauthorized}");
+    quit(0);
+  }}
+  if (e.code === 11000 || e.code === 51003) {{
+    admin.updateUser({user}, {{pwd: {pwd}, roles: roles}});
+    print(marker + ":{updated}");
+    quit(0);
+  }}
+  throw e;
+}}"""
+
+
+#: The JS the service-user drop script runs through ``mongosh --file``. Refuses a
+#: non-primary target before authenticating, authenticates as the automation user,
+#: and drops the user and each custom role that is present, reading an absent one,
+#: or one a concurrent drop removed first, as already gone. An authorization failure
+#: (code 13) reads as blocked; it always quits 0 so the outcome travels in the output.
+_DROP_SERVICE_USER_JS = """\
+var marker = {marker};
+var admin = db.getSiblingDB("admin");
+if (!admin.hello().isWritablePrimary) {{
+  print(marker + ":{not_primary}");
+  quit(0);
+}}
+admin.auth({auto_user}, {auto_pwd});
+var dropped = false;
+function dropIfPresent(drop) {{
+  try {{
+    drop();
+    dropped = true;
+  }} catch (e) {{
+    if (e.codeName !== "UserNotFound" && e.codeName !== "RoleNotFound") {{
+      throw e;
+    }}
+  }}
+}}
+try {{
+  if (admin.getUser({user}) !== null) {{
+    dropIfPresent(function () {{ admin.dropUser({user}); }});
+  }}
+  {role_names}.forEach(function (name) {{
+    if (admin.getRole(name) !== null) {{
+      dropIfPresent(function () {{ admin.dropRole(name); }});
+    }}
+  }});
+  print(marker + (dropped ? ":{dropped}" : ":{not_found}"));
+  quit(0);
+}} catch (e) {{
+  if (e.code === 13) {{
+    print(marker + ":{unauthorized}");
     quit(0);
   }}
   throw e;
