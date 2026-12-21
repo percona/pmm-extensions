@@ -21,8 +21,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from pydantic import UUID4
-from sqlalchemy import func
-from sqlmodel import col, select
+from sqlalchemy import func, or_
+from sqlmodel import col, select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.db.crud import BaseSQLModelManager
@@ -129,7 +129,7 @@ class SyncItemManager(BaseSQLModelManager):
         """
         sync_in_progress = await cls.first(
             session,
-            col(SyncItem.status).in_([SyncStatusEnum.PENDING, SyncStatusEnum.RUNNING]),
+            col(SyncItem.status).in_(SyncStatusEnum.active_statuses()),
             entity_id=entity_id,
             entity_type=entity_type,
         )
@@ -314,6 +314,7 @@ class SyncInstanceManager(BaseSQLModelManager):
         instance_create: SyncInstanceWrite,
         *,
         stale_after: timedelta | None = None,
+        lease: timedelta | None = None,
         **extra_fields: Any,
     ) -> SyncInstance:
         """Create and save a new SyncInstance, refusing a syncer's second run.
@@ -338,11 +339,19 @@ class SyncInstanceManager(BaseSQLModelManager):
         conflict would ever surface. Whatever the reclaim spared is what the conflict
         check then sees.
 
+        When ``lease`` is supplied, runs whose lease lapsed are reclaimed the same
+        way, and the new run is held by a lease of its own: its ``updated_at`` is
+        stamped at the claim, so the caller must renew it through
+        :meth:`renew_lease` more often than ``lease`` for as long as the run lives.
+
         :param session: The SQLAlchemy asynchronous session to use for database
             operations.
         :param instance_create: The data used to create the new SyncInstance.
         :param stale_after: The age beyond which an idle in-progress run is presumed
             abandoned and reclaimed. Defaults to ``None``, which never reclaims.
+        :param lease: How long a run may go without renewing its lease before it is
+            presumed dead and reclaimed. Defaults to ``None``, which neither reclaims
+            on a lapsed lease nor holds the new run by one.
         :param extra_fields: Additional fields to be set on the SyncInstance.
         :return: The newly created and saved SyncInstance.
         :raises SyncInstanceAlreadyInProgressError: If a run of the same ``syncer``
@@ -365,6 +374,10 @@ class SyncInstanceManager(BaseSQLModelManager):
                 )
             if stale_after is not None:
                 await cls.reclaim_stale_runs(session, syncer, stale_after)
+            if lease is not None:
+                await cls.reclaim_lapsed_runs(session, syncer, lease)
+                # Stamped at the claim, so a run killed before its first renewal lapses.
+                extra_fields = {"updated_at": utc_now(), **extra_fields}
             # Read after the reclaim, never before it: the reclaim commits
             # separately, so a run it spared for resuming mid-reclaim can hold an
             # item an earlier read never saw, and refusing on a stale empty list
@@ -402,11 +415,11 @@ class SyncInstanceManager(BaseSQLModelManager):
         Reads the run's own timestamps rather than its items' so that a run which
         has not written an item yet still counts as in progress.
 
-        No path leaves an instance row rewritten and still ``PENDING``/``RUNNING``:
-        an insert starts the run and every later write carries a terminal status, so
-        ``updated_at`` is NULL for every row this predicate can match and the
-        ``coalesce`` resolves to ``created_at``. It is defence for the day a run's
-        own row is touched mid-flight, not what dates a run today — a long sync
+        A run held by a lease has ``updated_at`` stamped at its claim and at every
+        :meth:`renew_lease`, so the ``coalesce`` dates it by its last renewal and a
+        live run never ages past ``newer_than``. Any other run is rewritten only by
+        the write that ends it, so ``updated_at`` stays NULL while it is in progress
+        and the ``coalesce`` resolves to ``created_at``; a long sync of that kind
         still writing bumps its items' timestamps and is fenced by
         :meth:`_items_in_progress` instead.
 
@@ -420,9 +433,7 @@ class SyncInstanceManager(BaseSQLModelManager):
         """
         query = select(col(SyncInstance.id)).where(
             col(SyncInstance.syncer) == syncer,
-            col(SyncInstance.status).in_(
-                [SyncStatusEnum.PENDING, SyncStatusEnum.RUNNING],
-            ),
+            col(SyncInstance.status).in_(SyncStatusEnum.active_statuses()),
             func.coalesce(
                 col(SyncInstance.updated_at),
                 col(SyncInstance.created_at),
@@ -449,7 +460,7 @@ class SyncInstanceManager(BaseSQLModelManager):
         query = cls._filter_query(
             query,
             col(SyncInstance.syncer) == syncer,
-            col(SyncItem.status).in_([SyncStatusEnum.PENDING, SyncStatusEnum.RUNNING]),
+            col(SyncItem.status).in_(SyncStatusEnum.active_statuses()),
         )
         result = await cls._exec(session, query)
         return list(result.all())
@@ -492,9 +503,7 @@ class SyncInstanceManager(BaseSQLModelManager):
             .join(SyncInstance)
             .where(
                 col(SyncInstance.syncer) == syncer,
-                col(SyncItem.status).in_(
-                    [SyncStatusEnum.PENDING, SyncStatusEnum.RUNNING],
-                ),
+                col(SyncItem.status).in_(SyncStatusEnum.active_statuses()),
             )
         )
         last_activity = func.max(
@@ -540,9 +549,7 @@ class SyncInstanceManager(BaseSQLModelManager):
                     col(SyncItem.sync_instance_id).in_(stale_instance_ids),
                 ),
             ),
-            col(SyncInstance.status).in_(
-                [SyncStatusEnum.PENDING, SyncStatusEnum.RUNNING],
-            ),
+            col(SyncInstance.status).in_(SyncStatusEnum.active_statuses()),
             returning=["id"],
         )
         # Items are released for every stale instance already fenced, not only the
@@ -567,13 +574,127 @@ class SyncInstanceManager(BaseSQLModelManager):
                 syncer,
                 reclaimed_ids,
             )
-        await SyncItemManager.update_where(
-            session,
-            {"status": SyncStatusEnum.FAILED},
-            col(SyncItem.status).in_([SyncStatusEnum.PENDING, SyncStatusEnum.RUNNING]),
-            col(SyncItem.sync_instance_id).in_(fenced_ids),
-        )
+        await cls._release_items(session, fenced_ids)
         return reclaimed_ids
+
+    @classmethod
+    async def reclaim_lapsed_runs(
+        cls,
+        session: AsyncSession,
+        syncer: str,
+        lease: timedelta,
+        # pagination-ok: one syncer's dead runs. A run refuses to start while another
+        # holds a live lease, so at most one leaks per process death.
+    ) -> list[UUID4]:
+        """Fail the runs of a syncer whose lease lapsed, whatever their items say.
+
+        A run held by a lease renews it while its process lives, so a lease older
+        than ``lease`` means a restart or a kill stopped the run between writes and
+        nothing will ever finish it. A run never held by a lease has no stamp and
+        never lapses. The fence and the item release follow
+        :meth:`reclaim_stale_runs`: the instance is failed first, the lapse is
+        asserted again in that same ``UPDATE`` so a run renewed in between is
+        spared, and the items of every lapsed run already failed are released, which
+        also finishes a release a crash interrupted.
+
+        :param session: The SQLAlchemy asynchronous session to use for database
+            operations.
+        :param syncer: The name of the synchronizer whose runs should be inspected.
+        :param lease: How long a run may go without renewing its lease.
+        :return: The IDs of the ``SyncInstance`` records this call actually reclaimed.
+        """
+        active = SyncStatusEnum.active_statuses()
+        lapsed = col(SyncInstance.updated_at) < utc_now() - lease
+        holding_items = select(col(SyncItem.sync_instance_id)).where(
+            col(SyncItem.status).in_(active),
+        )
+        candidates = await cls._exec(
+            session,
+            select(col(SyncInstance.id)).where(
+                col(SyncInstance.syncer) == syncer,
+                lapsed,
+                or_(
+                    col(SyncInstance.status).in_(active),
+                    col(SyncInstance.id).in_(holding_items),
+                ),
+            ),
+        )
+        candidate_ids = list(candidates.all())
+        if not candidate_ids:
+            return []
+        # Not ``update_where``: its session sync would evaluate the lapse in Python,
+        # where SQLite's naive timestamps do not compare with an aware datetime.
+        fenced_now = await cls._exec(
+            session,
+            update(SyncInstance)
+            .where(
+                col(SyncInstance.id).in_(candidate_ids),
+                col(SyncInstance.status).in_(active),
+                lapsed,
+            )
+            .values(status=SyncStatusEnum.FAILED)
+            .returning(col(SyncInstance.id))
+            .execution_options(synchronize_session="fetch"),
+        )
+        reclaimed_ids = list(fenced_now.scalars().all())
+        await session.commit()
+        if reclaimed_ids:
+            logger.warning(
+                "Reclaimed %d %s run(s) whose lease lapsed: %s",
+                len(reclaimed_ids),
+                syncer,
+                reclaimed_ids,
+            )
+        fenced = await cls._exec(
+            session,
+            select(col(SyncInstance.id)).where(
+                col(SyncInstance.id).in_(candidate_ids),
+                col(SyncInstance.status) == SyncStatusEnum.FAILED,
+            ),
+        )
+        await cls._release_items(session, list(fenced.all()))
+        return reclaimed_ids
+
+    @classmethod
+    async def renew_lease(cls, session: AsyncSession, instance_id: UUID4) -> bool:
+        """Mark an in-progress run alive, so :meth:`reclaim_lapsed_runs` spares it.
+
+        ``updated_at`` is stamped here rather than by the column's ``now()``: the
+        lease is read against this process's clock, not the database's.
+
+        :param session: The SQLAlchemy asynchronous session to use for database
+            operations.
+        :param instance_id: The ID of the ``SyncInstance`` to renew.
+        :return: Whether the run is still in progress, and so still the caller's.
+        """
+        renewed = await cls.update_where(
+            session,
+            {"updated_at": utc_now()},
+            col(SyncInstance.id) == instance_id,
+            col(SyncInstance.status).in_(SyncStatusEnum.active_statuses()),
+            returning=["id"],
+        )
+        return bool(renewed)
+
+    @classmethod
+    async def _release_items(
+        cls,
+        session: AsyncSession,
+        instance_ids: Collection[UUID4],
+    ) -> None:
+        """Fail the ``PENDING``/``RUNNING`` items of runs a reclaim already failed.
+
+        :param session: The SQLAlchemy asynchronous session to use for database
+            operations.
+        :param instance_ids: The IDs of the failed ``SyncInstance`` records.
+        """
+        if instance_ids:
+            await SyncItemManager.update_where(
+                session,
+                {"status": SyncStatusEnum.FAILED},
+                col(SyncItem.status).in_(SyncStatusEnum.active_statuses()),
+                col(SyncItem.sync_instance_id).in_(instance_ids),
+            )
 
     @classmethod
     async def is_still_owned(
@@ -590,9 +711,10 @@ class SyncInstanceManager(BaseSQLModelManager):
 
         A ``True`` answer establishes exclusive ownership, not merely liveness, for a
         run ``create`` claimed on PostgreSQL with a ``stale_after`` and whose own row
-        is younger than that age: those are the conditions under which ``create``
-        refuses a second run of the syncer, and what makes this usable as the gate on
-        a destructive action rather than only as a reclaim detector. Outside them —
+        is younger than that age, measured from its last renewal for a run claimed
+        with a ``lease``: those are the conditions under which ``create`` refuses a
+        second run of the syncer, and what makes this usable as the gate on a
+        destructive action rather than only as a reclaim detector. Outside them —
         on SQLite, which has no advisory lock, for a run claimed without
         ``stale_after``, or for one that outlived it without writing an item — it
         establishes liveness alone.
@@ -669,7 +791,7 @@ class SyncInstanceManager(BaseSQLModelManager):
         """
         hanging_items = await SyncItemManager.list(
             session,
-            col(SyncItem.status).in_([SyncStatusEnum.PENDING, SyncStatusEnum.RUNNING]),
+            col(SyncItem.status).in_(SyncStatusEnum.active_statuses()),
             sync_instance_id=instance_id,
         )
         for item in hanging_items:

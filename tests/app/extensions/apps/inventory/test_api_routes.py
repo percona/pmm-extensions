@@ -533,6 +533,50 @@ class TestInventorySyncStatus:
         ] == [(PMM_STUB_NAME, SyncStatusEnum.SUCCESS.value, True)]
 
     @pytest.mark.asyncio
+    async def test_reports_no_finish_for_a_run_in_progress(
+        self, async_test_client, session, mocker
+    ):
+        """Report a running run as unfinished although it renewed its lease."""
+        mocker.patch.object(
+            SyncItemManager, "sync_is_running", new=AsyncMock(return_value=True)
+        )
+        extensions_app.dependency_overrides[get_session] = lambda: session
+        start = utc_now() - timedelta(minutes=10)
+        for index, run_status in enumerate(
+            (SyncStatusEnum.SUCCESS, SyncStatusEnum.RUNNING)
+        ):
+            run = await SyncInstanceManager.save(
+                session,
+                SyncInstance(
+                    syncer=f"inventory-{run_status.value}",
+                    status=run_status,
+                    created_at=start + timedelta(minutes=index),
+                    updated_at=utc_now(),
+                ),
+            )
+            await SyncItemManager.save(
+                session,
+                SyncItem(
+                    entity_id=None,
+                    entity_type=SyncInventoryEntityTypeEnum.INVENTORY,
+                    sync_instance_id=run.id,
+                    status=run_status,
+                ),
+            )
+
+        response = await async_test_client.get("/api/apps/inventory/sync/status/")
+
+        assert response.status_code == status.HTTP_200_OK
+        finished = {
+            run["status"]: run["finished_at"] is not None
+            for run in response.json()["last_runs"]
+        }
+        assert finished == {
+            SyncStatusEnum.RUNNING.value: False,
+            SyncStatusEnum.SUCCESS.value: True,
+        }
+
+    @pytest.mark.asyncio
     async def test_last_runs_only_contains_latest_inventory_runs(
         self, async_test_client, session, mocker
     ):

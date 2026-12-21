@@ -61,7 +61,12 @@ from app.extensions.deps import (
     SessionDep,
     TaskAPI,
 )
-from app.extensions.models import SyncInstance, SyncInventoryEntityTypeEnum, SyncItem
+from app.extensions.models import (
+    SyncInstance,
+    SyncInventoryEntityTypeEnum,
+    SyncItem,
+    SyncStatusEnum,
+)
 from app.tasks.connectivity.models import ConnectivityCheckResponse
 from app.tasks.models import (
     INVENTORY_COLLECTION_TASK_NAME,
@@ -155,7 +160,10 @@ async def inventory_sync_status(session: SessionDep) -> InventorySyncStatusRespo
             SyncRunSummary(
                 syncer=run.syncer,
                 started_at=run.created_at,
-                finished_at=run.updated_at,
+                # A run in progress stamps ``updated_at`` as its lease, not its end.
+                finished_at=None
+                if run.status in SyncStatusEnum.active_statuses()
+                else run.updated_at,
                 status=run.status,
                 snapshot_complete=run.snapshot_complete,
             )

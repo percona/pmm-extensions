@@ -62,7 +62,11 @@ from app.extensions.models import (
     SyncItemWrite,
     SyncStatusEnum,
 )
-from app.extensions.sync.constants import INVENTORY_PATH_SEGMENTS
+from app.extensions.sync.constants import (
+    INVENTORY_PATH_SEGMENTS,
+    SYNC_RUN_LEASE,
+    SYNC_RUN_RENEW_INTERVAL,
+)
 from app.extensions.sync.exceptions import (
     ExecutorHostNotFoundError,
     SyncFailError,
@@ -209,13 +213,17 @@ class BaseSyncer(BaseCaseInsensitiveModel):
     :param sync_id: The unique identifier for this synchronization.
     :param break_on_error: Flag indicating whether to stop synchronization on error.
         Defaults to False.
-    :param stale_run_after: The age beyond which an idle in-progress run of this
-        syncer is presumed abandoned and reclaimed, unblocking the syncer after a
-        worker was killed mid-run. Must exceed the longest expected runtime of a
-        sync, or a live run gets reclaimed out from under itself. Defaults to 1 hour.
+    :param stale_run_after: The age beyond which an in-progress run of this syncer
+        whose items stopped progressing is presumed abandoned and reclaimed, even
+        while it still renews its lease. A run whose process died is reclaimed
+        sooner, once ``SYNC_RUN_LEASE`` passes without a renewal. Must exceed the
+        longest expected runtime of a sync, or a live run gets reclaimed out from
+        under itself. Defaults to 1 hour.
     :param _session: The asynchronous database session.
     :param _snapshot_complete: Whether this run observed a complete generation of the
         remote inventory, or ``None`` when the syncer does not produce one.
+    :param _lease_renewal: The task renewing the lease of the run this syncer
+        claimed, from ``__aenter__`` to ``__aexit__``; ``None`` outside such a run.
     """
 
     model_config = ConfigDict(ignored_types=(_LRUCacheWrapper,))
@@ -234,6 +242,7 @@ class BaseSyncer(BaseCaseInsensitiveModel):
     stale_run_after: StaleRunAfter = timedelta(hours=1)
     _session: AsyncSession
     _snapshot_complete: bool | None = None
+    _lease_renewal: asyncio.Task[None] | None = None
 
     def __hash__(self) -> int:
         """Compute the hash based on the synchronization ID.
@@ -246,8 +255,9 @@ class BaseSyncer(BaseCaseInsensitiveModel):
         """Enter the asynchronous context manager.
 
         Initializes the database session and creates a new SyncInstance if one does not
-        exist. A syncer refused the run it asked for releases the session again
-        before raising, having entered nothing.
+        exist, held by a ``SYNC_RUN_LEASE`` lease that a background task renews until
+        ``__aexit__``. A syncer refused the run it asked for releases the session
+        again before raising, having entered nothing.
 
         :return: The syncer instance with an active session and SyncInstance.
         :raises SyncInstanceAlreadyInProgressError: If another run of this syncer
@@ -265,6 +275,7 @@ class BaseSyncer(BaseCaseInsensitiveModel):
                         status=SyncStatusEnum.RUNNING,
                     ),
                     stale_after=self.stale_run_after,
+                    lease=SYNC_RUN_LEASE,
                     id=self.sync_id,
                 )
             except BaseException:
@@ -273,6 +284,9 @@ class BaseSyncer(BaseCaseInsensitiveModel):
                 # session is collected.
                 await self._session.close()
                 raise
+            self._lease_renewal = asyncio.create_task(
+                self._renew_lease(self.sync_instance.id)
+            )
         return self
 
     async def __aexit__(
@@ -283,14 +297,19 @@ class BaseSyncer(BaseCaseInsensitiveModel):
     ) -> None:
         """Exit the asynchronous context manager.
 
-        Marks any hanging SyncItems as failed, records the run-level verdict, and
-        closes the database session. The hanging-item sweep runs first because the
-        run-level rollup reads the item statuses it writes.
+        Stops renewing the run's lease, marks any hanging SyncItems as failed,
+        records the run-level verdict, and closes the database session. The
+        hanging-item sweep runs first because the run-level rollup reads the item
+        statuses it writes.
 
         :param exc_type: The exception type, if any.
         :param exc_val: The exception value, if any.
         :param exc_tb: The traceback, if any.
         """
+        if self._lease_renewal is not None:
+            self._lease_renewal.cancel()
+            await asyncio.wait({self._lease_renewal})
+            self._lease_renewal = None
         await SyncInstanceManager.finish_hanging_items(
             self._session,
             self.sync_instance.id,
@@ -302,6 +321,42 @@ class BaseSyncer(BaseCaseInsensitiveModel):
             snapshot_complete=self._snapshot_complete,
         )
         await self._session.__aexit__(exc_type, exc_val, exc_tb)
+
+    async def _renew_lease(self, instance_id: UUID4) -> None:
+        """Renew a run's lease every ``SYNC_RUN_RENEW_INTERVAL`` until the run ends.
+
+        Each renewal opens its own session, as the run's session belongs to the
+        run's own coroutine. A renewal that fails is logged and the next one still
+        made. One that finds the run no longer in progress ends the renewals: the
+        run was reclaimed. The run itself goes on; ``finalize_run`` leaves the
+        reclaim's verdict in place, and only the writes a syncer gates on
+        ``SyncInstanceManager.is_still_owned`` are withheld.
+
+        :param instance_id: The ID of the run's ``SyncInstance``.
+        """
+        while True:
+            await asyncio.sleep(SYNC_RUN_RENEW_INTERVAL.total_seconds())
+            try:
+                async with get_async_session_maker()() as session:
+                    renewed = await SyncInstanceManager.renew_lease(
+                        session, instance_id
+                    )
+            except Exception:
+                logger.warning(
+                    "Could not renew the lease of %s run %s",
+                    self.get_name(),
+                    instance_id,
+                    exc_info=True,
+                )
+            else:
+                if not renewed:
+                    logger.warning(
+                        "Stopped renewing the lease of %s run %s: it is no longer "
+                        "in progress",
+                        self.get_name(),
+                        instance_id,
+                    )
+                    return
 
     @model_validator(mode="after")
     def set_sync_id_from_sync_instance(self) -> Self:
