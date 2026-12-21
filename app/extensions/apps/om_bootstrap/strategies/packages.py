@@ -1319,8 +1319,8 @@ class PackagesInstallStrategy:
           in :data:`EXTRA_MONGOD_DIRS`, no :data:`CONFIG_PATH` or :data:`KEY_FILE_PATH`,
           not even a dangling link, which ``configure_mongod`` and
           ``distribute_keyfile`` would overwrite and rollback remove, and
-          ``spec.data_path`` absent or empty. This is also what makes rollback safe:
-          ``configure_repository`` claims the host for its run with
+          ``spec.data_path`` absent or an empty directory. This is also what makes
+          rollback safe: ``configure_repository`` claims the host for its run with
           :data:`OWNERSHIP_MARKER_PATH` only after this passed, and rollback removes
           nothing unless that marker holds its own run's id. Neither the data path nor
           the log path or its directory may be that marker or :data:`RUN_RECORD_PATH`,
@@ -1439,11 +1439,12 @@ class PackagesInstallStrategy:
         ``configure_repository`` has already claimed the host, and a dry run plans the
         install before it starts (see :func:`_record_plan`), so a rollback of a
         half-finished install still purges what it installed. The first attempt fails
-        before that when the data directory has anything in it, and otherwise writes
-        ``install-started`` to :data:`RUN_RECORD_PATH`, without which ``remove_data``
-        removes nothing under the run's paths. On Ubuntu, apt downloads into
-        :data:`APT_DOWNLOAD_PATH`, deleted once the install succeeds; a failed attempt
-        leaves it for the retry to reuse and for ``purge_package`` to delete.
+        before that when anything but an empty directory ``ls`` can list is at the data
+        path, and otherwise writes ``install-started`` to :data:`RUN_RECORD_PATH`,
+        without which ``remove_data`` removes nothing under the run's paths. On Ubuntu,
+        apt downloads into :data:`APT_DOWNLOAD_PATH`, deleted once the install succeeds;
+        a failed attempt leaves it for the retry to reuse and for ``purge_package`` to
+        delete.
 
         :param spec: The host's bootstrap spec; its OS and data path are read.
         :return: The step action.

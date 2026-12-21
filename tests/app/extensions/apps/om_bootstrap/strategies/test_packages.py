@@ -964,6 +964,29 @@ class TestBuildStep:
             f"install_package: {data} is not empty" in result.stderr
         ) is not installs
 
+    def test_starts_the_install_on_a_link_to_an_empty_data_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Start a first attempt when the data path links to an empty directory, such as one on another volume."""
+        _scratch_host(tmp_path, monkeypatch)
+        record = tmp_path / "record"
+        record.mkdir()
+        (record / "planned").write_text("")
+        volume = tmp_path / "volume"
+        volume.mkdir()
+        data = tmp_path / "data"
+        data.symlink_to(volume)
+        monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(tmp_path / "debs"))
+        bin_dir = _recording_bin(tmp_path, ["apt-get"], real=("mkdir", "ls"))
+        spec = _spec(OperatingSystem.UBUNTU).model_copy(update={"data_path": str(data)})
+        action = PackagesInstallStrategy().build_step("install_package", "node00", spec)
+
+        result = _run_step(action, tmp_path, bin_dir)
+
+        assert result.returncode == 0, result.stderr
+        assert (record / "install-started").exists()
+        assert (tmp_path / "calls.log").exists()
+
     def test_does_not_start_the_install_when_the_data_directory_cannot_be_listed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2502,6 +2525,18 @@ class TestPreCheckCommand:
     ) -> None:
         """Pass with an empty data directory, measuring its free space."""
         paths[1].mkdir()
+
+        result = self._run(tmp_path)
+
+        assert result.returncode == 0, result.stderr
+
+    def test_passes_with_a_link_to_an_empty_data_directory(
+        self, tmp_path: Path, paths: tuple[Path, Path]
+    ) -> None:
+        """Pass with a data path linking to an empty directory, such as one on another volume."""
+        volume = tmp_path / "volume"
+        volume.mkdir()
+        paths[1].symlink_to(volume)
 
         result = self._run(tmp_path)
 
