@@ -2428,7 +2428,7 @@ export interface paths {
      *
      *     pmm-managed calls this at startup, whenever the switch changes, and whenever it
      *     finds ``ENABLED`` differing from the switch, with no user behind the call, so only
-     *     the service principal may use it; a person changes this app's configuration
+     *     PMM Server's principal may use it; a person changes this app's configuration
      *     through ``/api/extensions/admin/settings`` instead.
      *
      *     It flips ``ENABLED`` independently of ``SCHEDULE``, so the configured cadence
@@ -2448,7 +2448,7 @@ export interface paths {
      *         callbacks fired for ``ENABLED``.
      *     :param body: The switch's new state, and whether to sweep with it.
      *     :param session: The database session.
-     *     :param actor: The service principal, recorded on the row written.
+     *     :param actor: PMM Server's principal, recorded on the row written.
      *     :return: The ``ENABLED`` row as written.
      */
     put: operations['om_inventory_set_enabled_api_apps_om_inventory_enabled_put'];

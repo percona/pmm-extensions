@@ -477,6 +477,37 @@ class PMMSettings(BaseLowercaseModel):
 
 
 _INTERNAL_TOKEN_LABEL = b"extensions-internal-token"
+_PMM_SERVER_TOKEN_LABEL = b"extensions-pmm-server-token"
+
+
+def _resolve_token(
+    explicit: SecretStr | None, secret_key: SecretStr, label: bytes, name: str
+) -> SecretStr:
+    """Return ``explicit`` when it holds a value, else derive a token from ``secret_key``.
+
+    The derived token is an HMAC-SHA256 of ``secret_key`` under ``label``, so every
+    process sharing ``SECRET_KEY`` resolves the identical value without persisting
+    or distributing it, and tokens derived under different labels differ.
+
+    :param explicit: The explicitly configured token, if any. An empty one counts
+        as unset.
+    :param secret_key: The ``SECRET_KEY`` to derive from.
+    :param label: The HMAC message naming the token.
+    :param name: The setting's name, for the error message.
+    :return: The explicit or derived token.
+    :raises ValueError: If ``explicit`` is unset or empty and ``secret_key`` is
+        empty, so no token can be derived.
+    """
+    if explicit is not None and explicit.get_secret_value():
+        return explicit
+    key = secret_key.get_secret_value()
+    if not key:
+        raise ValueError(
+            f"SECRET_KEY must be set to a non-empty value so {name} "
+            "can be derived for service-to-service authentication "
+            "(e.g. `openssl rand -hex 32`)."
+        )
+    return SecretStr(hmac.new(key.encode(), label, hashlib.sha256).hexdigest())
 
 
 def _encryption_key_error() -> str:
@@ -719,6 +750,16 @@ class Settings(BaseYamlSettings):
         ``SECRET_KEY`` resolves the identical token. Generate an explicit value
         with ``openssl rand -hex 32`` to rotate it independently of
         ``SECRET_KEY``.
+    :param EXTENSIONS_PMM_SERVER_TOKEN_INPUT: The explicitly configured value of
+        ``EXTENSIONS_PMM_SERVER_TOKEN``, read from every source under that canonical
+        name. Optional: when it is unset or empty, ``derive_pmm_server_token``
+        derives the token from ``SECRET_KEY`` instead.
+    :param EXTENSIONS_PMM_SERVER_TOKEN: The secret pmm-managed authenticates with,
+        admitted only on the routes ``admits_pmm_server`` accepts. Never unset on a
+        constructed instance: ``derive_pmm_server_token`` populates it from
+        ``EXTENSIONS_PMM_SERVER_TOKEN_INPUT``, or derives it from ``SECRET_KEY``
+        under a label of its own. PMM Server's ``PMM_EXTENSIONS_TOKEN`` must hold
+        the same value. It must differ from ``EXTENSIONS_INTERNAL_TOKEN``.
     :param ENCRYPTION_KEY: The Fernet key :mod:`app.core.encryption` uses to
         encrypt values PMM Extensions stores in its own databases. It has no default and is
         never derived from ``SECRET_KEY``: ciphertext outlives the process that
@@ -751,6 +792,10 @@ class Settings(BaseYamlSettings):
     EXTENSIONS_INTERNAL_TOKEN_INPUT: SecretStr | None = Field(
         default=None, validation_alias="EXTENSIONS_INTERNAL_TOKEN", exclude=True
     )
+    # settings-yaml-exempt: a secret, which never goes in settings.yaml
+    EXTENSIONS_PMM_SERVER_TOKEN_INPUT: SecretStr | None = Field(
+        default=None, validation_alias="EXTENSIONS_PMM_SERVER_TOKEN", exclude=True
+    )
     ENCRYPTION_KEY: SecretStr
     LOGGING: LogLevel = hot_field(LogLevel.WARNING)
     LOGGING_CONFIG: dict[str, Any] = {}
@@ -763,6 +808,7 @@ class Settings(BaseYamlSettings):
     SETTINGS_OVERRIDE: SettingsOverrideOptions = SettingsOverrideOptions()
     _CLIENT_REGISTRY: ClientRegistry = ClientRegistry()
     _EXTENSIONS_INTERNAL_TOKEN: SecretStr = SecretStr("")
+    _EXTENSIONS_PMM_SERVER_TOKEN: SecretStr = SecretStr("")
 
     @computed_field(
         description=(
@@ -799,6 +845,33 @@ class Settings(BaseYamlSettings):
         # The validator stays an ordinary bound method at runtime; only the
         # decorator's static type says otherwise.
         self.derive_internal_token()  # ty: ignore[call-non-callable]
+
+    @computed_field(
+        description=(
+            "The token PMM Server's pmm-managed authenticates with. Derived from "
+            "SECRET_KEY when no explicit value is configured."
+        )
+    )
+    @property
+    def EXTENSIONS_PMM_SERVER_TOKEN(self) -> SecretStr:
+        """Return the token pmm-managed authenticates with, always populated.
+
+        :return: The configured or derived PMM Server token.
+        """
+        return self._EXTENSIONS_PMM_SERVER_TOKEN
+
+    @EXTENSIONS_PMM_SERVER_TOKEN.setter
+    def EXTENSIONS_PMM_SERVER_TOKEN(self, value: SecretStr) -> None:
+        """Replace the resolved token, leaving the configured input untouched.
+
+        :param value: The token to resolve to from here on.
+        """
+        self._EXTENSIONS_PMM_SERVER_TOKEN = value
+
+    @EXTENSIONS_PMM_SERVER_TOKEN.deleter
+    def EXTENSIONS_PMM_SERVER_TOKEN(self) -> None:
+        """Resolve the token back to its configured or derived value."""
+        self.derive_pmm_server_token()  # ty: ignore[call-non-callable]
 
     @computed_field
     @property
@@ -855,23 +928,43 @@ class Settings(BaseYamlSettings):
         :raises ValueError: If ``EXTENSIONS_INTERNAL_TOKEN`` is unset and ``SECRET_KEY``
             is empty, so no token can be derived.
         """
-        if (
-            self.EXTENSIONS_INTERNAL_TOKEN_INPUT is not None
-            and self.EXTENSIONS_INTERNAL_TOKEN_INPUT.get_secret_value()
+        self._EXTENSIONS_INTERNAL_TOKEN = _resolve_token(
+            self.EXTENSIONS_INTERNAL_TOKEN_INPUT,
+            self.SECRET_KEY,
+            _INTERNAL_TOKEN_LABEL,
+            "EXTENSIONS_INTERNAL_TOKEN",
+        )
+        return self
+
+    @model_validator(mode="after")
+    def derive_pmm_server_token(self) -> Self:
+        """Populate ``EXTENSIONS_PMM_SERVER_TOKEN``, deriving it from ``SECRET_KEY``.
+
+        Declared after :meth:`derive_internal_token`, whose resolved token it
+        compares against. An explicitly configured value takes precedence; an
+        unset or empty one is derived under a label of its own, so the derived
+        token never equals the derived internal token.
+
+        :return: Validated settings with ``EXTENSIONS_PMM_SERVER_TOKEN`` guaranteed set.
+        :raises ValueError: If ``EXTENSIONS_PMM_SERVER_TOKEN`` is unset and
+            ``SECRET_KEY`` is empty, or if it equals ``EXTENSIONS_INTERNAL_TOKEN``,
+            which would admit PMM Server's token everywhere the internal token is.
+        """
+        token = _resolve_token(
+            self.EXTENSIONS_PMM_SERVER_TOKEN_INPUT,
+            self.SECRET_KEY,
+            _PMM_SERVER_TOKEN_LABEL,
+            "EXTENSIONS_PMM_SERVER_TOKEN",
+        )
+        if secrets.compare_digest(
+            token.get_secret_value(), self._EXTENSIONS_INTERNAL_TOKEN.get_secret_value()
         ):
-            self._EXTENSIONS_INTERNAL_TOKEN = self.EXTENSIONS_INTERNAL_TOKEN_INPUT
-            return self
-        secret_key = self.SECRET_KEY.get_secret_value()
-        if not secret_key:
             raise ValueError(
-                "SECRET_KEY must be set to a non-empty value so EXTENSIONS_INTERNAL_TOKEN "
-                "can be derived for service-to-service authentication "
-                "(e.g. `openssl rand -hex 32`)."
+                "EXTENSIONS_PMM_SERVER_TOKEN must differ from EXTENSIONS_INTERNAL_TOKEN. "
+                "Set PMM Server's PMM_EXTENSIONS_TOKEN to EXTENSIONS_PMM_SERVER_TOKEN "
+                "and leave EXTENSIONS_INTERNAL_TOKEN to PMM Extensions."
             )
-        derived = hmac.new(
-            secret_key.encode(), _INTERNAL_TOKEN_LABEL, hashlib.sha256
-        ).hexdigest()
-        self._EXTENSIONS_INTERNAL_TOKEN = SecretStr(derived)
+        self._EXTENSIONS_PMM_SERVER_TOKEN = token
         return self
 
     @model_validator(mode="before")

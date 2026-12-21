@@ -28,7 +28,10 @@ Auth is applied at the mount level: ``/api/apps`` carries the
 the rank :func:`app.api.deps.require_minimum_role` registers per route.
 Triggering a run or a step is root execution on a database host — the
 decided gate is admin-only, so every mutating route registers
-:attr:`~app.core.auth.models.UserRole.ADMIN` explicitly.
+:attr:`~app.core.auth.models.UserRole.ADMIN` explicitly. The stepper acts with
+no user behind it, so the routes it reads and writes also admit
+``EXTENSIONS_PMM_SERVER_TOKEN``'s principal through
+:func:`app.api.deps.admit_pmm_server`; creating a run is not among them.
 
 Every route that writes a run reads it with a row lock
 (:data:`~app.extensions.apps.om_bootstrap.deps.LockedRun`) and commits in the same
@@ -51,7 +54,7 @@ from fastapi import status as http_status
 from pydantic import BaseModel, Field, StringConstraints
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.api.deps import admit_service_principal, require_minimum_role
+from app.api.deps import admit_pmm_server, require_minimum_role
 from app.core.auth.models import UserRole
 from app.core.exceptions import (
     HTTPBadRequestException,
@@ -578,6 +581,7 @@ async def list_supported_releases() -> list[SupportedOperatingSystem]:
 
 
 @router.get("/runs")
+@admit_pmm_server
 async def list_bootstrap_runs(
     session: SessionDep,
     status: BootstrapRunStatus | None = None,
@@ -612,6 +616,7 @@ async def list_bootstrap_runs(
 
 
 @router.get("/runs/{run_id}")
+@admit_pmm_server
 async def get_bootstrap_run(
     run: LockedRun, session: SessionDep, tasks_client: TasksClient
 ) -> RunResponse:
@@ -706,7 +711,7 @@ def _spec_for(run: BootstrapRun) -> tuple[InstallStrategy, BootstrapSpec]:
     status_code=http_status.HTTP_202_ACCEPTED,
 )
 @require_minimum_role(UserRole.ADMIN)
-@admit_service_principal
+@admit_pmm_server
 async def dispatch_run_step(
     run: LockedRun,
     host: str,
@@ -765,7 +770,7 @@ async def dispatch_run_step(
     status_code=http_status.HTTP_202_ACCEPTED,
 )
 @require_minimum_role(UserRole.ADMIN)
-@admit_service_principal
+@admit_pmm_server
 async def dispatch_finalize_step(
     run: LockedRun,
     host: str,
@@ -823,7 +828,7 @@ async def dispatch_finalize_step(
     status_code=http_status.HTTP_202_ACCEPTED,
 )
 @require_minimum_role(UserRole.ADMIN)
-@admit_service_principal
+@admit_pmm_server
 async def dispatch_run_run_step(
     run: LockedRun,
     step_name: str,
@@ -886,7 +891,7 @@ async def dispatch_run_run_step(
     status_code=http_status.HTTP_202_ACCEPTED,
 )
 @require_minimum_role(UserRole.ADMIN)
-@admit_service_principal
+@admit_pmm_server
 async def dispatch_rollback_step(
     run: LockedRun,
     host: str,
@@ -956,7 +961,7 @@ async def dispatch_rollback_step(
 
 @router.post("/runs/{run_id}:finish")
 @require_minimum_role(UserRole.ADMIN)
-@admit_service_principal
+@admit_pmm_server
 async def finish_run(
     run: LockedRun, session: SessionDep, body: FinishRunRequest
 ) -> RunResponse:
@@ -1049,7 +1054,7 @@ async def _stop_running_steps(
 
 @router.post("/runs/{run_id}:cancel", status_code=http_status.HTTP_202_ACCEPTED)
 @require_minimum_role(UserRole.ADMIN)
-@admit_service_principal
+@admit_pmm_server
 async def cancel_run(  # raises-family-ok: the ordering test injects a fault the contract does not promise
     run: LockedRun, session: SessionDep, tasks_client: TasksClient
 ) -> RunResponse:

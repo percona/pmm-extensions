@@ -32,11 +32,14 @@ from app.api.deps import (
     authenticate_bearer_token,
     ExemptFromServicePrincipalDep,
     get_current_admin,
+    get_current_pmm_server,
     get_current_service_principal,
     get_current_user,
     get_service_principal_exempt_caller,
     IsAuthenticatedDep,
     IsServicePrincipalDep,
+    PMM_SERVER_PRINCIPAL_ID,
+    PMM_SERVER_ROUTE_REFUSAL_DETAIL,
     require_minimum_role_for_unsafe_methods,
     requires_service_principal,
     SERVICE_PRINCIPAL_ID,
@@ -54,6 +57,11 @@ from app.extensions.apps.alerts.api_routes import (
     alerts_api_pagerduty_save,
     alerts_api_restore,
 )
+from app.extensions.apps.om_inventory.api_routes import (
+    get_config,
+    get_estate_host,
+    trigger_probe,
+)
 from app.tasks.routes import execute_task_name, latest_task_history
 from tests.app.conftest import (
     GRAFANA_CALLER_SERVICE_ACCOUNT_TOKEN,
@@ -62,6 +70,7 @@ from tests.app.conftest import (
 )
 
 SERVICE_TOKEN: Final = "supersecret"
+PMM_SERVER_TOKEN: Final = "pmm-server-secret"
 SERVICE_ACCOUNT_TOKEN: Final = GRAFANA_CALLER_SERVICE_ACCOUNT_TOKEN
 
 #: Attempts at one credential the cache may never collapse into a single one.
@@ -981,6 +990,158 @@ class TestRequireMinimumRoleForUnsafeMethods:
 
         assert principal.role is UserRole.VIEWER
         assert principal.is_admin is False
+        with pytest.raises(HTTPForbiddenException):
+            await get_current_admin(principal)
+
+
+class TestPmmServerPrincipal:
+    """Cover ``EXTENSIONS_PMM_SERVER_TOKEN``'s principal, confined to its routes."""
+
+    @pytest.fixture(autouse=True)
+    def tokens(self, mocker: MockerFixture) -> None:
+        """Configure distinct internal and PMM Server tokens.
+
+        :param mocker: The settings patcher.
+        """
+        mocker.patch.object(
+            settings, "EXTENSIONS_INTERNAL_TOKEN", SecretStr(SERVICE_TOKEN)
+        )
+        mocker.patch.object(
+            settings, "EXTENSIONS_PMM_SERVER_TOKEN", SecretStr(PMM_SERVER_TOKEN)
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_token_resolves_to_the_principal(self, casdoor_mock):
+        """Resolve PMM Server's token without contacting the auth provider."""
+        user = await authenticate_bearer_token(PMM_SERVER_TOKEN)
+
+        assert user.id == PMM_SERVER_PRINCIPAL_ID
+        assert user.username == "pmm-server"
+        assert user.role is UserRole.VIEWER
+        assert user.is_admin is False
+        assert user.access_token == PMM_SERVER_TOKEN
+        assert _logged_identity() == "pmm-server"
+        casdoor_mock.introspect_token.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_empty_token_matches_nothing(
+        self, casdoor_mock, valid_username, mocker
+    ):
+        """Fall through to the provider when the configured token is empty."""
+        mocker.patch.object(settings, "EXTENSIONS_PMM_SERVER_TOKEN", SecretStr(""))
+
+        user = await authenticate_bearer_token("")
+
+        assert user.username == valid_username
+
+    @pytest.mark.parametrize(
+        ("method", "endpoint"),
+        [("GET", get_config), ("POST", trigger_probe)],
+        ids=["read", "write"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_registered_route_admits_it(self, method, endpoint):
+        """Resolve the principal on a route registered for it, read or write.
+
+        :param method: The request method.
+        :param endpoint: The matched route's handler.
+        """
+        request = make_request(
+            method, authorization=f"Bearer {PMM_SERVER_TOKEN}", endpoint=endpoint
+        )
+
+        user = await get_current_user(request, PMM_SERVER_TOKEN)
+
+        assert user.id == PMM_SERVER_PRINCIPAL_ID
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [None, execute_task_name, get_estate_host],
+        ids=["unmatched", "tasks-write", "unregistered-read"],
+    )
+    @pytest.mark.asyncio
+    async def test_every_other_route_refuses_it(self, endpoint):
+        """Refuse the principal off its routes, on every resolution in a request.
+
+        The second call is served from the per-request cache, which must not
+        skip the route check the first call made.
+
+        :param endpoint: The matched route's handler, if any.
+        """
+        request = make_request(
+            "GET", authorization=f"Bearer {PMM_SERVER_TOKEN}", endpoint=endpoint
+        )
+
+        for _ in range(REPEATED_ATTEMPTS):
+            with pytest.raises(HTTPForbiddenException):
+                await get_current_user(request, PMM_SERVER_TOKEN)
+
+    @pytest.mark.asyncio
+    async def test_the_gate_admits_it_on_a_registered_write(self):
+        """Pass the role gate on a write registered for it, despite ``VIEWER``."""
+        request = make_request(
+            "POST", authorization=f"Bearer {PMM_SERVER_TOKEN}", endpoint=trigger_probe
+        )
+
+        assert await require_minimum_role_for_unsafe_methods(request) is None
+
+    @pytest.mark.parametrize(
+        ("method", "endpoint"),
+        [("GET", get_config), ("POST", trigger_probe)],
+        ids=["read", "write"],
+    )
+    @pytest.mark.asyncio
+    async def test_the_internal_token_is_told_what_to_send_instead(
+        self, method, endpoint
+    ):
+        """Refuse the internal token on PMM Server's routes with a detail naming the fix.
+
+        The second call is served from the per-request cache, which must not
+        skip the refusal the first call made.
+
+        :param method: The request method.
+        :param endpoint: The matched route's handler.
+        """
+        request = make_request(
+            method, authorization=f"Bearer {SERVICE_TOKEN}", endpoint=endpoint
+        )
+
+        for _ in range(REPEATED_ATTEMPTS):
+            with pytest.raises(HTTPForbiddenException) as refused:
+                await get_current_user(request, SERVICE_TOKEN)
+            assert refused.value.detail == PMM_SERVER_ROUTE_REFUSAL_DETAIL
+            assert "EXTENSIONS_PMM_SERVER_TOKEN" in refused.value.detail
+
+    @pytest.mark.asyncio
+    async def test_the_internal_token_elsewhere_gets_the_plain_refusal(self):
+        """Keep the generic 403 for the internal token on a route PMM Server cannot use."""
+        request = make_request(
+            "POST", authorization=f"Bearer {SERVICE_TOKEN}", endpoint=alerts_api_restore
+        )
+
+        with pytest.raises(HTTPForbiddenException) as refused:
+            await require_minimum_role_for_unsafe_methods(request)
+
+        assert refused.value.detail != PMM_SERVER_ROUTE_REFUSAL_DETAIL
+
+    @pytest.mark.asyncio
+    async def test_the_identity_check_admits_only_the_principal(self, casdoor_mock):
+        """Admit PMM Server's principal and refuse the internal one and an admin."""
+        pmm_server = await authenticate_bearer_token(PMM_SERVER_TOKEN)
+        internal = await authenticate_bearer_token(SERVICE_TOKEN)
+        admin = await authenticate_bearer_token("valid_admin_token")
+        admin.role = UserRole.ADMIN
+
+        assert await get_current_pmm_server(pmm_server) is pmm_server
+        for refused in (internal, admin):
+            with pytest.raises(HTTPForbiddenException):
+                await get_current_pmm_server(refused)
+
+    @pytest.mark.asyncio
+    async def test_it_gains_nothing_beyond_its_routes(self):
+        """Refuse the principal on every ``is_admin`` check."""
+        principal = await authenticate_bearer_token(PMM_SERVER_TOKEN)
+
         with pytest.raises(HTTPForbiddenException):
             await get_current_admin(principal)
 

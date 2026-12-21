@@ -86,7 +86,7 @@ Optional **Presidio anonymization** may mask log content when `anonymize_mask` i
 
 | Store | Access |
 |-------|--------|
-| **Tasks PostgreSQL** (`taskhistory`, `taskhistory_log`) | Any **authenticated** OAuth user can read task history and logs by ID. A separate `EXTENSIONS_INTERNAL_TOKEN` service principal (synthetic non-admin user `extensions-service`, id `00000000-0000-4000-8000-000000000000`) can authenticate for service-to-service calls and has the same read scope as a regular authenticated user. General list/retrieve APIs do **not** filter by `executed_by`. |
+| **Tasks PostgreSQL** (`taskhistory`, `taskhistory_log`) | Any **authenticated** OAuth user can read task history and logs by ID. A separate `EXTENSIONS_INTERNAL_TOKEN` service principal (synthetic non-admin user `extensions-service`, id `00000000-0000-4000-8000-000000000000`) can authenticate for service-to-service calls and has the same read scope as a regular authenticated user. PMM Server's `EXTENSIONS_PMM_SERVER_TOKEN` principal (`pmm-server`, id `00000000-0000-4000-8000-000000000001`) is accepted only on the Operations for MongoDB routes PMM Server calls and the inventory-sync trigger, and is refused on these APIs. General list/retrieve APIs do **not** filter by `executed_by`. |
 | **PMM** | Users with PMM annotation access for the environment. |
 | **Infrastructure logs** | Platform operators with access to the deployment log pipeline. |
 | **Snippet approval** | **Admin** users only. Single approve: `PUT /api/apps/snippets/snippet/approval?snippet_filename=...`. Bulk approve: `PATCH /api/apps/snippets/approvals`. Both gated via the `ApiAdminUser` dependency. |

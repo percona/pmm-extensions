@@ -25,7 +25,10 @@ from pydantic import SecretStr, ValidationError
 from pytest_mock import MockerFixture
 from starlette.routing import Match
 
-from app.api.deps import require_minimum_role_for_unsafe_methods
+from app.api.deps import (
+    PMM_SERVER_ROUTE_REFUSAL_DETAIL,
+    require_minimum_role_for_unsafe_methods,
+)
 from app.core.config import settings
 from app.extensions.api.router import api_router, apps_router, build_apps_router
 from app.extensions.apps.framework.registry import build_app_registry
@@ -41,6 +44,10 @@ from app.extensions.main import extensions_app
 from tests.app.extensions.conftest import REDUCED_ACTIVATION
 
 BEARER_HEADERS = {"Authorization": "Bearer valid_token"}
+
+#: The tokens the router tests configure for the two synthetic principals.
+INTERNAL_SECRET = "supersecret"
+PMM_SERVER_SECRET = "pmm-server-secret"
 
 
 class TestApiRouterComposition:
@@ -811,16 +818,17 @@ class TestApiRoleGate:
         )
         assert response.status_code == status.HTTP_200_OK
 
-    def test_service_principal_mutation_is_accepted(
+    def test_pmm_server_mutation_is_accepted(
         self, bearer_client: TestClient, mocker: MockerFixture
     ) -> None:
-        """Schedule an inventory sync as the ``EXTENSIONS_INTERNAL_TOKEN`` principal.
+        """Schedule an inventory sync as PMM Server's principal.
 
-        The scheduled sync authenticates with this token, so the concrete 202 is
-        the assertion — "not 403" would also pass on a 401 or a 500.
+        pmm-managed starts this sync after an install, so the concrete 202 is the
+        assertion: "not 403" would also pass on a 401 or a 500.
         """
-        secret = "supersecret"
-        mocker.patch.object(settings, "EXTENSIONS_INTERNAL_TOKEN", SecretStr(secret))
+        mocker.patch.object(
+            settings, "EXTENSIONS_PMM_SERVER_TOKEN", SecretStr(PMM_SERVER_SECRET)
+        )
         mocker.patch(
             "app.extensions.apps.inventory.api_routes.run_inventory_sync",
             new=mocker.AsyncMock(),
@@ -829,10 +837,55 @@ class TestApiRoleGate:
         response = bearer_client.post(
             "/api/apps/inventory/sync/",
             json={},
-            headers={"Authorization": f"Bearer {secret}"},
+            headers={"Authorization": f"Bearer {PMM_SERVER_SECRET}"},
         )
 
         assert response.status_code == status.HTTP_202_ACCEPTED
+
+    def test_the_internal_token_on_pmm_servers_route_names_the_fix(
+        self, bearer_client: TestClient, mocker: MockerFixture
+    ) -> None:
+        """Refuse a PMM Server still sending ``EXTENSIONS_INTERNAL_TOKEN``, saying why."""
+        mocker.patch.object(
+            settings, "EXTENSIONS_INTERNAL_TOKEN", SecretStr(INTERNAL_SECRET)
+        )
+
+        response = bearer_client.post(
+            "/api/apps/inventory/sync/",
+            json={},
+            headers={"Authorization": f"Bearer {INTERNAL_SECRET}"},
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert response.json()["detail"] == PMM_SERVER_ROUTE_REFUSAL_DETAIL
+
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("GET", "/api/apps/checksums/schema"),
+            ("GET", "/api/extensions/task-history/"),
+        ],
+        ids=["read", "task-history"],
+    )
+    def test_pmm_server_is_refused_off_its_routes(
+        self,
+        bearer_client: TestClient,
+        mocker: MockerFixture,
+        method: str,
+        path: str,
+    ) -> None:
+        """Refuse PMM Server's principal on routes pmm-managed never calls, reads included."""
+        mocker.patch.object(
+            settings, "EXTENSIONS_PMM_SERVER_TOKEN", SecretStr(PMM_SERVER_SECRET)
+        )
+
+        response = bearer_client.request(
+            method,
+            path,
+            headers={"Authorization": f"Bearer {PMM_SERVER_SECRET}"},
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
 
     @pytest.mark.parametrize(
         ("method", "path", "body"),
@@ -855,11 +908,15 @@ class TestApiRoleGate:
         403 rather than 404 on the deletion shows the gate refused before the
         route looked the host up.
         """
-        secret = "supersecret"
-        mocker.patch.object(settings, "EXTENSIONS_INTERNAL_TOKEN", SecretStr(secret))
+        mocker.patch.object(
+            settings, "EXTENSIONS_INTERNAL_TOKEN", SecretStr(INTERNAL_SECRET)
+        )
 
         response = bearer_client.request(
-            method, path, json=body, headers={"Authorization": f"Bearer {secret}"}
+            method,
+            path,
+            json=body,
+            headers={"Authorization": f"Bearer {INTERNAL_SECRET}"},
         )
 
         assert response.status_code == status.HTTP_403_FORBIDDEN

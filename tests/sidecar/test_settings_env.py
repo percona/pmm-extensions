@@ -963,10 +963,10 @@ class TestBlankNamesWhoseGuardMightNeverFire:
     """Clear a canonical name inherited blank while its ``EXTENSIONS_*`` guard is idle.
 
     ``export_canonical`` only clears a blank when it actually runs, and four
-    guards skip calling it whenever their raw input is absent. Two more names,
-    ``EXTENSIONS_INTERNAL_TOKEN`` and ``BASE_URL``, have no guard at all and are
-    never touched by the script. Every canonical name the script manages must
-    clear blanks unconditionally so a mounted secret file is never shadowed.
+    guards skip calling it whenever their raw input is absent. The two derived
+    tokens and ``BASE_URL`` have no guard at all and are never touched by the
+    script. Every canonical name the script manages must clear blanks
+    unconditionally so a mounted secret file is never shadowed.
     """
 
     ALL_BLANK_CLEARED_NAMES: tuple[str, ...] = (
@@ -981,6 +981,7 @@ class TestBlankNamesWhoseGuardMightNeverFire:
         "TASKS__NOMAD__ENDPOINT",
         "TASKS__NOMAD__API_KEY",
         "EXTENSIONS_INTERNAL_TOKEN",
+        "EXTENSIONS_PMM_SERVER_TOKEN",
         "BASE_URL",
     )
 
@@ -1054,31 +1055,30 @@ class TestBlankNamesWhoseGuardMightNeverFire:
             == "from-file"
         )
 
+    @pytest.mark.parametrize(
+        "token_name", ["EXTENSIONS_INTERNAL_TOKEN", "EXTENSIONS_PMM_SERVER_TOKEN"]
+    )
     @pytest.mark.usefixtures("embedded_profile_cwd")
-    def test_a_mounted_internal_token_resolves_even_with_its_guard_inactive(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_a_mounted_token_resolves_even_with_its_guard_inactive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token_name: str
     ):
-        """Assert the file resolves though nothing derives ``EXTENSIONS_INTERNAL_TOKEN``.
+        """Assert the file resolves though nothing derives the token in the script.
 
-        Unlike the URL-typed names, an uncleared blank here would not crash:
-        ``derive_internal_token`` treats an empty ``SecretStr`` the same as an
-        unset one and silently overwrites it with a value derived from
+        Unlike the URL-typed names, an uncleared blank here would not crash: the
+        settings validator deriving the token treats an empty ``SecretStr`` the
+        same as an unset one and silently overwrites it with a value derived from
         ``SECRET_KEY``, discarding the mounted token instead. A shell-level
         "absent from the environment" assertion can't tell that apart from
         this -- the derived fallback also leaves the name unexported.
         """
-        secrets_dir = write_secrets(tmp_path, EXTENSIONS_INTERNAL_TOKEN="from-file")
+        secrets_dir = write_secrets(tmp_path, **{token_name: "from-file"})
         environment = exported(
-            source_helper(
-                SECRET_KEY="k", SECRETS_DIR=secrets_dir, EXTENSIONS_INTERNAL_TOKEN=""
-            )
+            source_helper(SECRET_KEY="k", SECRETS_DIR=secrets_dir, **{token_name: ""})
         )
         apply_environment(monkeypatch, environment)
 
         assert (
-            Settings(
-                _secrets_dir=secrets_dir
-            ).EXTENSIONS_INTERNAL_TOKEN.get_secret_value()
+            getattr(Settings(_secrets_dir=secrets_dir), token_name).get_secret_value()
             == "from-file"
         )
 

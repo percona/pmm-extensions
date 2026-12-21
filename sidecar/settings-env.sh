@@ -69,7 +69,8 @@ export_canonical() {
 # Settings.SECRET_KEY defaults to secrets.token_urlsafe(32) evaluated at
 # class-definition time, so without an explicit value each supervisord child
 # resolves a different key -- breaking session-cookie and CSRF validation across
-# processes, and giving each process a different HMAC-derived EXTENSIONS_INTERNAL_TOKEN.
+# processes, and giving each process a different HMAC-derived EXTENSIONS_INTERNAL_TOKEN
+# and EXTENSIONS_PMM_SERVER_TOKEN.
 # The one name whose file must hold a value rather than merely exist: the
 # settings classes refuse an empty key outright, so admitting one here would
 # replace this gate's single actionable line with five crashing children.
@@ -163,7 +164,7 @@ export_canonical INVENTORY__DATABASE__PORT "$EXTENSIONS_DB_PORT"
 export_canonical TASKS__DATABASE__PORT "$EXTENSIONS_DB_PORT"
 
 # The four guards below skip calling export_canonical -- and so skip its blank
-# clear -- whenever their raw input is absent; EXTENSIONS_INTERNAL_TOKEN, BASE_URL and
+# clear -- whenever their raw input is absent; the two derived tokens, BASE_URL and
 # CELERY__BEAT_DBURI have no guard and no export_canonical call at all. A blank
 # inherited value on any of these still outranks the file or default below it,
 # and for the URL-typed ones an inherited blank fails settings validation
@@ -174,7 +175,7 @@ blank_cleared_names=(
     AUTH__PROVIDER__GRAFANA__SERVICE_ACCOUNT_TOKEN PMM__API_KEY
     PMM__ENDPOINT AUTH__PROVIDER__GRAFANA__ENDPOINT
     TASKS__NOMAD__ENDPOINT TASKS__NOMAD__API_KEY
-    EXTENSIONS_INTERNAL_TOKEN BASE_URL
+    EXTENSIONS_INTERNAL_TOKEN EXTENSIONS_PMM_SERVER_TOKEN BASE_URL
     CELERY__BEAT_DBURI
 )
 for name in "${blank_cleared_names[@]}"; do

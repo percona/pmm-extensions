@@ -92,7 +92,7 @@ A file can supply these names:
 | `AUTH__PROVIDER__GRAFANA__SERVICE_ACCOUNT_TOKEN`, `PMM__API_KEY` | Either one stops the sidecar from requesting a token. The value is also exported to each of the three token settings that has no value. |
 | `TASKS__NOMAD__API_KEY` | Sets Nomad's key only. It does not stop the token request. |
 | `PMM__ENDPOINT`, `AUTH__PROVIDER__GRAFANA__ENDPOINT`, `TASKS__NOMAD__ENDPOINT` | A file replaces the derived value. |
-| `EXTENSIONS_INTERNAL_TOKEN`, `BASE_URL`, `CELERY__BEAT_DBURI` | Read as they are. |
+| `EXTENSIONS_INTERNAL_TOKEN`, `EXTENSIONS_PMM_SERVER_TOKEN`, `BASE_URL`, `CELERY__BEAT_DBURI` | Read as they are. |
 
 A file cannot supply `CELERY__BROKER_URL` or `CELERY__RESULT_BACKEND`: the entrypoint sets both at each start. A file cannot supply an `EXTENSIONS_*` deployment input either, because those are inputs to a script and not settings.
 
@@ -110,7 +110,8 @@ A file cannot supply `CELERY__BROKER_URL` or `CELERY__RESULT_BACKEND`: the entry
 | `EXTENSIONS_GRAFANA_TOKEN` | No | Requested from Grafana at startup | `AUTH__PROVIDER__GRAFANA__SERVICE_ACCOUNT_TOKEN`, `PMM__API_KEY`, `TASKS__NOMAD__API_KEY` |
 | `EXTENSIONS_PMM_ENDPOINT` | No | `https://pmm-server:8443` | `PMM__ENDPOINT`, and `AUTH__PROVIDER__GRAFANA__ENDPOINT` with `/graph` added |
 | `EXTENSIONS_NOMAD_ENDPOINT` | No | `https://pmm-server:8443/nomad` | `TASKS__NOMAD__ENDPOINT` |
-| `EXTENSIONS_INTERNAL_TOKEN` | No | Derived from `SECRET_KEY` | Itself. It authenticates calls between the services. |
+| `EXTENSIONS_INTERNAL_TOKEN` | No | Derived from `SECRET_KEY` | Itself. It authenticates calls between the services. PMM Server is refused with it. |
+| `EXTENSIONS_PMM_SERVER_TOKEN` | No | Derived from `SECRET_KEY` | Itself. PMM Server sends it as `PMM_EXTENSIONS_TOKEN`. It is accepted only on the routes PMM Server calls, and must differ from `EXTENSIONS_INTERNAL_TOKEN`. |
 | `BASE_URL` | When tasks download scripts | None | Itself. The sidecar's address as a task host reaches it, with the `/extensions` prefix. |
 
 `SECRET_KEY` must be the same in every process and must not change between restarts. It signs sessions.
