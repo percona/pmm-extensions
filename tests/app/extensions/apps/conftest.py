@@ -232,3 +232,28 @@ def unauthenticated_contract_client(
         yield TestClient(app, raise_server_exceptions=False)
     finally:
         app.dependency_overrides.clear()
+
+
+def history_page(*history_ids: int) -> dict[str, list[dict[str, int]] | int]:
+    """Build the Tasks API's page of task histories holding ``history_ids``.
+
+    :param history_ids: The ids of the histories on the page.
+    :return: The page, as ``GET /{task}/history/`` answers it.
+    """
+    return {
+        "items": [{"id": history_id} for history_id in history_ids],
+        "total": len(history_ids),
+        "offset": 0,
+        "limit": 50,
+    }
+
+
+def history_lookup_api(*history_ids: int) -> AsyncMock:
+    """Build a Tasks API client whose ``GET`` answers a page of ``history_ids``.
+
+    :param history_ids: The ids of the histories the lookup finds.
+    :return: The stand-in client.
+    """
+    client = AsyncMock()
+    client.get.return_value = history_page(*history_ids)
+    return client
