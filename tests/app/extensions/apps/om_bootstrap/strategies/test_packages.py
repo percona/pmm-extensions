@@ -991,6 +991,39 @@ class TestBuildStep:
         assert not (tmp_path / "calls.log").exists()
 
     @pytest.mark.parametrize(
+        "make",
+        [
+            lambda path: path.write_text(""),
+            lambda path: path.symlink_to(path.with_name("gone")),
+        ],
+        ids=["file", "dangling-link"],
+    )
+    def test_does_not_start_the_install_when_the_data_path_is_not_a_directory(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        make: Callable[[Path], int | None],
+    ) -> None:
+        """Fail a first attempt, before writing ``install-started``, on anything but a directory at the data path."""
+        _scratch_host(tmp_path, monkeypatch)
+        record = tmp_path / "record"
+        record.mkdir()
+        (record / "planned").write_text("")
+        data = tmp_path / "data"
+        make(data)
+        monkeypatch.setattr(packages, "APT_DOWNLOAD_PATH", str(tmp_path / "debs"))
+        bin_dir = _recording_bin(tmp_path, ["apt-get"], real=("mkdir", "ls"))
+        spec = _spec(OperatingSystem.UBUNTU).model_copy(update={"data_path": str(data)})
+        action = PackagesInstallStrategy().build_step("install_package", "node00", spec)
+
+        result = _run_step(action, tmp_path, bin_dir)
+
+        assert result.returncode == 1, result.stderr
+        assert f"install_package: {data} is not a directory" in result.stderr
+        assert not (record / "install-started").exists()
+        assert not (tmp_path / "calls.log").exists()
+
+    @pytest.mark.parametrize(
         "host",
         ["color=1 quiet=", "color= quiet=1"],
         ids=["color-always", "debuglevel-0"],
@@ -2691,6 +2724,28 @@ class TestPreCheckCommand:
 
         assert result.returncode == 1
         assert f"pre_check: {paths[1]} could not be listed" in result.stderr
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda path: path.write_text(""),
+            lambda path: path.symlink_to(path.with_name("gone")),
+        ],
+        ids=["file", "dangling-link"],
+    )
+    def test_fails_when_the_data_path_is_not_a_directory(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path],
+        make: Callable[[Path], int | None],
+    ) -> None:
+        """Fail on anything but a directory at the data path, which ``configure_mongod`` could not create."""
+        make(paths[1])
+
+        result = self._run(tmp_path)
+
+        assert result.returncode == 1, result.stderr
+        assert f"pre_check: {paths[1]} is not a directory" in result.stderr
 
     def test_fails_without_enough_disk_space(
         self,
