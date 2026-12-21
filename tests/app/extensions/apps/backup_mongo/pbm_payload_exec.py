@@ -24,6 +24,7 @@ the ``FakePopen`` stub and the exec-and-cleanup steps that were duplicated acros
 payload normalization tests.
 """
 
+import json
 import os
 import pathlib
 import subprocess
@@ -147,6 +148,18 @@ def run_payload(path: pathlib.Path) -> dict[str, object]:
     return namespace
 
 
+def _stored_value(
+    key: str, live_config: dict[str, Any] | str, stored_keys: dict[str, Any] | None
+) -> Any:
+    """Answer ``pbm config --key``: ``stored_keys`` first, then ``live_config``."""
+    if stored_keys is not None and key in stored_keys:
+        return stored_keys[key]
+    node: Any = live_config if isinstance(live_config, dict) else {}
+    for part in key.split("."):
+        node = node.get(part) if isinstance(node, dict) else None
+    return "" if node is None else node
+
+
 def fake_pbm_config_read(
     live_config: dict[str, Any] | str | None = None,
     *,
@@ -155,8 +168,9 @@ def fake_pbm_config_read(
     reads: list[list[str]] | None = None,
     fallback: Callable[..., subprocess.CompletedProcess] | None = None,
     error: Exception | None = None,
+    stored_keys: dict[str, Any] | None = None,
 ) -> Callable[..., subprocess.CompletedProcess]:
-    """Return a ``subprocess.run`` stub answering the live ``pbm config`` read.
+    """Return a ``subprocess.run`` stub answering the live ``pbm config`` reads.
 
     The config-apply region reads the cluster's live config with ``pbm config``
     (through ``subprocess.run``) before it writes the task config, to carry the
@@ -171,6 +185,9 @@ def fake_pbm_config_read(
     :param fallback: The stub for any other command; such a call fails the test
         when ``None``.
     :param error: An exception the read raises instead of returning.
+    :param stored_keys: What ``pbm config --key K --out json`` answers per key, as
+        stored (without PBM's filled-in defaults). A key missing here is looked up in
+        ``live_config``, so by default every printed value counts as stored.
     :return: The ``subprocess.run`` replacement.
     """
     if live_config is None:
@@ -180,6 +197,16 @@ def fake_pbm_config_read(
     )
 
     def _run(cmd: list[str], *args: object, **kwargs: object) -> Any:
+        if list(cmd[:3]) == ["pbm", "config", "--key"]:
+            if reads is not None:
+                reads.append(list(cmd))
+            value = json.dumps(
+                {
+                    "key": cmd[3],
+                    "value": _stored_value(cmd[3], live_config, stored_keys),
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=value, stderr="")
         if list(cmd) == ["pbm", "config"]:
             if reads is not None:
                 reads.append(list(cmd))

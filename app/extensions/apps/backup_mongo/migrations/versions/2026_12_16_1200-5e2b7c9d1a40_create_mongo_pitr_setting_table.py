@@ -56,7 +56,19 @@ def upgrade() -> None:
             sa.Column("enabled", sa.Boolean(), nullable=False),
             sa.Column("oplog_span_min", sa.Integer(), nullable=True),
             sa.Column(
-                "compression", sqlmodel.sql.sqltypes.AutoString(), nullable=False
+                "compression",
+                sa.Enum(
+                    "GZIP",
+                    "SNAPPY",
+                    "LZ4",
+                    "S2",
+                    "PGZIP",
+                    "ZSTD",
+                    name="pitrcompression",
+                    native_enum=False,
+                    create_constraint=True,
+                ),
+                nullable=False,
             ),
             sa.Column("service_id", sa.Integer(), nullable=False),
             sa.Column("hostname", sqlmodel.sql.sqltypes.AutoString(), nullable=False),

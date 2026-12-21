@@ -1102,6 +1102,11 @@ export interface paths {
      *
      *     MongoDB services sharing one inventory ``cluster`` value share one scope; a
      *     service with no ``cluster`` value is its own scope.
+     *
+     *     :param session: The PMM Extensions database session.
+     *     :param inventory_api: The Inventory API client.
+     *     :param tasks_api: The Tasks API client.
+     *     :return: The scopes, sorted by label.
      */
     get: operations['backup_mongo_backup_mongo_pitr_scopes_api_apps_backup_mongo_pitr_scopes_get'];
     put?: never;
@@ -1122,6 +1127,12 @@ export interface paths {
     /**
      * Backup Mongo Pitr Service Scope
      * @description Return the cluster-level PITR setting shared by a MongoDB service.
+     *
+     *     :param service_id: The MongoDB inventory service id.
+     *     :param session: The PMM Extensions database session.
+     *     :param inventory_api: The Inventory API client.
+     *     :param tasks_api: The Tasks API client.
+     *     :return: The service's scope, its member services and its stored setting.
      */
     get: operations['backup_mongo_backup_mongo_pitr_service_scope_api_apps_backup_mongo_pitr_services__service_id__get'];
     /**
@@ -1131,7 +1142,15 @@ export interface paths {
      *     Stores the setting for every service sharing the scope, then runs a one-off
      *     ``pbm config --set pitr.*`` on ``hostname``. The response reports the apply's
      *     status; a setting PBM rejects, or whose apply cannot start, is reported as
-     *     ``failed`` and never as applied.
+     *     ``failed`` and never as applied. A save is refused with 409 while the
+     *     scope's previous apply may still be running.
+     *
+     *     :param service_id: The MongoDB inventory service id the setting is saved from.
+     *     :param body: The PITR setting.
+     *     :param session: The PMM Extensions database session.
+     *     :param inventory_api: The Inventory API client.
+     *     :param tasks_api: The Tasks API client.
+     *     :return: The service's scope with the saved setting and its apply status.
      */
     put: operations['backup_mongo_backup_mongo_pitr_save_api_apps_backup_mongo_pitr_services__service_id__put'];
     post?: never;
@@ -7117,7 +7136,7 @@ export interface components {
      *     A key the model does not declare is rejected with ``422`` rather than
      *     dropped, as on every task create and update body. A ``pitr_*`` key is
      *     rejected with a message pointing to the cluster-level PITR setting, since
-     *     PITR is no longer a per-task option (see :func:`_reject_task_pitr_fields`).
+     *     PITR is no longer a per-task option.
      */
     backup_mongo__BackupTaskWrite: {
       /**
@@ -7334,6 +7353,10 @@ export interface components {
      *     :param compression: The PITR chunk compression algorithm.
      *     :param credentials_path: Optional MongoDB URI credentials path on the host;
      *         defaults to ``$HOME/.mongodb_uri`` like the backup tasks.
+     *     :param scope_kind: The scope kind the client edited. When given with
+     *         ``scope_value``, the save is refused with 409 if the service now belongs to
+     *         another scope, so an editor left open never writes into the wrong cluster.
+     *     :param scope_value: The scope value the client edited.
      */
     backup_mongo__PitrSettingWrite: {
       /** @default s2 */
@@ -7346,6 +7369,9 @@ export interface components {
       hostname: string;
       /** Oplog Span Min */
       oplog_span_min?: number | null;
+      scope_kind?: components['schemas']['backup_mongo__PitrScopeKind'] | null;
+      /** Scope Value */
+      scope_value?: string | null;
     };
     /**
      * RestoreDerivedTaskSummary

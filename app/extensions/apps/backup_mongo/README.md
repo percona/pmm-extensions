@@ -18,18 +18,23 @@ MongoDB Backups app: enabled, oplog span in minutes, and compression.
 - **Saving applies it.** A save runs `pbm config --set pitr.*` on the chosen
   executor host straight away, through a per-cluster `mongodb-pitr-*` task. The tab
   shows whether the apply is running, applied, or failed. A setting PBM rejects is
-  shown as failed, never as applied. After the change the apply waits 20 seconds,
+  shown as failed, never as applied. After the change the apply waits 45 seconds,
   reads the config back, and fails if the cluster no longer holds the setting (for
   example because a backup starting at the same moment wrote back the old `pitr`
   section). If that happens, save again.
-- **One save at a time per cluster.** While a cluster's apply is still running, a
-  new save is refused with 409. Two saves racing on the same cluster cannot both
-  apply: the one that loses also gets 409.
+- **One save at a time per cluster.** While a cluster's apply is starting or
+  running, or its state cannot be confirmed, a new save is refused with 409. Two
+  saves racing on the same cluster cannot both apply: the one that loses also gets
+  409. A save also gets 409 if its service moved to another cluster after the page
+  loaded.
 - **Backups never change PITR.** Before each backup, PMM Extensions applies the
   task's storage and backup options with `pbm config --file`. It first reads the
   cluster's current `pitr` section and writes it back unchanged, so no backup run
   turns PITR on or off. If that read fails, the run fails before it writes any
   config. This also covers task groups created before PITR moved to the cluster.
+  A PITR compression the cluster inherits from its backup compression stays
+  inherited: the run checks the stored value with `pbm config --key` and does not
+  write PBM's filled-in default back.
 - **Unmanaged clusters are left alone.** Until you save a setting for a cluster,
   PMM Extensions never enables or disables PITR on it.
 - **API.** `GET /api/apps/backup_mongo/pitr/scopes` lists every cluster with its

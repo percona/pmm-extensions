@@ -46,6 +46,21 @@ class PitrScopeKind(EnumFieldMixin, StrEnum):
     SERVICE = "service"
 
 
+class PitrCompression(EnumFieldMixin, StrEnum):
+    """Represent the PITR chunk compression algorithms PBM accepts.
+
+    Mirrors the backup form's ``CompressionAlgorithm``, kept here so this module
+    stays self-contained.
+    """
+
+    GZIP = "gzip"
+    SNAPPY = "snappy"
+    LZ4 = "lz4"
+    S2 = "s2"
+    PGZIP = "pgzip"
+    ZSTD = "zstd"
+
+
 class MongoPitrSetting(BaseSQLModel, table=True):
     """Persist the cluster-level PBM point-in-time recovery setting of one scope.
 
@@ -85,7 +100,12 @@ class MongoPitrSetting(BaseSQLModel, table=True):
     scope_value: str = SQLField(nullable=False)
     enabled: bool = SQLField(nullable=False)
     oplog_span_min: int | None = None
-    compression: str = SQLField(nullable=False)
+    compression: PitrCompression = SQLField(
+        sa_column=Column(
+            EnumField(PitrCompression, native_enum=False, create_constraint=True),
+            nullable=False,
+        ),
+    )
     service_id: int = SQLField(nullable=False)
     hostname: str = SQLField(nullable=False)
     credentials_path: str | None = None

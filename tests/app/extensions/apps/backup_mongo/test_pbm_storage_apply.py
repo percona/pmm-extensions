@@ -518,13 +518,33 @@ class TestLivePitrCarriedThrough:
             },
         )
 
-        assert reads == [["pbm", "config"]]
+        assert reads[0] == ["pbm", "config"]
         assert captured == [["pbm", "config", "--file", f"{tmp_path}/script_config"]]
         written = yaml.safe_load((tmp_path / "script_config").read_text())
         assert written == {
             "storage": {"type": "s3", "s3": {"bucket": "backups"}},
             "pitr": _LIVE_PITR,
         }
+
+    def test_never_pins_an_inherited_pitr_compression(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        """Drop the compression ``pbm config`` filled in from the backup options."""
+        captured, reads = self._apply(
+            monkeypatch,
+            tmp_path,
+            {"storage": {"type": "s3", "s3": {"bucket": "backups"}}},
+            live_config={
+                "pitr": {"enabled": True, "compression": "gzip"},
+                "backup": {"compression": "gzip"},
+            },
+            stored_keys={"pitr.compression": ""},
+        )
+
+        assert ["pbm", "config", "--key", "pitr.compression", "--out", "json"] in reads
+        assert captured == [["pbm", "config", "--file", f"{tmp_path}/script_config"]]
+        written = yaml.safe_load((tmp_path / "script_config").read_text())
+        assert written["pitr"] == {"enabled": True}
 
     def test_takes_only_pitr_from_the_live_read(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
@@ -585,14 +605,26 @@ class TestLivePitrCarriedThrough:
         assert written == {"storage": {"type": "s3"}}
 
     @pytest.mark.parametrize(
-        "read",
+        ("read", "exit_code", "message"),
         [
-            {"live_config": "", "returncode": 2, "stderr": "connection refused"},
-            {"live_config": "storage: [unclosed"},
-            {"live_config": "- just\n- a list\n"},
-            {"live_config": {"pitr": "on"}},
-            {"error": OSError("No such file or directory: 'pbm'")},
-            {"error": subprocess.TimeoutExpired(["pbm", "config"], 60)},
+            (
+                {"live_config": "", "returncode": 2, "stderr": "connection refused"},
+                2,
+                "Failed to read the current PBM config",
+            ),
+            ({"live_config": "storage: [unclosed"}, 1, "Failed to parse"),
+            ({"live_config": "- just\n- a list\n"}, 1, "is not a mapping"),
+            ({"live_config": {"pitr": "on"}}, 1, "malformed pitr section"),
+            (
+                {"error": OSError("No such file or directory: 'pbm'")},
+                1,
+                "Failed to read the current PBM config",
+            ),
+            (
+                {"error": subprocess.TimeoutExpired(["pbm", "config"], 60)},
+                1,
+                "Timed out reading the current PBM config",
+            ),
         ],
         ids=[
             "read-fails",
@@ -607,9 +639,12 @@ class TestLivePitrCarriedThrough:
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: pathlib.Path,
+        capsys: pytest.CaptureFixture[str],
         read: dict[str, Any],
+        exit_code: int,
+        message: str,
     ) -> None:
-        """Exit non-zero before writing or applying anything when the read fails."""
+        """Exit non-zero, saying why, before writing or applying anything."""
         monkeypatch.setenv("NOMAD_TASK_DIR", str(tmp_path))
         captured: list[list[str]] = []
         monkeypatch.setattr(
@@ -624,7 +659,8 @@ class TestLivePitrCarriedThrough:
                 {"storage": {"type": "s3"}, "pitr": {"enabled": False}}
             )
 
-        assert exc.value.code != 0
+        assert exc.value.code == exit_code
+        assert message in capsys.readouterr().err
         assert captured == []
         assert not (tmp_path / "script_config").exists()
 

@@ -145,9 +145,12 @@ def _pitr_set_args(pitr: dict) -> list[str]:
 
 
 #: Wait before re-reading the config, so a backup run that read the live ``pitr``
-#: section before this apply and writes its config file just after it (PBM checks
-#: the storage first) is caught by the verification below.
-_VERIFY_DELAY_SECONDS = 20
+#: section just before this apply and writes its config file just after it is
+#: caught by the verification below. ``pbm config --file`` stores the file as soon
+#: as it has connected and read the current config (its storage resync runs after
+#: the write), so the gap is bounded by PBM's connection time; 45 s exceeds the
+#: MongoDB driver's 30 s server-selection timeout.
+_VERIFY_DELAY_SECONDS = 45
 _PBM_CONFIG_READ_TIMEOUT_SECONDS = 60
 
 

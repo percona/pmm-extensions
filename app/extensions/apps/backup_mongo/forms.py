@@ -889,7 +889,7 @@ class BackupTaskWrite(
     A key the model does not declare is rejected with ``422`` rather than
     dropped, as on every task create and update body. A ``pitr_*`` key is
     rejected with a message pointing to the cluster-level PITR setting, since
-    PITR is no longer a per-task option (see :func:`_reject_task_pitr_fields`).
+    PITR is no longer a per-task option.
     """
 
     model_config = ConfigDict(extra="forbid")

@@ -80,6 +80,11 @@ async def backup_mongo_pitr_scopes(
 
     MongoDB services sharing one inventory ``cluster`` value share one scope; a
     service with no ``cluster`` value is its own scope.
+
+    :param session: The PMM Extensions database session.
+    :param inventory_api: The Inventory API client.
+    :param tasks_api: The Tasks API client.
+    :return: The scopes, sorted by label.
     """
     return await list_pitr_scopes(session, inventory_api, tasks_api)
 
@@ -91,7 +96,14 @@ async def backup_mongo_pitr_service_scope(
     inventory_api: InventoryAPI,
     tasks_api: TaskAPI,
 ) -> PitrScopeResponse:
-    """Return the cluster-level PITR setting shared by a MongoDB service."""
+    """Return the cluster-level PITR setting shared by a MongoDB service.
+
+    :param service_id: The MongoDB inventory service id.
+    :param session: The PMM Extensions database session.
+    :param inventory_api: The Inventory API client.
+    :param tasks_api: The Tasks API client.
+    :return: The service's scope, its member services and its stored setting.
+    """
     return await get_service_pitr_scope(service_id, session, inventory_api, tasks_api)
 
 
@@ -108,7 +120,15 @@ async def backup_mongo_pitr_save(
     Stores the setting for every service sharing the scope, then runs a one-off
     ``pbm config --set pitr.*`` on ``hostname``. The response reports the apply's
     status; a setting PBM rejects, or whose apply cannot start, is reported as
-    ``failed`` and never as applied.
+    ``failed`` and never as applied. A save is refused with 409 while the
+    scope's previous apply may still be running.
+
+    :param service_id: The MongoDB inventory service id the setting is saved from.
+    :param body: The PITR setting.
+    :param session: The PMM Extensions database session.
+    :param inventory_api: The Inventory API client.
+    :param tasks_api: The Tasks API client.
+    :return: The service's scope with the saved setting and its apply status.
     """
     return await save_service_pitr_setting(
         service_id, body, session, inventory_api, tasks_api

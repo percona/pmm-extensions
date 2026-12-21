@@ -18,9 +18,11 @@
 import pathlib
 import subprocess
 import time
+from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
 import yaml
 from fastapi import status
@@ -32,18 +34,25 @@ from app.core.exceptions import (
     HTTPConflictException,
     HTTPNotFoundException,
 )
+from app.core.utils.date_time import utc_now
 from app.extensions.apps.backup_mongo.forms import (
     BackupCreate,
     BackupTaskWrite,
     BackupType,
 )
-from app.extensions.apps.backup_mongo.models import MongoPitrSetting, PitrScopeKind
+from app.extensions.apps.backup_mongo.models import (
+    MongoPitrSetting,
+    PitrCompression,
+    PitrScopeKind,
+)
 from app.extensions.apps.backup_mongo.pitr import (
     _claim_revision,
     apply_task_name,
     build_pitr_apply_task,
+    get_service_pitr_scope,
     MongoPitrSettingManager,
     PITR_APPLY_TASK_TYPE,
+    PitrApplyStatus,
     PitrSettingWrite,
     save_service_pitr_setting,
     scope_for_service,
@@ -106,13 +115,26 @@ def _tasks_get(
     history: dict[int, dict[str, Any]] | None = None,
     *,
     existing_tasks: tuple[str, ...] = (),
+    runs: dict[str, list[dict[str, Any]]] | None = None,
+    history_error: Exception | None = None,
 ) -> AsyncMock:
-    """Return a tasks ``get`` mock serving apply-task and history lookups."""
+    """Return a tasks ``get`` mock serving apply-task and history lookups.
+
+    :param runs: The newest-first ``/{task}/history/`` items per task path.
+    :param history_error: What a ``/history/{id}`` read raises instead.
+    """
     history = history or {}
+    runs = {} if runs is None else runs
 
     async def _get(path: str, **_: Any) -> Any:
+        if path in runs:
+            return {"items": runs[path]}
+        if path.startswith("/history/") and history_error is not None:
+            raise history_error
         if path.startswith("/history/"):
             history_id = int(path.removeprefix("/history/"))
+            if history_id not in history:
+                raise HTTPNotFoundException(f"not found: {path}")
             return {"id": history_id, **history[history_id]}
         if path in {task_path(name) for name in existing_tasks}:
             return {"name": path.removeprefix("/")}
@@ -165,7 +187,7 @@ class TestScope:
             scope_value=_CLUSTER,
             enabled=True,
             oplog_span_min=15,
-            compression="zstd",
+            compression=PitrCompression.ZSTD,
             service_id=1,
             hostname="rs0-a-node",
             credentials_path="/creds/uri",
@@ -478,6 +500,182 @@ class TestConcurrentSaves:
         assert stored.apply_task_history_id is None
 
 
+class TestUnconfirmedApplies:
+    """A save never starts an apply while an earlier one may still be running."""
+
+    @staticmethod
+    def _apis(**tasks_get: Any) -> tuple[AsyncMock, AsyncMock]:
+        inventory_api = AsyncMock()
+        inventory_api.get = _inventory_get()
+        tasks_api = AsyncMock()
+        tasks_api.get = _tasks_get(**tasks_get)
+        return inventory_api, tasks_api
+
+    @staticmethod
+    async def _save(
+        session: Any,
+        inventory_api: AsyncMock,
+        tasks_api: AsyncMock,
+        service_id: int = 1,
+        **body: Any,
+    ) -> Any:
+        return await save_service_pitr_setting(
+            service_id,
+            PitrSettingWrite.model_validate({**_SAVE_BODY, **body}),
+            session,
+            inventory_api,
+            tasks_api,
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_run_blocks_the_next_save(self, session) -> None:
+        """Answer 409 while the previous run's state cannot be read."""
+        inventory_api, tasks_api = self._apis(
+            history_error=HTTPBadGatewayException("tasks unavailable")
+        )
+        tasks_api.post = AsyncMock(side_effect=[{}, {"id": 5}])
+        await self._save(session, inventory_api, tasks_api)
+        tasks_api.post.reset_mock()
+
+        with pytest.raises(HTTPConflictException, match="Could not confirm"):
+            await self._save(session, inventory_api, tasks_api, enabled=False)
+
+        tasks_api.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_pruned_run_does_not_block_the_next_save(self, session) -> None:
+        """Admit a save once the previous run is gone from the task history."""
+        inventory_api, tasks_api = self._apis()
+        tasks_api.post = AsyncMock(side_effect=[{}, {"id": 5}, {}, {"id": 6}])
+        await self._save(session, inventory_api, tasks_api)
+
+        scope = await self._save(session, inventory_api, tasks_api, enabled=False)
+
+        assert scope.setting is not None
+        assert scope.setting.apply_task_history_id == 6  # noqa: PLR2004
+
+    @pytest.mark.asyncio
+    async def test_a_refused_run_is_failed_and_releases_the_scope(
+        self, session
+    ) -> None:
+        """Report a 4xx from ``/execute`` as failed and admit the next save."""
+        inventory_api, tasks_api = self._apis(history={6: {"status": "running"}})
+        tasks_api.post = AsyncMock(
+            side_effect=[{}, HTTPConflictException("duplicate run"), {}, {"id": 6}]
+        )
+
+        first = await self._save(session, inventory_api, tasks_api)
+        second = await self._save(session, inventory_api, tasks_api, enabled=False)
+
+        assert first.setting is not None
+        assert first.setting.apply_status == PitrApplyStatus.FAILED
+        assert "could not be started" in (first.setting.apply_detail or "")
+        assert second.setting is not None
+        assert second.setting.apply_status == PitrApplyStatus.APPLYING
+
+    @pytest.mark.parametrize(
+        "error",
+        [OSError("connection reset"), aiohttp.ClientPayloadError("cut off")],
+        ids=["oserror", "client-error"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_lost_execute_answer_keeps_the_scope_starting(
+        self, session, error: Exception
+    ) -> None:
+        """Hold the scope, never reporting failure, when ``/execute`` may have run."""
+        inventory_api, tasks_api = self._apis()
+        tasks_api.post = AsyncMock(side_effect=[{}, error])
+
+        scope = await self._save(session, inventory_api, tasks_api)
+
+        assert scope.setting is not None
+        assert scope.setting.apply_status == PitrApplyStatus.APPLYING
+        assert scope.setting.apply_task_history_id is None
+        tasks_api.post.reset_mock()
+        with pytest.raises(HTTPConflictException, match="still running"):
+            await self._save(session, inventory_api, tasks_api, enabled=False)
+        tasks_api.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_lost_execute_answer_finds_the_run_in_the_history(
+        self, session
+    ) -> None:
+        """Report the run ``/execute`` accepted once it shows in the task history."""
+        name = apply_task_name(PitrScopeKind.CLUSTER, _CLUSTER)
+        runs: dict[str, list[dict[str, Any]]] = {}
+        inventory_api, tasks_api = self._apis(runs=runs)
+        tasks_api.post = AsyncMock(side_effect=[{}, OSError("connection reset")])
+        await self._save(session, inventory_api, tasks_api)
+        runs[task_path(name, "/history/")] = [
+            {"id": 9, "status": "success", "created_at": utc_now().isoformat()}
+        ]
+
+        scope = await get_service_pitr_scope(1, session, inventory_api, tasks_api)
+
+        assert scope.setting is not None
+        assert scope.setting.apply_status == PitrApplyStatus.APPLIED
+
+    @pytest.mark.asyncio
+    async def test_an_older_run_is_never_taken_for_the_lost_one(self, session) -> None:
+        """Ignore a run created before the save: it belongs to an earlier save."""
+        name = apply_task_name(PitrScopeKind.CLUSTER, _CLUSTER)
+        older = {
+            "id": 4,
+            "status": "success",
+            "created_at": (utc_now() - timedelta(hours=1)).isoformat(),
+        }
+        inventory_api, tasks_api = self._apis(
+            runs={task_path(name, "/history/"): [older]}
+        )
+        tasks_api.post = AsyncMock(side_effect=[{}, OSError("connection reset")])
+
+        scope = await self._save(session, inventory_api, tasks_api)
+
+        assert scope.setting is not None
+        assert scope.setting.apply_status == PitrApplyStatus.APPLYING
+
+    @pytest.mark.asyncio
+    async def test_refuses_a_save_for_a_scope_the_service_left(self, session) -> None:
+        """Answer 409, storing nothing, when the edited scope is no longer the service's."""
+        inventory_api, tasks_api = self._apis()
+        tasks_api.post = AsyncMock()
+
+        with pytest.raises(HTTPConflictException, match="different cluster"):
+            await self._save(
+                session,
+                inventory_api,
+                tasks_api,
+                scope_kind="cluster",
+                scope_value="old-cluster",
+            )
+
+        tasks_api.post.assert_not_called()
+        assert (
+            await MongoPitrSettingManager.first(session, scope_value=_CLUSTER) is None
+        )
+
+    @pytest.mark.asyncio
+    async def test_saves_when_the_edited_scope_still_matches(self, session) -> None:
+        """Accept the expected scope when it is still the service's."""
+        inventory_api, tasks_api = self._apis(history={5: {"status": "running"}})
+        tasks_api.post = AsyncMock(side_effect=[{}, {"id": 5}])
+
+        scope = await self._save(
+            session,
+            inventory_api,
+            tasks_api,
+            scope_kind="cluster",
+            scope_value=_CLUSTER,
+            compression="zstd",
+        )
+
+        assert scope.setting is not None
+        assert scope.setting.compression == "zstd"
+        stored = await MongoPitrSettingManager.first(session, scope_value=_CLUSTER)
+        assert stored is not None
+        assert stored.compression is PitrCompression.ZSTD
+
+
 class TestTaskPitrFieldsRemoved:
     """Cover the removal of the per-task PITR fields."""
 
@@ -487,6 +685,7 @@ class TestTaskPitrFieldsRemoved:
         names = {
             field["name"] for section in schema["forms"] for field in section["fields"]
         }
+        assert "storage_type" in names
         assert not any(name.startswith("pitr_") for name in names)
         assert all("PITR" not in section["title"] for section in schema["forms"])
 
@@ -600,11 +799,15 @@ class TestPitrPayload:
         *,
         returncode: int = 0,
         readback: Any = None,
+        captured: list[list[str]] | None = None,
     ) -> list[list[str]]:
         """Exec the payload and return every ``pbm config --set`` command.
 
-        :param readback: What the verification ``pbm config`` read prints; by
-            default the ``pitr`` section the payload was asked to apply.
+        :param readback: What the verification ``pbm config`` read prints: a mapping
+            (dumped as YAML) or raw stdout text, sent unchanged. By default the
+            ``pitr`` section the payload was asked to apply.
+        :param captured: Out-list each ``pbm`` command is appended to as it runs, so
+            a caller still sees them when the payload exits.
         """
         monkeypatch.setenv("HOME", str(tmp_path))
         (tmp_path / ".mongodb_uri").write_text("mongodb://localhost:27017/")
@@ -617,14 +820,14 @@ class TestPitrPayload:
             )
         if readback is None and isinstance(config, dict):
             readback = {"pitr": config.get("pitr")}
-        captured: list[list[str]] = []
+        if captured is None:
+            captured = []
+        stdout = readback if isinstance(readback, str) else yaml.safe_dump(readback)
         monkeypatch.setattr(time, "sleep", lambda _seconds: None)
 
         def _fake_run(cmd: list[str], *_: Any, **__: Any) -> Any:
             if list(cmd) == ["pbm", "config"]:
-                return subprocess.CompletedProcess(
-                    cmd, 0, stdout=yaml.safe_dump(readback), stderr=""
-                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
             captured.append(list(cmd))
             return subprocess.CompletedProcess(
                 cmd, returncode, stdout="", stderr="rejected"
@@ -703,22 +906,24 @@ class TestPitrPayload:
 
     @pytest.mark.parametrize(
         "readback",
-        ["", "storage: [unclosed", {"storage": {"type": "s3"}}],
-        ids=["empty", "bad-yaml", "no-pitr"],
+        ["", "storage: [unclosed", {"storage": {"type": "s3"}}, {"pitr": None}],
+        ids=["empty", "bad-yaml", "no-pitr", "null-pitr"],
     )
     def test_fails_when_the_readback_is_unusable(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, readback: Any
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        capsys: pytest.CaptureFixture[str],
+        readback: Any,
     ) -> None:
         """Never report success without confirming the cluster holds the setting."""
         with pytest.raises(SystemExit) as exc:
             self._run(
-                monkeypatch,
-                tmp_path,
-                {"pitr": {"enabled": True}},
-                readback=readback if readback != "" else {"pitr": None},
+                monkeypatch, tmp_path, {"pitr": {"enabled": True}}, readback=readback
             )
 
         assert exc.value.code == 1
+        assert "could not be re-read to confirm it" in capsys.readouterr().err
 
     def test_a_missing_enabled_flag_reads_as_off(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
@@ -751,7 +956,7 @@ class TestPitrPayload:
         """Exit 1 before running ``pbm`` when the config is missing or invalid."""
         captured: list[list[str]] = []
         with pytest.raises(SystemExit) as exc:
-            captured = self._run(monkeypatch, tmp_path, config)
+            self._run(monkeypatch, tmp_path, config, captured=captured)
 
         assert exc.value.code == 1
         assert captured == []

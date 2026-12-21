@@ -42,6 +42,7 @@ import {
   useSavePitrSetting,
   type PitrCompression,
   type PitrScope,
+  type PitrSetting,
   type PitrSettingWrite,
 } from './pitrApi';
 
@@ -56,11 +57,16 @@ export function buildPitrSettingBody(values: {
   oplogSpanMin: string;
   compression: PitrCompression;
   credentialsPath: string;
+  scope: Pick<PitrScope, 'scope_kind' | 'scope_value'>;
 }): PitrSettingWrite {
+  // The edited scope is sent along so the server refuses the save, instead of
+  // writing into another cluster, if the service moved since the list loaded.
   const body: PitrSettingWrite = {
     hostname: values.hostname,
     enabled: values.enabled,
     compression: values.compression,
+    scope_kind: values.scope.scope_kind,
+    scope_value: values.scope.scope_value,
   };
   const span = values.oplogSpanMin.trim();
   if (span !== '') {
@@ -71,6 +77,34 @@ export function buildPitrSettingBody(values: {
     body.credentials_path = credentialsPath;
   }
   return body;
+}
+
+/**
+ * Word the post-save notification from the apply status the server returned: a
+ * save is stored even when its apply fails, so success alone says nothing about
+ * the cluster.
+ */
+export function savedNotice(
+  label: string,
+  setting: PitrSetting | null | undefined,
+): { message: string; variant: 'success' | 'info' | 'warning' | 'error' } {
+  const saved = `PITR setting saved for ${label}`;
+  switch (setting?.apply_status) {
+    case 'applied':
+      return { message: `${saved} and applied to the cluster`, variant: 'success' };
+    case 'applying':
+      return { message: `${saved}; applying to the cluster`, variant: 'info' };
+    case 'failed':
+      return {
+        message: `${saved}, but it was not applied: ${setting.apply_detail ?? 'the apply failed'}`,
+        variant: 'error',
+      };
+    default:
+      return {
+        message: `${saved}, but its apply status could not be confirmed`,
+        variant: 'warning',
+      };
+  }
 }
 
 function isValidSpan(value: string): boolean {
@@ -144,13 +178,13 @@ export function PitrSettingDialog({ scope, onClose }: PitrSettingDialogProps) {
           oplogSpanMin,
           compression,
           credentialsPath,
+          scope,
         }),
       },
       {
-        onSuccess: () => {
-          enqueueSnackbar(`PITR setting saved for ${scope.label}; applying to the cluster`, {
-            variant: 'success',
-          });
+        onSuccess: (saved) => {
+          const { message, variant } = savedNotice(scope.label, saved.setting);
+          enqueueSnackbar(message, { variant });
           onClose();
         },
       },

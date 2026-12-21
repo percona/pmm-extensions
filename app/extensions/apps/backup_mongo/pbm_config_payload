@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import json
 import os
 import sys
 import yaml
@@ -95,6 +96,8 @@ _PBM_CONFIG_READ_TIMEOUT_SECONDS = 60
 # ``pbm config`` output on a cluster that has never been configured. Such a cluster
 # has no PITR to preserve, so it is the one read failure that is not fatal.
 _PBM_NO_CONFIG_MARKERS = ("no documents in result", "config is not set")
+# ``pitr`` keys ``pbm config`` fills in from the backup options when they are unset.
+_PBM_INHERITED_PITR_KEYS = ("compression", "compressionLevel")
 
 
 def _read_live_pitr() -> dict | None:
@@ -170,7 +173,66 @@ def _read_live_pitr() -> dict | None:
             file=sys.stderr,
         )
         sys.exit(1)
+    return _drop_inherited_pitr_keys(live_pitr)
+
+
+def _drop_inherited_pitr_keys(live_pitr: dict) -> dict:
+    """Drop the ``pitr`` keys PBM filled in rather than read from its stored config.
+
+    ``pbm config`` fills an unset PITR compression (and level) in from the backup
+    options before printing it. Writing that back would turn an inherited value into
+    an explicit override, so only the keys the stored config sets are kept.
+
+    :param live_pitr: The ``pitr`` section as ``pbm config`` printed it.
+    :return: The same mapping without the filled-in keys.
+    """
+    for key in _PBM_INHERITED_PITR_KEYS:
+        if key in live_pitr and _read_stored_config_key("pitr." + key) == "":
+            del live_pitr[key]
     return live_pitr
+
+
+def _read_stored_config_key(key: str) -> str:
+    """Return the value PBM's stored config holds for ``key``, or ``""`` when unset.
+
+    ``pbm config --key`` reads the stored document without the defaults ``pbm config``
+    fills in. Terminates the process (``sys.exit`` non-zero) when the read fails, so a
+    run never writes a config it could not confirm.
+
+    :param key: The dotted PBM config key, e.g. ``pitr.compression``.
+    :return: The stored value as text, or ``""`` when the key is unset.
+    """
+    try:
+        proc = subprocess.run(  # noqa: S603  # nosec B603
+            ["pbm", "config", "--key", key, "--out", "json"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_PBM_CONFIG_READ_TIMEOUT_SECONDS,
+        )
+    except OSError as err:
+        print(f"Failed to read PBM config key {key}: {err}", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired as err:
+        print(f"Timed out reading PBM config key {key}: {err}", file=sys.stderr)
+        sys.exit(1)
+    value = None
+    if proc.returncode == 0:
+        try:
+            parsed = json.loads(proc.stdout or "")
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            value = parsed.get("value")
+    if value is None:
+        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        print(
+            f"Failed to read PBM config key {key} (pbm config exited "
+            f"{proc.returncode}); the task config was not applied: {output}",
+            file=sys.stderr,
+        )
+        sys.exit(proc.returncode or 1)
+    return str(value)
 
 
 def _apply_pbm_config(config: dict) -> None:

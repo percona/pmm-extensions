@@ -52,7 +52,7 @@ vi.mock('@pmm-extensions/framework', async (importOriginal) => ({
 }));
 
 import { MongoPitrPage } from './MongoPitrPage';
-import { buildPitrSettingBody, PitrSettingDialog } from './PitrSettingDialog';
+import { buildPitrSettingBody, PitrSettingDialog, savedNotice } from './PitrSettingDialog';
 import type { PitrScope, PitrSetting } from './pitrApi';
 
 const CLUSTER_SETTING: PitrSetting = {
@@ -179,6 +179,8 @@ describe('PitrSettingDialog', () => {
       enabled: true,
       compression: 's2',
       oplog_span_min: 10,
+      scope_kind: 'cluster',
+      scope_value: 'prod-rs0',
     });
   });
 
@@ -195,6 +197,8 @@ describe('PitrSettingDialog', () => {
         hostname: 'rs0-a-node',
         enabled: true,
         compression: 's2',
+        scope_kind: 'service',
+        scope_value: '3',
       }),
     );
   });
@@ -219,6 +223,26 @@ describe('PitrSettingDialog', () => {
   });
 });
 
+describe('savedNotice', () => {
+  it('never announces a failed apply as in progress', () => {
+    expect(savedNotice('prod-rs0', CLUSTER_SETTING)).toEqual({
+      message: expect.stringContaining('was not applied: The apply run ended failed'),
+      variant: 'error',
+    });
+  });
+
+  it.each([
+    ['applied', 'success', 'applied to the cluster'],
+    ['applying', 'info', 'applying to the cluster'],
+    ['unknown', 'warning', 'could not be confirmed'],
+  ] as const)('words a %s apply as %s', (applyStatus, variant, text) => {
+    const notice = savedNotice('prod-rs0', { ...CLUSTER_SETTING, apply_status: applyStatus });
+
+    expect(notice.variant).toBe(variant);
+    expect(notice.message).toContain(text);
+  });
+});
+
 describe('buildPitrSettingBody', () => {
   it('omits empty optional fields and trims the rest', () => {
     expect(
@@ -228,7 +252,15 @@ describe('buildPitrSettingBody', () => {
         oplogSpanMin: ' ',
         compression: 'zstd',
         credentialsPath: ' /creds ',
+        scope: { scope_kind: 'cluster', scope_value: 'c1' },
       }),
-    ).toEqual({ hostname: 'h', enabled: false, compression: 'zstd', credentials_path: '/creds' });
+    ).toEqual({
+      hostname: 'h',
+      enabled: false,
+      compression: 'zstd',
+      credentials_path: '/creds',
+      scope_kind: 'cluster',
+      scope_value: 'c1',
+    });
   });
 });
