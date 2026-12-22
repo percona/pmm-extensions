@@ -293,6 +293,13 @@ default:
       # om_bootstrap package and pmm-managed's bootstrap dispatch 404s -
       # confirmed against a built image with this entry missing.
       - MODULE_NAME: om_bootstrap
+      # OM's DB-ops half: serves and dispatches the credentialed createUser /
+      # dropUser mongosh step to a managed cluster's primary, driven by
+      # pmm-managed's om service. Ships in the same image as the other OM apps;
+      # without this entry the app-restricted sidecar build
+      # (EXTENSIONS_RESTRICT_APPS=1) strips the om_dbops package, so its script
+      # artifact never downloads and pmm-managed's DB-ops dispatch 404s.
+      - MODULE_NAME: om_dbops
     SYNCERS:
       - SYNCER: PMMSyncer
         STALE_RUN_AFTER: 3600  # Seconds an idle in-progress run may sit before it is reclaimed; must exceed the longest expected sync
