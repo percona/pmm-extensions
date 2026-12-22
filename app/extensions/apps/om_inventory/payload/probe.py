@@ -119,15 +119,19 @@ COMMAND_TIMEOUT_SEC = 15
 SYSTEMD_SHOW_PROPERTIES = "ActiveState,SubState,UnitFileState,LoadState"
 #: The pbm-agent unit properties the host facts read. A richer set than
 #: SYSTEMD_SHOW_PROPERTIES: it adds the restart count, the main pid, the drop-ins and the
-#: paths of the environment and credential files. ExecStart, Environment and SetCredential
-#: are never asked for here -- they can carry the connection string itself.
+#: paths of the environment files. ExecStart, Environment and SetCredential are never
+#: asked for here -- they can carry the connection string itself.
 PBM_UNIT_PROPERTIES = (
     "ActiveState,SubState,UnitFileState,LoadState,NRestarts,MainPID,"
-    "DropInPaths,FragmentPath,EnvironmentFiles,LoadCredential,LoadCredentialEncrypted"
+    "DropInPaths,FragmentPath,EnvironmentFiles"
 )
 #: The PBM agent systemd unit and the package that installs it.
 PBM_AGENT_UNIT = "pbm-agent"
 PBM_PACKAGE = "percona-backup-mongodb"
+#: The pbm-agent unit's D-Bus object, and the directory systemd mounts its credentials in:
+#: a ``-f`` path there names a credential.
+PBM_AGENT_OBJECT = "/org/freedesktop/systemd1/unit/pbm_2dagent_2eservice"
+PBM_CREDENTIALS_DIR = "/run/credentials/pbm-agent.service/"
 #: The environment variable PBM reads the connection string from.
 PBM_URI_ENV = "PBM_MONGODB_URI"
 #: Bound on captured PBM output. A cluster status with many backups is far larger than the
@@ -1314,12 +1318,19 @@ def removal_sizes(paths):
 def _systemd_show(unit, properties):
     """Return ``systemctl show`` output for ``unit`` parsed into a ``key: value`` dict.
 
+    ``LoadState`` is always requested: for a unit it cannot find, ``systemctl show``
+    exits 0 and prints a default for every property, which only ``LoadState=not-found``
+    tells apart from a real unit.
+
     :param unit: The systemd unit to query.
     :param properties: The comma-separated property list to request with ``-p``.
-    :return: The requested properties as a mapping, empty when the unit is absent or the
-        query fails.
+    :return: The requested properties and ``LoadState`` as a mapping, empty when the
+        unit is not found or the query fails.
     """
-    output = run_command(["systemctl", "show", "-p", properties, unit])
+    requested = properties.split(",")
+    if "LoadState" not in requested:
+        requested.append("LoadState")
+    output = run_command(["systemctl", "show", "-p", ",".join(requested), unit])
     if not output:
         return {}
     parsed = {}
@@ -1327,6 +1338,8 @@ def _systemd_show(unit, properties):
         key, sep, value = line.partition("=")
         if sep:
             parsed[key] = value
+    if parsed.get("LoadState") == "not-found":
+        return {}
     return parsed
 
 
@@ -1347,13 +1360,20 @@ def _systemd_version():
 def _pbm_package_version():
     """Return the installed ``percona-backup-mongodb`` package version, or ``None``.
 
+    A Debian package counts as installed only in dpkg's ``installed`` state: one removed
+    with its configuration files kept still has a version in dpkg's database.
+
     :return: The version string the host package manager reports, or ``None`` when the
         package is not installed or no supported package manager is present.
     """
     if shutil.which("dpkg-query"):
-        return run_command(
-            ["dpkg-query", "-W", "-f", "${Version}", PBM_PACKAGE]
+        output = run_command(
+            ["dpkg-query", "-W", "-f", "${Status}|${Version}", PBM_PACKAGE]
         )
+        status, _, version = (output or "").partition("|")
+        if status.split()[-1:] != ["installed"]:
+            return None
+        return version or None
     if shutil.which("rpm"):
         return run_command(["rpm", "-q", "--qf", "%{VERSION}", PBM_PACKAGE])
     return None
@@ -1566,7 +1586,8 @@ def _resolve_pbm_connection(unit):
         if not running:
             execstart = _systemd_show(PBM_AGENT_UNIT, "ExecStart").get("ExecStart", "")
             path = _config_path_from_execstart(execstart)
-            encrypted = bool(unit.get("LoadCredentialEncrypted"))
+            form = _uri_source_form(path) if path else None
+            encrypted = form == "credential_encrypted"
             facts["read_reason"] = (
                 "encrypted_while_stopped" if encrypted else "agent_not_running"
             )
@@ -1574,7 +1595,7 @@ def _resolve_pbm_connection(unit):
                 facts["uri_path"] = path
                 uri, reason = _uri_from_config_file(path, None)
                 if uri:
-                    facts["uri_source"] = _uri_source_form(unit, path)
+                    facts["uri_source"] = form
                     facts["uri_user"] = _uri_user(uri)
                     facts["uri_names_database"] = _uri_names_database(uri)
             return None, facts
@@ -1604,7 +1625,7 @@ def _resolve_pbm_connection(unit):
         if reason:
             facts["read_reason"] = reason
             return None, facts
-        return record_uri(uri, _uri_source_form(unit, path))
+        return record_uri(uri, _uri_source_form(path))
     except PermissionError:
         return None, {
             "uri_source": None,
@@ -1618,20 +1639,55 @@ def _resolve_pbm_connection(unit):
         }
 
 
-def _uri_source_form(unit, path):
-    """Return the connection-file form from the unit's credential properties.
+def _uri_source_form(path):
+    """Return the form of the agent's connection file, from where its path points.
 
-    :param unit: The pbm-agent unit properties.
+    A path in the unit's credentials directory is a systemd credential, and the unit's
+    ``LoadCredentialEncrypted=`` or ``LoadCredential=`` naming it decides which form.
+
     :param path: The resolved connection file path.
-    :return: ``credential_encrypted``, ``credential`` or ``file``.
+    :return: ``credential_encrypted``, ``credential`` or ``file``, or ``None`` for a
+        credential neither property loads.
     """
-    encrypted = unit.get("LoadCredentialEncrypted") or ""
-    plain = unit.get("LoadCredential") or ""
-    if path and path in encrypted:
+    if not path.startswith(PBM_CREDENTIALS_DIR):
+        return "file"
+    name = path[len(PBM_CREDENTIALS_DIR):]
+    if name in _unit_credential_names("LoadCredentialEncrypted"):
         return "credential_encrypted"
-    if path and path in plain:
+    if name in _unit_credential_names("LoadCredential"):
         return "credential"
-    return "file"
+    return None
+
+
+def _unit_credential_names(prop):
+    """Return the credential names one ``LoadCredential*`` property of pbm-agent loads.
+
+    Read over D-Bus: ``systemctl show`` prints these properties as ``[unprintable]``,
+    set or not. Only each credential's name is kept, never its source path.
+
+    :param prop: ``LoadCredential`` or ``LoadCredentialEncrypted``.
+    :return: The names, empty when the property loads none or the read fails.
+    """
+    output = run_command(
+        [
+            "busctl",
+            "--json=short",
+            "get-property",
+            "org.freedesktop.systemd1",
+            PBM_AGENT_OBJECT,
+            "org.freedesktop.systemd1.Service",
+            prop,
+        ]
+    )
+    try:
+        entries = json.loads(output or "{}").get("data") or []
+        return {
+            entry[0]
+            for entry in entries
+            if isinstance(entry, list) and entry and isinstance(entry[0], str)
+        }
+    except (ValueError, AttributeError, TypeError):
+        return set()
 
 
 def collect_pbm_host_facts():

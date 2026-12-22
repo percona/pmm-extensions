@@ -135,9 +135,10 @@ def classify_cluster_read(pbm_cluster: Mapping[str, Any]) -> tuple[str, str | No
     """Return the ``(state, reason)`` a cluster read records from its section results.
 
     The cluster section decides the state: a parseable configured read is
-    :data:`CLUSTER_READ`, a cluster with no PBM config is
-    :data:`CLUSTER_NOT_CONFIGURED`, and a failure is :data:`CLUSTER_UNREADABLE` with a
-    reason (``timeout``, ``auth_failed``, ``bad_output`` or ``pbm_error``).
+    :data:`CLUSTER_READ`, a cluster with no PBM config, whether read empty or refused
+    because PBM has no config to read, is :data:`CLUSTER_NOT_CONFIGURED`, and any other
+    failure is :data:`CLUSTER_UNREADABLE` with a reason (``timeout``, ``auth_failed``,
+    ``bad_output`` or ``pbm_error``).
 
     :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
     :return: The cluster state and, when it is unreadable, the reason; otherwise ``None``.
@@ -152,6 +153,8 @@ def classify_cluster_read(pbm_cluster: Mapping[str, Any]) -> tuple[str, str | No
         section.get("exit"), section.get("stdout"), section.get("stderr")
     )
     if isinstance(result, PbmError):
+        if result.kind is PbmErrorKind.NOT_CONFIGURED:
+            return CLUSTER_NOT_CONFIGURED, None
         reason = "bad_output" if result.kind is PbmErrorKind.BAD_OUTPUT else "pbm_error"
         return CLUSTER_UNREADABLE, reason
     status = parse_status(result)

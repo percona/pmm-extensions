@@ -28,6 +28,7 @@ admin-only; no field is a credential and none is hashed or logged here.
 """
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -60,16 +61,25 @@ _STORAGE_ERROR_PREFIX = "storage:"
 
 #: Prefix PBM puts before an error on stderr from 2.9.0 (``Error: <message>``).
 _STDERR_ERROR_PREFIX = "Error:"
+#: A ``pbm status`` section's error when its internal config read finds no config:
+#: ``get config:`` wrapping the MongoDB driver's ``mongo: no documents in result``.
+_MISSING_CONFIG = re.compile(
+    r"(?:^|: )get config: (?:get: )?mongo: no documents in result$"
+)
 
 
 class PbmErrorKind(StrEnum):
     """Name why a ``pbm`` command did not yield a document to parse.
 
     :cvar COMMAND_ERROR: The command exited non-zero and reported an error.
+    :cvar NOT_CONFIGURED: A ``pbm status`` section exited non-zero because its
+        internal config read (``get config: ...``) found none on the cluster. ``pbm
+        config`` itself reports a missing config as :attr:`COMMAND_ERROR`.
     :cvar BAD_OUTPUT: The command's output was not the JSON the command promises.
     """
 
     COMMAND_ERROR = "command_error"
+    NOT_CONFIGURED = "not_configured"
     BAD_OUTPUT = "bad_output"
 
 
@@ -281,7 +291,10 @@ def read_pbm_json(
     ``Error: <message>`` line on stderr with stdout empty, though a 2.17.0 connection
     failure still prints the JSON form on stdout (3.4). The reader does not need the
     release: it checks the exit status, then takes the ``Error`` document when stdout
-    carries one, otherwise the stderr line. It never raises; output that is not the
+    carries one, otherwise the stderr line. A ``pbm status`` section's ``get config:
+    ...`` error for a config the cluster does not have yet is
+    :attr:`PbmErrorKind.NOT_CONFIGURED`; ``pbm config``'s own error for it stays
+    :attr:`PbmErrorKind.COMMAND_ERROR`. It never raises; output that is not the
     promised JSON yields a :attr:`PbmErrorKind.BAD_OUTPUT` error.
 
     :param exit_code: The command's exit status; zero means success, and ``None`` a call
@@ -366,7 +379,26 @@ def _read_pbm_error(stdout: str, stderr: str | None) -> PbmError:
 
     :param stdout: The command's stripped standard output.
     :param stderr: The command's captured standard error, or ``None``.
-    :return: A :attr:`PbmErrorKind.COMMAND_ERROR` carrying PBM's text.
+    :return: A :attr:`PbmErrorKind.NOT_CONFIGURED` error when PBM could not read a
+        config the cluster does not have, else a :attr:`PbmErrorKind.COMMAND_ERROR`;
+        either carries PBM's text.
+    """
+    message = _pbm_error_text(stdout, stderr)
+    kind = (
+        PbmErrorKind.NOT_CONFIGURED
+        if _MISSING_CONFIG.search(message)
+        else PbmErrorKind.COMMAND_ERROR
+    )
+    return PbmError(kind=kind, message=message)
+
+
+def _pbm_error_text(stdout: str, stderr: str | None) -> str:
+    """Return a failed ``pbm`` command's error text, from either channel.
+
+    :param stdout: The command's stripped standard output.
+    :param stderr: The command's captured standard error, or ``None``.
+    :return: The ``Error`` of a JSON document on stdout, else the stderr line without
+        its ``Error:`` prefix, else a short reason.
     """
     if stdout:
         try:
@@ -374,16 +406,11 @@ def _read_pbm_error(stdout: str, stderr: str | None) -> PbmError:
         except json.JSONDecodeError:
             document = None
         if isinstance(document, Mapping) and "Error" in document:
-            return PbmError(
-                kind=PbmErrorKind.COMMAND_ERROR, message=str(document["Error"])
-            )
+            return str(document["Error"])
     err = (stderr or "").strip()
     if err.startswith(_STDERR_ERROR_PREFIX):
         err = err[len(_STDERR_ERROR_PREFIX) :].strip()
-    return PbmError(
-        kind=PbmErrorKind.COMMAND_ERROR,
-        message=err or stdout or "pbm exited with a non-zero status",
-    )
+    return err or stdout or "pbm exited with a non-zero status"
 
 
 def _parse_agents(cluster: Any) -> list[PbmAgent]:

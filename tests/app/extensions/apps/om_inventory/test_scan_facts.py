@@ -44,6 +44,11 @@ _CLUSTER_STDOUT = (
 _BACKUPS_STDOUT = (
     '{"backups":{"type":"S3","path":"http://s3:9000/pbm/rs0","snapshot":null}}'
 )
+#: The cluster section's stderr as PBM 2.17.0 printed it, exit 1, with no config.
+_UNCONFIGURED_CLUSTER_STDERR = (
+    "Error: get status of cluster: get cluster status: get config: get: mongo: "
+    "no documents in result\n"
+)
 
 
 def _section(stdout: str, *, stderr: str = "", exit_code: int | None = 0) -> dict:
@@ -151,6 +156,15 @@ class TestClassifyClusterRead:
 
         assert classify_cluster_read(record) == (CLUSTER_NOT_CONFIGURED, None)
 
+    def test_a_read_refused_for_want_of_a_config_is_not_configured(self) -> None:
+        """Classify the cluster section 2.17.0 refuses with no config as not configured."""
+        section = _section("", stderr=_UNCONFIGURED_CLUSTER_STDERR, exit_code=1)
+
+        assert classify_cluster_read(_cluster_record({"cluster": section})) == (
+            CLUSTER_NOT_CONFIGURED,
+            None,
+        )
+
     @pytest.mark.parametrize(
         ("section", "reason"),
         [
@@ -158,6 +172,15 @@ class TestClassifyClusterRead:
             (_section("", stderr="Error: auth failed", exit_code=1), "auth_failed"),
             (_section("not json", exit_code=0), "bad_output"),
             (_section("", stderr="Error: storage down", exit_code=1), "pbm_error"),
+            (
+                _section(
+                    "",
+                    stderr="Error: get status of cluster: get backup meta: get: mongo: "
+                    "no documents in result",
+                    exit_code=1,
+                ),
+                "pbm_error",
+            ),
         ],
     )
     def test_unreadable_reasons(self, section: dict, reason: str) -> None:
@@ -199,6 +222,38 @@ class TestPbmClusterFacts:
         # The config repeats the storage location for every backend, so it is admin-only too.
         assert classes["pbm.cluster.config"] is FactClass.SENSITIVE
         assert classes["pbm.cluster.storage_type"] is FactClass.PUBLIC
+
+    def test_an_unconfigured_cluster_records_only_the_attempt(self) -> None:
+        """Record no error and no storage facts for the sections 2.17.0 gives with no config."""
+        record = _cluster_record(
+            {
+                "cluster": _section(
+                    "", stderr=_UNCONFIGURED_CLUSTER_STDERR, exit_code=1
+                ),
+                "running": _section('{"running":{}}'),
+                "pitr": _section(
+                    "",
+                    stderr="Error: get status of pitr: unable check PITR config status: "
+                    "get config: missed config\n",
+                    exit_code=1,
+                ),
+                "backups": _section(
+                    "",
+                    stderr="Error: get status of backups: get config: get: mongo: "
+                    "no documents in result\n",
+                    exit_code=1,
+                ),
+            }
+        )
+
+        facts, _ = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts == {
+            "pbm.cluster.attempted_at": "t0",
+            "pbm.cluster.reader": "h:27017",
+            "pbm.cluster.state": CLUSTER_NOT_CONFIGURED,
+            "pbm.cluster.reason": None,
+        }
 
     def test_unreadable_read_records_only_the_attempt(self) -> None:
         """Record the attempt without storage facts when the read failed."""

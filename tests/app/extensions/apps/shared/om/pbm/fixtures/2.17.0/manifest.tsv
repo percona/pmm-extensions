@@ -24,3 +24,6 @@ file	exit	bytes	command
 23-logs.json	0	25191	pbm logs -t 100 -o json
 24-broken-status.json	0	358	pbm status -o json
 25-broken-backup.json	1	0	pbm backup --type=logical -o json
+26-unconfigured-cluster-status.json	1	0	pbm status -o json --sections=cluster
+27-unconfigured-backups-status.json	1	0	pbm status -o json --sections=backups
+28-unconfigured-config.json	1	0	pbm config -o json

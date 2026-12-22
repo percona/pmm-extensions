@@ -238,6 +238,50 @@ def test_read_pbm_json_reads_the_error_channel(release: str) -> None:
     assert not result.message.startswith("Error:")
 
 
+@pytest.mark.parametrize(
+    "filename",
+    ["26-unconfigured-cluster-status.json", "27-unconfigured-backups-status.json"],
+)
+def test_read_pbm_json_reads_a_missing_config_as_not_configured(filename: str) -> None:
+    """Type the error 2.17.0 gives a status section that reads a config not yet set."""
+    stderr = _read("2.17.0", filename.replace(".json", ".err"))
+
+    result = read_pbm_json(
+        _exit_code("2.17.0", filename), _read("2.17.0", filename), stderr
+    )
+
+    assert isinstance(result, PbmError)
+    assert result.kind is PbmErrorKind.NOT_CONFIGURED
+    assert result.message == stderr.removeprefix("Error:").strip()
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr"),
+    [
+        ("", _read("2.17.0", "28-unconfigured-config.err")),
+        ("", "Error: get backup meta: get: mongo: no documents in result"),
+        ("", "Error: get config: get: mongo: no documents in result; retrying"),
+        (
+            json.dumps({"Error": "get restore meta: mongo: no documents in result"}),
+            None,
+        ),
+    ],
+    ids=["pbm-config-recorded", "other-read", "not-at-the-end", "stdout-form"],
+)
+def test_another_no_documents_error_stays_a_command_error(
+    stdout: str, stderr: str | None
+) -> None:
+    """Keep every other missing-document error a command error.
+
+    ``pbm config``'s own error for a missing config is one of them: only a ``pbm
+    status`` section's ``get config: ...`` reads as not configured.
+    """
+    result = read_pbm_json(1, stdout, stderr)
+
+    assert isinstance(result, PbmError)
+    assert result.kind is PbmErrorKind.COMMAND_ERROR
+
+
 def test_read_pbm_json_rejects_non_json_as_bad_output() -> None:
     """Return a bad-output error rather than raising when stdout is not JSON."""
     result = read_pbm_json(0, "not json at all", None)

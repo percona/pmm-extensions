@@ -18,7 +18,8 @@
 The connection string the agent uses is resolved on the host and never enters the
 record, a log line or an argument list. Each test that resolves one asserts the string
 is absent from what the probe returns, and the config reducer keeps only an allowlist of
-non-secret fields.
+non-secret fields. The pbm-agent unit read runs against ``systemctl show`` output
+recorded on real hosts.
 """
 
 import time
@@ -31,6 +32,60 @@ from app.extensions.apps.om_inventory.payload import probe
 #: A connection string with a password, used across the redaction and resolution tests.
 URI = "mongodb://pbm:s3cr3t-pw@127.0.0.1:27017/?authSource=admin"
 PASSWORD = "s3cr3t-pw"
+
+#: ``systemctl show -p <PBM_UNIT_PROPERTIES> pbm-agent`` on a host without the unit, as
+#: systemd 252 (Rocky Linux 9) and 255 (Ubuntu 24.04) both print it, exiting 0.
+_UNIT_NOT_FOUND = (
+    "MainPID=0\n"
+    "NRestarts=0\n"
+    "LoadState=not-found\n"
+    "ActiveState=inactive\n"
+    "SubState=dead\n"
+    "FragmentPath=\n"
+    "DropInPaths=\n"
+    "UnitFileState="
+)
+#: The same read of a loaded, stopped pbm-agent whose drop-in sets
+#: ``LoadCredentialEncrypted=``, recorded on systemd 252.
+_UNIT_LOADED = (
+    "MainPID=0\n"
+    "NRestarts=0\n"
+    "LoadState=loaded\n"
+    "ActiveState=inactive\n"
+    "SubState=dead\n"
+    "FragmentPath=/etc/systemd/system/pbm-agent.service\n"
+    "DropInPaths=/etc/systemd/system/pbm-agent.service.d/50-pmm.conf\n"
+    "UnitFileState=disabled"
+)
+#: ``systemctl show -p ExecStart,LoadState`` of each, in the shape systemd 252 prints,
+#: and of a unit whose ``-f`` names a plain file rather than a path in its credentials
+#: directory.
+_EXEC_NOT_FOUND = "LoadState=not-found"
+_EXEC_LOADED = (
+    "ExecStart={ path=/usr/bin/pbm-agent ; argv[]=/usr/bin/pbm-agent -f "
+    "/run/credentials/pbm-agent.service/pbm_connection.yaml ; ignore_errors=no ; "
+    "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n"
+    "LoadState=loaded"
+)
+_EXEC_FILE = (
+    "ExecStart={ path=/usr/bin/pbm-agent ; argv[]=/usr/bin/pbm-agent -f "
+    "/etc/pbm-agent/pbm_connection.yaml ; ignore_errors=no ; "
+    "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n"
+    "LoadState=loaded"
+)
+#: ``busctl --json=short get-property`` of a pbm-agent ``LoadCredential*`` property that
+#: loads the connection file, and of one that loads nothing, as systemd 252 and 255 both
+#: print them.
+_BUS_ENCRYPTED = (
+    '{"type":"a(ss)","data":[["pbm_connection.yaml",'
+    '"/etc/credstore.encrypted/pbm_connection.yaml"]]}'
+)
+_BUS_PLAIN = '{"type":"a(ss)","data":[["pbm_connection.yaml","/etc/credstore/pbm_connection.yaml"]]}'
+_BUS_NONE = '{"type":"a(ss)","data":[]}'
+#: ``dpkg-query -W -f '${Status}|${Version}' percona-backup-mongodb`` on Ubuntu 24.04 with
+#: the package installed, and after ``apt-get remove`` left its configuration files.
+_DPKG_INSTALLED = "install ok installed|2.17.0-1.noble"
+_DPKG_CONFIG_FILES = "deinstall ok config-files|2.17.0-1.noble"
 
 
 class TestReducePbmConfig:
@@ -257,6 +312,26 @@ def _unit(**overrides: str) -> dict[str, str]:
     return unit
 
 
+def _patch_bus(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    encrypted: str = _BUS_NONE,
+    plain: str = _BUS_NONE,
+) -> None:
+    """Answer the pbm-agent credential reads over D-Bus with recorded output.
+
+    :param monkeypatch: The patcher.
+    :param encrypted: What ``LoadCredentialEncrypted`` reads.
+    :param plain: What ``LoadCredential`` reads.
+    """
+    answers = {"LoadCredentialEncrypted": encrypted, "LoadCredential": plain}
+    monkeypatch.setattr(
+        probe,
+        "run_command",
+        lambda args: answers[args[-1]] if args[0] == "busctl" else None,
+    )
+
+
 class TestResolvePbmConnection:
     """Resolve the string by PBM's precedence, keeping it out of the facts.
 
@@ -397,14 +472,94 @@ class TestResolvePbmConnection:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Report an encrypted credential as unreadable while the agent is stopped."""
-        unit = _unit(MainPID="0", LoadCredentialEncrypted="pbm-uri:/run/creds/pbm-uri")
-        self._patch_show(monkeypatch, unit, "/usr/bin/pbm-agent")
+        unit = _unit(MainPID="0")
+        self._patch_show(monkeypatch, unit, _EXEC_LOADED)
+        _patch_bus(monkeypatch, encrypted=_BUS_ENCRYPTED)
+        read: list[str] = []
+        monkeypatch.setattr(
+            probe,
+            "_uri_from_config_file",
+            lambda path, _pid: read.append(path) or (None, "bad_connection_file"),
+        )
 
         uri, facts = probe._resolve_pbm_connection(unit)
 
         assert uri is None
         assert facts["read_reason"] == "encrypted_while_stopped"
         assert facts["uri_user"] is None
+        assert read == []
+
+    @pytest.mark.parametrize(
+        ("encrypted", "plain", "form"),
+        [
+            (_BUS_ENCRYPTED, _BUS_NONE, "credential_encrypted"),
+            (_BUS_NONE, _BUS_PLAIN, "credential"),
+            (_BUS_NONE, _BUS_NONE, None),
+        ],
+        ids=["encrypted", "load-credential", "neither"],
+    )
+    def test_a_credential_source_is_named_by_the_property_loading_it(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        encrypted: str,
+        plain: str,
+        form: str | None,
+    ) -> None:
+        """Name the form of a connection file in the unit's credentials directory."""
+        self._patch_show(monkeypatch, _unit(), _EXEC_LOADED)
+        _patch_bus(monkeypatch, encrypted=encrypted, plain=plain)
+        monkeypatch.setattr(
+            probe, "_read_proc_bytes", lambda _pid, _name: b"pbm-agent\x00"
+        )
+        monkeypatch.setattr(
+            probe, "_connection_file_facts", lambda _path, _pid: ("root", "400")
+        )
+        monkeypatch.setattr(
+            probe, "_uri_from_config_file", lambda _path, _pid: (URI, None)
+        )
+
+        uri, facts = probe._resolve_pbm_connection(_unit())
+
+        assert uri == URI
+        assert facts["uri_source"] == form
+        assert (
+            facts["uri_path"]
+            == "/run/credentials/pbm-agent.service/pbm_connection.yaml"
+        )
+        assert PASSWORD not in str(facts)
+
+    def test_a_plain_file_is_a_file_whatever_the_unit_loads(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Name a connection file outside the credentials directory a plain file."""
+        self._patch_show(monkeypatch, _unit(), _EXEC_FILE)
+        _patch_bus(monkeypatch, encrypted=_BUS_ENCRYPTED, plain=_BUS_PLAIN)
+        monkeypatch.setattr(
+            probe, "_read_proc_bytes", lambda _pid, _name: b"pbm-agent\x00"
+        )
+        monkeypatch.setattr(
+            probe, "_connection_file_facts", lambda _path, _pid: ("root", "400")
+        )
+        monkeypatch.setattr(
+            probe, "_uri_from_config_file", lambda _path, _pid: (URI, None)
+        )
+
+        _, facts = probe._resolve_pbm_connection(_unit())
+
+        assert facts["uri_source"] == "file"
+
+    @pytest.mark.parametrize(
+        "answer",
+        [None, "not json", "[]", '{"type":"a(ss)","data":7}'],
+        ids=["failed", "garbled", "not-an-object", "data-not-a-list"],
+    )
+    def test_an_unreadable_credential_property_loads_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, answer: str | None
+    ) -> None:
+        """Read a failed or malformed D-Bus answer as no credential, never raising."""
+        monkeypatch.setattr(probe, "run_command", lambda _args: answer)
+
+        assert probe._unit_credential_names("LoadCredentialEncrypted") == set()
 
 
 class TestCollectPbmCluster:
@@ -463,3 +618,158 @@ class TestUnitReadStaysSafe:
         assert not any(prop.startswith("SetCredential") for prop in requested)
         assert "ActiveState" in requested
         assert "MainPID" in requested
+
+
+class TestPbmAgentUnit:
+    """Read the pbm-agent unit, taking one systemd cannot find as absent."""
+
+    @staticmethod
+    def _host(
+        monkeypatch: pytest.MonkeyPatch,
+        unit: str,
+        execstart: str,
+        package: str | None,
+        encrypted: str = _BUS_NONE,
+    ) -> list[list[str]]:
+        """Stand in for the host's commands, answering with recorded output.
+
+        :param monkeypatch: The patcher.
+        :param unit: The pbm-agent unit read's output.
+        :param execstart: The ExecStart read's output.
+        :param package: The ``dpkg-query`` read's output, or ``None`` when it fails.
+        :param encrypted: The ``LoadCredentialEncrypted`` read's output.
+        :return: The argv of every command the probe ran, in order.
+        """
+        calls: list[list[str]] = []
+
+        def fake_run(args: list[str]) -> str | None:
+            calls.append(args)
+            if args[:2] == ["systemctl", "show"]:
+                return execstart if "ExecStart" in args[3] else unit
+            if args == ["systemctl", "--version"]:
+                return "systemd 252 (252-79.el9)"
+            if args[0] == "dpkg-query":
+                return package
+            if args[0] == "busctl":
+                return encrypted if args[-1] == "LoadCredentialEncrypted" else _BUS_NONE
+            if args[0] == "pbm":
+                return '{"Version": "2.17.0"}'
+            return None
+
+        monkeypatch.setattr(probe, "run_command", fake_run)
+        monkeypatch.setattr(
+            probe.shutil,
+            "which",
+            lambda name: "/usr/bin/dpkg-query" if name == "dpkg-query" else None,
+        )
+        return calls
+
+    def test_a_unit_systemd_cannot_find_is_absent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Read the recorded not-found output as no unit at all."""
+        self._host(monkeypatch, _UNIT_NOT_FOUND, _EXEC_NOT_FOUND, None)
+
+        assert probe._systemd_show("pbm-agent", probe.PBM_UNIT_PROPERTIES) == {}
+
+    def test_a_host_without_pbm_reports_no_agent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Report no install and no unit fact where neither package nor unit exists."""
+        self._host(monkeypatch, _UNIT_NOT_FOUND, _EXEC_NOT_FOUND, None)
+
+        facts, uri = probe.collect_pbm_host_facts()
+
+        assert uri is None
+        assert facts["installed"] is False
+        assert facts["cli_version"] is None
+        unit_facts = ("unit_active", "unit_sub_state", "unit_file_state")
+        assert {name: facts[name] for name in unit_facts} == dict.fromkeys(unit_facts)
+        assert facts["unit_restarts"] is None
+        assert facts["unit_dropins"] is None
+        assert facts["env_file_sets_uri"] is False
+        assert facts["uri_path"] is None
+        assert facts["read_reason"] == "agent_not_running"
+
+    def test_a_loaded_unit_reports_the_agent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Report the install and the unit's state from the recorded loaded unit."""
+        self._host(monkeypatch, _UNIT_LOADED, _EXEC_LOADED, _DPKG_INSTALLED)
+
+        facts, _ = probe.collect_pbm_host_facts()
+
+        assert facts["installed"] is True
+        assert facts["package_version"] == "2.17.0-1.noble"
+        assert facts["cli_version"] == "2.17.0"
+        assert facts["unit_active"] == "inactive"
+        assert facts["unit_sub_state"] == "dead"
+        assert facts["unit_file_state"] == "disabled"
+        assert facts["unit_restarts"] == 0
+        assert (
+            facts["unit_dropins"]
+            == "/etc/systemd/system/pbm-agent.service.d/50-pmm.conf"
+        )
+
+    def test_a_package_removed_with_its_configuration_is_not_installed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Report no install for a package dpkg keeps only the configuration of."""
+        self._host(monkeypatch, _UNIT_NOT_FOUND, _EXEC_NOT_FOUND, _DPKG_CONFIG_FILES)
+
+        facts, _ = probe.collect_pbm_host_facts()
+
+        assert facts["installed"] is False
+        assert facts["package_version"] is None
+        assert facts["cli_version"] is None
+
+    @pytest.mark.parametrize(
+        ("answer", "version"),
+        [("2.17.0", "2.17.0"), (None, None)],
+        ids=["installed", "absent"],
+    )
+    def test_an_rpm_install_reads_its_version(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        answer: str | None,
+        version: str | None,
+    ) -> None:
+        """Read the version rpm prints, and none when rpm exits non-zero for an absent package."""
+        monkeypatch.setattr(
+            probe.shutil,
+            "which",
+            lambda name: "/usr/bin/rpm" if name == "rpm" else None,
+        )
+        monkeypatch.setattr(
+            probe, "run_command", lambda args: answer if args[0] == "rpm" else None
+        )
+
+        assert probe._pbm_package_version() == version
+
+    def test_a_stopped_agent_with_an_encrypted_credential_is_not_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Report the recorded stopped unit's encrypted credential as unreadable."""
+        self._host(
+            monkeypatch, _UNIT_LOADED, _EXEC_LOADED, _DPKG_INSTALLED, _BUS_ENCRYPTED
+        )
+
+        facts, uri = probe.collect_pbm_host_facts()
+
+        assert uri is None
+        assert facts["read_reason"] == "encrypted_while_stopped"
+        assert facts["uri_path"] is None
+
+    def test_every_unit_read_asks_for_the_load_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Request LoadState on every read, the ExecStart one included."""
+        calls = self._host(monkeypatch, _UNIT_LOADED, _EXEC_LOADED, _DPKG_INSTALLED)
+
+        probe.collect_pbm_host_facts()
+
+        shows = [
+            args[3].split(",") for args in calls if args[:2] == ["systemctl", "show"]
+        ]
+        assert ["ExecStart", "LoadState"] in shows
+        assert all("LoadState" in properties for properties in shows)
