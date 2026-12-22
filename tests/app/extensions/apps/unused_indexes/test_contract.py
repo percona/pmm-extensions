@@ -21,13 +21,18 @@ real definition, reading the contract from the app's knobs. The fixtures it
 requests come from the plugins-tests root conftest.
 """
 
+import pytest
 from pydantic import ValidationError
 
+from app.extensions.apps.framework.form_dsl import AppFormModel
+from app.extensions.apps.framework.spec import ResolvedEntities
 from app.extensions.apps.unused_indexes.app import app as unused_indexes_app
 from app.extensions.apps.unused_indexes.models import UnusedIndexesForm
+from app.extensions.apps.unused_indexes.spec import build_unused_indexes_spec
 from tests.app.extensions.apps.framework.contract_suite import (
     DerivedRouterContractTests,
 )
+from tests.app.factories import CreatedServiceFactory
 
 
 class TestUnusedIndexesContract(DerivedRouterContractTests):
@@ -55,3 +60,17 @@ def test_action_accepts_the_three_statements() -> None:
 def test_action_rejects_any_other_value() -> None:
     """Reject an ``action`` that is not one of the three statements."""
     assert _action_is_rejected("typo")
+
+
+def test_spec_rejects_a_different_form() -> None:
+    """Reject a form that does not belong to this app."""
+    with pytest.raises(TypeError, match="UnusedIndexesForm"):
+        build_unused_indexes_spec(AppFormModel(), ResolvedEntities(None, {}))
+
+
+def test_spec_rejects_service_without_node() -> None:
+    """Reject a service whose host cannot be resolved."""
+    form = UnusedIndexesForm(task_name="test", hostname="executor", service_id=1)
+    service = CreatedServiceFactory.build(node=None)
+    with pytest.raises(ValueError, match="resolved service node"):
+        build_unused_indexes_spec(form, ResolvedEntities(service, {}))
