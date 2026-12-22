@@ -3373,6 +3373,85 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/apps/unused_indexes/': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List */
+    get: operations['unused_indexes__list_paginated_api_apps_unused_indexes__get'];
+    put?: never;
+    /** Create */
+    post: operations['unused_indexes__create_api_apps_unused_indexes__post'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/unused_indexes/schema': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get Schema
+     * @description Return the plugin schema captured at registration time.
+     *
+     *     :return: The plugin schema instance.
+     */
+    get: operations['unused_indexes_get_schema_api_apps_unused_indexes_schema_get'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/unused_indexes/{task_name}': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Detail */
+    get: operations['unused_indexes__detail_api_apps_unused_indexes__task_name__get'];
+    /** Update */
+    put: operations['unused_indexes__update_api_apps_unused_indexes__task_name__put'];
+    post?: never;
+    /** Delete */
+    delete: operations['unused_indexes__delete_api_apps_unused_indexes__task_name__delete'];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/unused_indexes/{task_name}/execute': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Unused Indexes Api Execute
+     * @description Resolve, dispatch, and wrap a standard task execution.
+     */
+    post: operations['unused_indexes_unused_indexes_api_execute_api_apps_unused_indexes__task_name__execute_post'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/extensions/admin/connectivity-check/': {
     parameters: {
       query?: never;
@@ -12584,6 +12663,64 @@ export interface components {
       /** Reason */
       reason?: string | null;
     };
+    /**
+     * UnusedIndexesForm
+     * @description Declare the create/update body and ``GET /schema`` source for Unused Indexes.
+     *
+     *     The task reads ``sys.schema_unused_indexes`` of one MySQL service and prints
+     *     the indexes that were never used, with the statements that make them
+     *     invisible or drop them. It changes nothing on the service.
+     *
+     *     :param service_id: The Inventory id of the MySQL service to check.
+     *     :param config_file: Path of a MySQL credentials file on the host. It is a path,
+     *         never a password.
+     *     :param schemas: Schemas to report, separated by commas. Empty means all.
+     *     :param tables: Tables to report, separated by commas. Empty means all.
+     *     :param ignore_schemas: Schemas to leave out, separated by commas.
+     *     :param action: The statement to write for each unused index.
+     *     :param min_uptime_days: Warn when the service started fewer days ago than this.
+     *     :param quiet_summary: Print the statements only, without the table.
+     */
+    unused_indexes__UnusedIndexesForm: {
+      /**
+       * Action
+       * @default invisible
+       * @enum {string}
+       */
+      action: 'invisible' | 'drop' | 'both';
+      /**
+       * Alert On Fail
+       * @default false
+       */
+      alert_on_fail: boolean;
+      /**
+       * Config File
+       * @default ~/.my.cnf
+       */
+      config_file: string;
+      /** Hostname */
+      hostname: string;
+      /** Ignore Schemas */
+      ignore_schemas?: string | null;
+      /**
+       * Min Uptime Days
+       * @default 7
+       */
+      min_uptime_days: number;
+      /**
+       * Quiet Summary
+       * @default false
+       */
+      quiet_summary: boolean;
+      /** Schemas */
+      schemas?: string | null;
+      /** Service Id */
+      service_id: number;
+      /** Tables */
+      tables?: string | null;
+      /** Task Name */
+      task_name: string;
+    };
   };
   responses: never;
   parameters: never;
@@ -17112,6 +17249,221 @@ export interface operations {
         };
         content: {
           'application/json': components['schemas']['topology__TopologyResultResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  unused_indexes__list_paginated_api_apps_unused_indexes__get: {
+    parameters: {
+      query?: {
+        offset?: number;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__PaginatedResponse_BaseTaskResponse_'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  unused_indexes__create_api_apps_unused_indexes__post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['unused_indexes__UnusedIndexesForm'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__BaseTaskResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  unused_indexes_get_schema_api_apps_unused_indexes_schema_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__AppSchema'];
+        };
+      };
+    };
+  };
+  unused_indexes__detail_api_apps_unused_indexes__task_name__get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__BaseTaskResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  unused_indexes__update_api_apps_unused_indexes__task_name__put: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['unused_indexes__UnusedIndexesForm'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__BaseTaskResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  unused_indexes__delete_api_apps_unused_indexes__task_name__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  unused_indexes_unused_indexes_api_execute_api_apps_unused_indexes__task_name__execute_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['framework__TaskExecuteWrite'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__TaskExecutionResponse'];
         };
       };
       /** @description Validation Error */

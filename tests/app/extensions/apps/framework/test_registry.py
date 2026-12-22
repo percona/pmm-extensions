@@ -1464,9 +1464,9 @@ class TestSchedulingOwners:
         assert get_app_registry().owner_offers_scheduling(owner) is False
 
     def test_unschedulable_task_owners(self) -> None:
-        """Report exactly the restore owners as the set the startup sweep covers."""
+        """Report the restore owners and UNUSED_INDEXES as the swept set."""
         assert get_app_registry().unschedulable_task_owners() == frozenset(
-            {RESTORES_OWNER, RESTORE_MONGO_OWNER}
+            {RESTORES_OWNER, RESTORE_MONGO_OWNER, "UNUSED_INDEXES"}
         )
 
     def test_a_shared_owner_needs_every_app_to_offer_scheduling(self) -> None:
