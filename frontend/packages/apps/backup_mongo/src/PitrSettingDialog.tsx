@@ -96,7 +96,7 @@ export function savedNotice(
       return { message: `${saved}; applying to the cluster`, variant: 'info' };
     case 'failed':
       return {
-        message: `${saved}, but it was not applied: ${setting.apply_detail ?? 'the apply failed'}`,
+        message: `${saved}, but the apply did not complete successfully: ${setting.apply_detail ?? 'the apply failed'}`,
         variant: 'error',
       };
     default:

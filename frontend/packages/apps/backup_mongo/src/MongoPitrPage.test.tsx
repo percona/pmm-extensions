@@ -226,7 +226,9 @@ describe('PitrSettingDialog', () => {
 describe('savedNotice', () => {
   it('never announces a failed apply as in progress', () => {
     expect(savedNotice('prod-rs0', CLUSTER_SETTING)).toEqual({
-      message: expect.stringContaining('was not applied: The apply run ended failed'),
+      message: expect.stringContaining(
+        'the apply did not complete successfully: The apply run ended failed',
+      ),
       variant: 'error',
     });
   });

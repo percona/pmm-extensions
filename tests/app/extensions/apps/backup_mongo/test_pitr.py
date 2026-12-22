@@ -191,11 +191,13 @@ class TestScope:
             service_id=1,
             hostname="rs0-a-node",
             credentials_path="/creds/uri",
+            revision=3,
         )
 
         task = build_pitr_apply_task(setting, "rs0-a")
 
         assert task.data["meta"]["target"] == "rs0-a-node"
+        assert task.data["meta"]["_pitr_revision"] == 3  # noqa: PLR2004
         assert task.data["backup_type"] == PITR_APPLY_TASK_TYPE
         assert task.data["payload"].endswith("/pbm_pitr_payload")
         assert yaml.safe_load(task.data["meta"]["config"]) == {
@@ -633,6 +635,70 @@ class TestUnconfirmedApplies:
 
         assert scope.setting is not None
         assert scope.setting.apply_status == PitrApplyStatus.APPLYING
+
+    @pytest.mark.asyncio
+    async def test_a_lost_execute_answer_finds_its_tagged_run(self, session) -> None:
+        """Recover the run tagged with the save's revision."""
+        name = apply_task_name(PitrScopeKind.CLUSTER, _CLUSTER)
+        runs: dict[str, list[dict[str, Any]]] = {}
+        inventory_api, tasks_api = self._apis(runs=runs)
+        tasks_api.post = AsyncMock(side_effect=[{}, OSError("connection reset")])
+        await self._save(session, inventory_api, tasks_api)
+        runs[task_path(name, "/history/")] = [
+            {
+                "id": 9,
+                "status": "success",
+                "created_at": utc_now().isoformat(),
+                "execution_request": {"meta": {"_pitr_revision": 1}},
+            }
+        ]
+
+        scope = await get_service_pitr_scope(1, session, inventory_api, tasks_api)
+
+        assert scope.setting is not None
+        assert scope.setting.apply_status == PitrApplyStatus.APPLIED
+
+    @pytest.mark.asyncio
+    async def test_a_failed_run_of_the_same_second_is_not_taken_for_the_lost_one(
+        self, session
+    ) -> None:
+        """Match by revision: a same-second run of an earlier save is not the retry's."""
+        name = apply_task_name(PitrScopeKind.CLUSTER, _CLUSTER)
+        runs: dict[str, list[dict[str, Any]]] = {}
+        inventory_api, tasks_api = self._apis(
+            history={5: {"status": "failed"}}, runs=runs
+        )
+        tasks_api.post = AsyncMock(
+            side_effect=[{}, {"id": 5}, {}, OSError("connection reset")]
+        )
+        first = await self._save(session, inventory_api, tasks_api)
+        assert first.setting is not None
+        assert first.setting.apply_status == PitrApplyStatus.FAILED
+
+        retry = await self._save(session, inventory_api, tasks_api, enabled=False)
+
+        assert retry.setting is not None
+        retry_task = tasks_api.post.call_args_list[2].kwargs["json"]
+        assert retry_task["data"]["meta"]["_pitr_revision"] == 2  # noqa: PLR2004
+        # The newest run is still the first save's failed one, recorded in the
+        # very second the retry was saved.
+        runs[task_path(name, "/history/")] = [
+            {
+                "id": 5,
+                "status": "failed",
+                "created_at": retry.setting.saved_at.isoformat(),
+                "execution_request": {"meta": {"_pitr_revision": 1}},
+            }
+        ]
+
+        scope = await get_service_pitr_scope(1, session, inventory_api, tasks_api)
+
+        assert scope.setting is not None
+        assert scope.setting.apply_status == PitrApplyStatus.APPLYING
+        tasks_api.post.reset_mock()
+        with pytest.raises(HTTPConflictException, match="still running"):
+            await self._save(session, inventory_api, tasks_api)
+        tasks_api.post.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_refuses_a_save_for_a_scope_the_service_left(self, session) -> None:

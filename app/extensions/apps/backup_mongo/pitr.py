@@ -104,6 +104,11 @@ PITR_APPLY_TASK_TYPE = "pbm_pitr"
 _APPLY_TASK_PREFIX = "mongodb-pitr"
 _APPLY_REQUIREMENTS = "PyYAML"
 _SCOPE_DIGEST_LENGTH = 16
+#: ``data.meta`` key tagging an apply run with the setting revision it applies.
+#: The Tasks API copies ``data.meta`` into each run's ``execution_request.meta``,
+#: so a recovered run can be matched to the save that dispatched it. The leading
+#: underscore keeps it out of the executor's dispatch meta.
+_REVISION_META_KEY = "_pitr_revision"
 
 
 class PitrApplyStatus(StrEnum):
@@ -261,7 +266,10 @@ def build_pitr_apply_task(
 ) -> TaskWrite:
     """Build the ``run-python`` task that applies a stored PITR setting.
 
-    :param setting: The stored setting.
+    The task's meta is tagged with the setting's revision (``_pitr_revision``), so
+    every run it starts records which save dispatched it.
+
+    :param setting: The stored setting, at the revision this save claimed.
     :param service_name: The inventory name of the service the setting was saved
         from, stamped as ``_service_name`` when known.
     :return: The apply task envelope.
@@ -277,7 +285,7 @@ def build_pitr_apply_task(
     config: dict[str, Any] = {"pitr": pitr}
     if setting.credentials_path:
         config["credentials_path"] = setting.credentials_path
-    return build_run_python_task(
+    task = build_run_python_task(
         name=apply_task_name(setting.scope_kind, setting.scope_value),
         owner=OWNER,
         target=setting.hostname,
@@ -287,6 +295,8 @@ def build_pitr_apply_task(
         service_name=service_name,
         extra_data={"backup_type": PITR_APPLY_TASK_TYPE},
     )
+    task.data["meta"][_REVISION_META_KEY] = setting.revision
+    return task
 
 
 async def list_mongodb_services(inventory_api: InventoryAPI) -> list[dict[str, Any]]:
@@ -380,17 +390,39 @@ def _saved_at(setting: MongoPitrSetting) -> datetime:
     return make_datetime_utc(setting.updated_at or setting.created_at)
 
 
+def _revision_tag(run: Mapping[str, Any]) -> Any:
+    """Return the ``_pitr_revision`` tag of an apply run, or ``None`` if untagged."""
+    request = run.get("execution_request")
+    meta = request.get("meta") if isinstance(request, dict) else None
+    return meta.get(_REVISION_META_KEY) if isinstance(meta, dict) else None
+
+
+def _is_revision(tag: Any, revision: int) -> bool:
+    """Return whether a run's revision tag names ``revision``."""
+    if isinstance(tag, bool):
+        return False
+    try:
+        return int(tag) == revision
+    except TypeError, ValueError:
+        return False
+
+
 async def _find_apply_run(
     setting: MongoPitrSetting, tasks_api: TaskAPI
 ) -> Mapping[str, Any] | None:
     """Return the scope's apply run started by the latest save, if one exists.
 
     Recovers the run when the save could not confirm it: ``/execute`` may have
-    accepted it even though its response was lost.
+    accepted it even though its response was lost. The newest run is matched by
+    the revision it is tagged with (``_pitr_revision``), since timestamps alone
+    cannot tell apart two saves made in the same second. A run without the tag
+    (recorded before runs were tagged) falls back to being matched when it was
+    created at or after the save.
 
     :param setting: The stored setting.
     :param tasks_api: The Tasks API client.
-    :return: The newest apply run created at or after the save, else ``None``.
+    :return: The newest apply run if it belongs to the setting's revision, else
+        ``None``.
     """
     saved_at = _saved_at(setting)
     try:
@@ -410,6 +442,9 @@ async def _find_apply_run(
     latest = items[0] if items and isinstance(items[0], dict) else None
     if latest is None:
         return None
+    tag = _revision_tag(latest)
+    if tag is not None:
+        return latest if _is_revision(tag, setting.revision) else None
     created_raw = latest.get("created_at")
     try:
         created_at = UTC_DATETIME_ADAPTER.validate_python(created_raw)
