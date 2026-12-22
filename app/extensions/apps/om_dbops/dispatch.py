@@ -63,7 +63,8 @@ __all__ = [
 EXEC_ARTIFACT_TASK = "exec-artifact"
 #: The interpreter ``exec-artifact`` invokes the script with. Plain ``bash``, not
 #: ``sudo bash``: the ``createUser`` step is an unprivileged client call to a
-#: running mongod, so it needs no elevation.
+#: running mongod, so it needs no elevation. A step that needs root runs under a
+#: ``sudo`` interpreter instead, as ``om_bootstrap`` dispatches its host steps.
 INTERPRETER = "bash"
 #: The ``artifact_base_dirs`` discriminator ``om_dbops`` registers
 #: :func:`step_scripts_dir` under -- see ``app.py``.

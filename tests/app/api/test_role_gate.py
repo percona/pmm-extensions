@@ -92,6 +92,7 @@ SERVICE_PRINCIPAL_ROUTES: Final = frozenset(
         ("extensions", "POST", "/api/apps/om_bootstrap/runs/{run_id}:cancel"),
         # pmm-managed: the om_dbops app runs the managed user steps.
         ("extensions", "POST", "/api/apps/om_dbops/runs"),
+        ("extensions", "POST", "/api/apps/om_dbops/drop-runs"),
         # Inventory syncers.
         ("inventory", "POST", "/nodes/"),
         ("inventory", "PUT", "/nodes/{node_id}"),
