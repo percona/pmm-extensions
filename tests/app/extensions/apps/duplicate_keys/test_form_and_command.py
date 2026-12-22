@@ -20,9 +20,15 @@ import shlex
 import pydantic
 import pytest
 
+from app.core.exceptions import HTTPBadRequestException
 from app.extensions.apps.duplicate_keys.models import DuplicateKeysForm
-from app.extensions.apps.duplicate_keys.spec import build_duplicate_keys_spec
+from app.extensions.apps.duplicate_keys.spec import (
+    build_connection_args,
+    build_duplicate_keys_spec,
+)
+from app.extensions.apps.framework.form_dsl import AppFormModel
 from app.extensions.apps.framework.spec import ResolvedEntities
+from app.extensions.inventory import CreatedService
 from app.inventory.models import ServiceTypeEnum
 from tests.app.factories import CreatedNodeFactory, CreatedServiceFactory
 
@@ -95,6 +101,38 @@ def test_local_service_without_port_uses_the_socket() -> None:
     spec = build_duplicate_keys_spec(_form(databases="x"), _resolved("localhost", None))
     assert "--host" not in spec.args
     assert "--port" not in spec.args
+
+
+@pytest.mark.parametrize(
+    ("service", "message"),
+    [
+        (None, "MySQL service selection is required"),
+        (
+            CreatedServiceFactory.build(node=None, type=ServiceTypeEnum.MYSQL),
+            "service has no node",
+        ),
+    ],
+)
+def test_missing_service_or_node_is_rejected(
+    service: CreatedService | None, message: str
+) -> None:
+    """Reject incomplete inventory data rather than target an unintended host."""
+    resolved = ResolvedEntities(service=service, entities={})
+    with pytest.raises(HTTPBadRequestException, match=message):
+        build_duplicate_keys_spec(_form(), resolved)
+
+
+def test_connection_args_reject_service_without_node() -> None:
+    """Reject missing node data when building connection arguments directly."""
+    service = CreatedServiceFactory.build(node=None, type=ServiceTypeEnum.MYSQL)
+    with pytest.raises(HTTPBadRequestException, match="service has no node"):
+        build_connection_args(service)
+
+
+def test_spec_rejects_another_form_type() -> None:
+    """Reject a form that does not belong to Duplicate Keys."""
+    with pytest.raises(TypeError, match="DuplicateKeysForm"):
+        build_duplicate_keys_spec(AppFormModel(), _resolved())
 
 
 def test_a_name_cannot_break_out_of_its_argument() -> None:
