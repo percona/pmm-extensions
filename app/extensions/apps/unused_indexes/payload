@@ -92,20 +92,23 @@ def unused_indexes(
 ) -> list[tuple[str, str, str]]:
     """Give the sorted list of (schema, table, index) that the instance never used."""
     excluded = list(SYSTEM_SCHEMAS) + sorted(set(ignore_schemas) - set(SYSTEM_SCHEMAS))
+    excluded_placeholders = ", ".join(["%s"] * len(excluded))
     filters = [
         FK_BACKED_INDEX,
         FK_REFERENCED_INDEX,
-        f"ui.object_schema NOT IN ({', '.join(['%s'] * len(excluded))})",
+        f"ui.object_schema NOT IN ({excluded_placeholders})",
     ]
     params = list(excluded)
     for column, values in (("object_schema", schemas), ("object_name", tables)):
         if values:
-            filters.append(f"ui.{column} IN ({', '.join(['%s'] * len(values))})")
+            placeholders = ", ".join(["%s"] * len(values))
+            filters.append(f"ui.{column} IN ({placeholders})")
             params.extend(sorted(values))
     query = (
         "SELECT ui.object_schema, ui.object_name, ui.index_name"
         " FROM sys.schema_unused_indexes ui"
-        f" WHERE {' AND '.join(filters)}"
+        " WHERE "
+        + " AND ".join(filters)
     )
     with connection.cursor() as cursor:
         cursor.execute(query, params)
@@ -169,7 +172,10 @@ def main() -> int:
 
     if not quiet:
         print(f"Unused indexes: {len(candidates)}\n" + "=" * 80)
-        print(f"{'SCHEMA':<20} | {'TABLE':<30} | {'INDEX NAME':<25}\n" + "-" * 80)
+        print(
+            "{:<20} | {:<30} | {:<25}\n".format("SCHEMA", "TABLE", "INDEX NAME")
+            + "-" * 80
+        )
         for schema, table, index in candidates:
             print(f"{schema:<20} | {table:<30} | {index:<25}")
         print("=" * 80)
