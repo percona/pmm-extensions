@@ -1557,6 +1557,85 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/apps/duplicate_keys/': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List */
+    get: operations['duplicate_keys__list_paginated_api_apps_duplicate_keys__get'];
+    put?: never;
+    /** Create */
+    post: operations['duplicate_keys__create_api_apps_duplicate_keys__post'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/duplicate_keys/schema': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get Schema
+     * @description Return the plugin schema captured at registration time.
+     *
+     *     :return: The plugin schema instance.
+     */
+    get: operations['duplicate_keys_get_schema_api_apps_duplicate_keys_schema_get'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/duplicate_keys/{task_name}': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Detail */
+    get: operations['duplicate_keys__detail_api_apps_duplicate_keys__task_name__get'];
+    /** Update */
+    put: operations['duplicate_keys__update_api_apps_duplicate_keys__task_name__put'];
+    post?: never;
+    /** Delete */
+    delete: operations['duplicate_keys__delete_api_apps_duplicate_keys__task_name__delete'];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/duplicate_keys/{task_name}/execute': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Duplicate Keys Api Execute
+     * @description Resolve, dispatch, and wrap a standard task execution.
+     */
+    post: operations['duplicate_keys_duplicate_keys_api_execute_api_apps_duplicate_keys__task_name__execute_post'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/apps/inventory/': {
     parameters: {
       query?: never;
@@ -7678,6 +7757,42 @@ export interface components {
       snippet_filename: string;
       /** Task Id */
       task_id?: number | null;
+      /** Task Name */
+      task_name: string;
+    };
+    /**
+     * DuplicateKeysForm
+     * @description Declare the create/update body and ``GET /schema`` source for Duplicate Keys.
+     *
+     *     The task runs ``pt-duplicate-key-checker`` against the selected MySQL
+     *     service. The tool only reads table definitions: it prints ``ALTER TABLE ...
+     *     DROP`` suggestions and never runs them, so no field here changes data.
+     *
+     *     :param service_id: The Inventory id of the target MySQL service.
+     *     :param databases: Comma-separated databases to check; empty checks every
+     *         database except the system ones.
+     *     :param tables: Comma-separated tables to check; empty checks every table.
+     */
+    duplicate_keys__DuplicateKeysForm: {
+      /**
+       * Alert On Fail
+       * @default false
+       */
+      alert_on_fail: boolean;
+      /**
+       * Databases
+       * @default
+       */
+      databases: string;
+      /** Hostname */
+      hostname: string;
+      /** Service Id */
+      service_id: number;
+      /**
+       * Tables
+       * @default
+       */
+      tables: string;
       /** Task Name */
       task_name: string;
     };
@@ -14985,6 +15100,225 @@ export interface operations {
         };
         content: {
           'application/json': components['schemas']['framework__ScriptPreviewResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  duplicate_keys__list_paginated_api_apps_duplicate_keys__get: {
+    parameters: {
+      query?: {
+        offset?: number;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__PaginatedResponse_BaseTaskResponse_'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  duplicate_keys__create_api_apps_duplicate_keys__post: {
+    parameters: {
+      query?: {
+        check_connectivity?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['duplicate_keys__DuplicateKeysForm'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__BaseTaskResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  duplicate_keys_get_schema_api_apps_duplicate_keys_schema_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__AppSchema'];
+        };
+      };
+    };
+  };
+  duplicate_keys__detail_api_apps_duplicate_keys__task_name__get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__BaseTaskResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  duplicate_keys__update_api_apps_duplicate_keys__task_name__put: {
+    parameters: {
+      query?: {
+        check_connectivity?: boolean;
+      };
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['duplicate_keys__DuplicateKeysForm'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__BaseTaskResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  duplicate_keys__delete_api_apps_duplicate_keys__task_name__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  duplicate_keys_duplicate_keys_api_execute_api_apps_duplicate_keys__task_name__execute_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['framework__TaskExecuteWrite'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__TaskExecutionResponse'];
         };
       };
       /** @description Validation Error */

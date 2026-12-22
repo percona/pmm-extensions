@@ -6438,6 +6438,48 @@
         "title": "DipperExecutionResponse",
         "type": "object"
       },
+      "duplicate_keys__DuplicateKeysForm": {
+        "additionalProperties": false,
+        "description": "Declare the create/update body and ``GET /schema`` source for Duplicate Keys.\n\nThe task runs ``pt-duplicate-key-checker`` against the selected MySQL\nservice. The tool only reads table definitions: it prints ``ALTER TABLE ...\nDROP`` suggestions and never runs them, so no field here changes data.\n\n:param service_id: The Inventory id of the target MySQL service.\n:param databases: Comma-separated databases to check; empty checks every\n    database except the system ones.\n:param tables: Comma-separated tables to check; empty checks every table.",
+        "properties": {
+          "alert_on_fail": {
+            "default": false,
+            "title": "Alert On Fail",
+            "type": "boolean"
+          },
+          "databases": {
+            "default": "",
+            "title": "Databases",
+            "type": "string"
+          },
+          "hostname": {
+            "minLength": 1,
+            "title": "Hostname",
+            "type": "string"
+          },
+          "service_id": {
+            "title": "Service Id",
+            "type": "integer"
+          },
+          "tables": {
+            "default": "",
+            "title": "Tables",
+            "type": "string"
+          },
+          "task_name": {
+            "minLength": 1,
+            "title": "Task Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_name",
+          "hostname",
+          "service_id"
+        ],
+        "title": "DuplicateKeysForm",
+        "type": "object"
+      },
       "framework__AltersTaskResponseCreate": {
         "description": "Represent the create response for an alters task group, carrying the post-creation connectivity warning.",
         "properties": {
@@ -20084,6 +20126,323 @@
         "summary": "Dipper Api Script Preview",
         "tags": [
           "dipper"
+        ]
+      }
+    },
+    "/api/apps/duplicate_keys/": {
+      "get": {
+        "operationId": "duplicate_keys__list_paginated_api_apps_duplicate_keys__get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__PaginatedResponse_BaseTaskResponse_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List",
+        "tags": [
+          "duplicate_keys"
+        ]
+      },
+      "post": {
+        "operationId": "duplicate_keys__create_api_apps_duplicate_keys__post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "check_connectivity",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Check Connectivity",
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/duplicate_keys__DuplicateKeysForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__BaseTaskResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create",
+        "tags": [
+          "duplicate_keys"
+        ]
+      }
+    },
+    "/api/apps/duplicate_keys/schema": {
+      "get": {
+        "description": "Return the plugin schema captured at registration time.\n\n:return: The plugin schema instance.",
+        "operationId": "duplicate_keys_get_schema_api_apps_duplicate_keys_schema_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__AppSchema"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Schema",
+        "tags": [
+          "duplicate_keys"
+        ]
+      }
+    },
+    "/api/apps/duplicate_keys/{task_name}": {
+      "delete": {
+        "operationId": "duplicate_keys__delete_api_apps_duplicate_keys__task_name__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete",
+        "tags": [
+          "duplicate_keys"
+        ]
+      },
+      "get": {
+        "operationId": "duplicate_keys__detail_api_apps_duplicate_keys__task_name__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__BaseTaskResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Detail",
+        "tags": [
+          "duplicate_keys"
+        ]
+      },
+      "put": {
+        "operationId": "duplicate_keys__update_api_apps_duplicate_keys__task_name__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "check_connectivity",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Check Connectivity",
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/duplicate_keys__DuplicateKeysForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__BaseTaskResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update",
+        "tags": [
+          "duplicate_keys"
+        ]
+      }
+    },
+    "/api/apps/duplicate_keys/{task_name}/execute": {
+      "post": {
+        "description": "Resolve, dispatch, and wrap a standard task execution.",
+        "operationId": "duplicate_keys_duplicate_keys_api_execute_api_apps_duplicate_keys__task_name__execute_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_name",
+            "required": true,
+            "schema": {
+              "title": "Task Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/framework__TaskExecuteWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/framework__TaskExecutionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Duplicate Keys Api Execute",
+        "tags": [
+          "duplicate_keys"
         ]
       }
     },

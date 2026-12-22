@@ -1,0 +1,142 @@
+{
+  "capabilities": {
+    "alert_on_fail": true,
+    "chaining": false,
+    "pii_anonymization": false,
+    "scheduling": false,
+    "stats": false
+  },
+  "description": "Find duplicate and redundant indexes and foreign keys on a MySQL server.",
+  "display_name": "Duplicate Keys",
+  "forms": [
+    {
+      "advanced": false,
+      "collapsed_by_default": false,
+      "collapsible": false,
+      "fields": [
+        {
+          "label": "Task Name",
+          "min_length": 1,
+          "name": "task_name",
+          "required": true,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "label": "Execution Host",
+          "name": "hostname",
+          "required": true,
+          "target_service": "service_id",
+          "type": "host"
+        },
+        {
+          "label": "MySQL Service",
+          "name": "service_id",
+          "required": true,
+          "service_types": [
+            "mysql"
+          ],
+          "type": "service"
+        },
+        {
+          "default": "",
+          "description": "Databases to check, separated by commas. Empty checks every database except mysql, sys, information_schema and performance_schema.",
+          "label": "Databases",
+          "name": "databases",
+          "required": false,
+          "sensitive": false,
+          "type": "string"
+        },
+        {
+          "default": "",
+          "description": "Tables to check, separated by commas, as table or database.table. Empty checks every table.",
+          "label": "Tables",
+          "name": "tables",
+          "required": false,
+          "sensitive": false,
+          "type": "string"
+        }
+      ],
+      "render_after_submit": false,
+      "title": "Task"
+    }
+  ],
+  "item_display_name": "duplicate key check",
+  "item_display_name_plural": "duplicate key checks",
+  "list_view": {
+    "columns": [
+      {
+        "key": "name",
+        "label": "Name",
+        "sortable": true
+      },
+      {
+        "format": "status",
+        "key": "status",
+        "label": "Status",
+        "sortable": false
+      },
+      {
+        "format": "relative",
+        "key": "created_at",
+        "label": "Created",
+        "sortable": false
+      },
+      {
+        "format": "relative",
+        "key": "last_executed_at",
+        "label": "Last Executed",
+        "sortable": false
+      },
+      {
+        "key": "created_by",
+        "label": "Created By",
+        "sortable": false
+      }
+    ],
+    "overview_hidden_fields": []
+  },
+  "name": "duplicate_keys",
+  "task_statuses": [
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "failed"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "pending"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "running"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "success"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stopped"
+    },
+    {
+      "output_available": false,
+      "terminal": true,
+      "value": "lost"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stale"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "unlaunchable"
+    }
+  ]
+}
