@@ -47,7 +47,7 @@ and skips what :func:`~app.core.encryption.is_encrypted` already accepts.
 What a response may show is decided here too. :func:`publish_masked_args`
 replaces the raw arguments with the copy that may be shown, and
 :func:`withhold_download_reference` drops the ``meta`` keys a response never
-publishes.
+publishes, along with every quote of their values elsewhere in the request.
 """
 
 __all__ = [
@@ -62,22 +62,28 @@ __all__ = [
     "MASKED_ARGS_META_KEY",
     "PAYLOAD_LEAF",
     "REDACTED_LEAF",
+    "SNIPPET_SOURCE_META_KEY",
     "TASKS_CLIENT_LOG_POLICY",
     "WITHHELD_ARGS_PLACEHOLDER",
+    "WITHHELD_PLACEHOLDER",
     "decrypt_request_leaves",
     "encrypt_request_leaves",
     "publish_masked_args",
     "redact_request_leaves",
     "redact_request_leaves_for_log",
     "reencrypt_request_leaves",
+    "withheld_download_values",
     "withhold_download_reference",
+    "withhold_quoted_values",
 ]
 
 import json
 import logging
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
+from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from app.core.encryption import decrypt, DecryptionError, encrypt, is_encrypted
 
@@ -131,15 +137,21 @@ MASKED_ARGS_META_KEY: Final = "_masked_args"
 #: predicate deciding whether two requests are the same run skips these.
 DISPLAY_ONLY_META_KEYS: Final = (MASKED_ARGS_META_KEY,)
 
+#: What a response shows in place of a value it withholds.
+WITHHELD_PLACEHOLDER: Final = "<withheld>"
+
 #: What a response shows for ``meta.args`` when a run recorded arguments and no
 #: masked copy of them, so nothing can tell which of them are credentials.
-WITHHELD_ARGS_PLACEHOLDER: Final = "<withheld>"
+WITHHELD_ARGS_PLACEHOLDER: Final = WITHHELD_PLACEHOLDER
+
+#: The ``meta`` key holding the signed URL an executor downloads a run's script from.
+SNIPPET_SOURCE_META_KEY: Final = "snippet_source"
 
 #: ``meta`` keys a response never publishes: the signed URL an executor downloads
 #: a run's script from, and that script's MD5. The URL is the only credential
 #: its download asks for while it is valid, and the MD5 pins the script's whole
 #: content.
-DOWNLOAD_REFERENCE_META_KEYS: Final = ("snippet_source", "md5_checksum")
+DOWNLOAD_REFERENCE_META_KEYS: Final = (SNIPPET_SOURCE_META_KEY, "md5_checksum")
 
 #: What a log line shows in place of a protected leaf's value.
 REDACTED_LEAF: Final = "<redacted>"
@@ -303,18 +315,78 @@ def publish_masked_args(document: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+def withheld_download_values(meta: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Return the script download reference values a run's ``meta`` holds.
+
+    The last path segment of the URL under :data:`SNIPPET_SOURCE_META_KEY` is
+    returned too: in a signed download URL it is the token, so a quote of the
+    URL in another form, such as under another host after a redirect, still
+    withholds it.
+
+    :param meta: The run's execution-request ``meta``, or ``None`` when it has none.
+    :return: Each non-empty string held under :data:`DOWNLOAD_REFERENCE_META_KEYS`,
+        in that order, then the URL's last path segment when it has one.
+    """
+    if not isinstance(meta, Mapping):
+        return ()
+    values = [
+        value
+        for key in DOWNLOAD_REFERENCE_META_KEYS
+        if isinstance(value := meta.get(key), str) and value
+    ]
+    source = meta.get(SNIPPET_SOURCE_META_KEY)
+    if isinstance(source, str) and (token := PurePosixPath(urlsplit(source).path).name):
+        values.append(token)
+    return tuple(values)
+
+
+def withhold_quoted_values(value: Any, withheld: Sequence[str]) -> Any:
+    """Return ``value`` with every quote of a withheld string replaced.
+
+    Strings nested in mappings and lists are rewritten too, so the text an
+    executor recorded about a run, such as an event naming the URL a download
+    failed from, quotes none of them.
+
+    :param value: A JSON-shaped value: a string, a mapping, a list or a scalar.
+    :param withheld: The strings to replace with :data:`WITHHELD_PLACEHOLDER`.
+    :return: A copy of ``value`` quoting none of ``withheld``; a scalar other
+        than a string is returned as it is.
+    """
+    match value:
+        case str():
+            for text in withheld:
+                value = value.replace(text, WITHHELD_PLACEHOLDER)
+            return value
+        case Mapping():
+            return {
+                key: withhold_quoted_values(item, withheld)
+                for key, item in value.items()
+            }
+        case list():
+            return [withhold_quoted_values(item, withheld) for item in value]
+        case _:
+            return value
+
+
 def withhold_download_reference(document: Mapping[str, Any]) -> dict[str, Any]:
     """Return ``document`` without the ``meta`` keys a response never publishes.
 
+    Each of their values, and the download URL's token, is also replaced with
+    :data:`WITHHELD_PLACEHOLDER` wherever else the document quotes it, such as in
+    the executor events under ``tracking`` (:func:`withheld_download_values`).
     Applying this to its own output changes nothing, which the PMM Extensions
     gateway relies on when it re-validates a response the Tasks service already
     published.
 
     :param document: The dumped execution request about to be serialised.
     :return: A copy of ``document`` whose ``meta`` carries none of
-        :data:`DOWNLOAD_REFERENCE_META_KEYS`.
+        :data:`DOWNLOAD_REFERENCE_META_KEYS` and which quotes none of their values
+        or the URL's token.
     """
-    result = dict(document)
+    withheld = withheld_download_values(document.get("meta"))
+    result = {
+        key: withhold_quoted_values(value, withheld) for key, value in document.items()
+    }
     meta = result.get("meta")
     if isinstance(meta, Mapping):
         result["meta"] = {

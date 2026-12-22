@@ -100,6 +100,9 @@ class TaskHistoryResponse(TaskHistoryBase, BaseSQLModel):
     read stay ``null``, and an empty value is published as it stands.
     ``execution_request.meta.snippet_source`` and ``meta.md5_checksum``, the URL a
     run's script is downloaded from and its checksum, are never published.
+    ``<withheld>`` stands in for either, and for the URL's last path segment, which
+    is its token, wherever else the request quotes them, such as in an executor's
+    events under ``tracking``.
 
     :param execution_request: The request that triggered the task execution.
     :param status: The status of the task execution.
@@ -225,8 +228,9 @@ class TaskHistoryResponse(TaskHistoryBase, BaseSQLModel):
     def _withhold_download_reference(self) -> Self:
         """Drop the script's download URL and checksum from the published request.
 
-        A replacement rather than an in-place edit, for the reason given in
-        :meth:`_redact_unreadable_request_leaves`.
+        Every quote of either value, or of the URL's token, elsewhere in the
+        request is replaced too. A replacement rather than an in-place edit, for
+        the reason given in :meth:`_redact_unreadable_request_leaves`.
 
         :return: This response, carrying none of
             :data:`~app.tasks.execution_request_secrets.DOWNLOAD_REFERENCE_META_KEYS`.
