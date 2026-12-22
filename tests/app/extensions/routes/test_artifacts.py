@@ -27,6 +27,7 @@ from fastapi import status
 
 from app.core.exceptions import HTTPNotFoundException
 from app.core.security import crypto_timestamp_serializer
+from app.extensions.apps.dipper.constants import ARTIFACT_TYPE_DIPPER
 from app.extensions.apps.framework.base import BaseApp
 from app.extensions.apps.om_bootstrap.dispatch import ARTIFACT_TYPE, step_scripts_dir
 from app.extensions.artifact_constants import (
@@ -43,6 +44,9 @@ from app.extensions.snippets.constants import ARTIFACT_TYPE_SNIPPET
 _SNIPPETS_DIR_TARGET = "app.extensions.snippets.config.snippets_settings.SNIPPETS_DIR"
 _OM_BOOTSTRAP_TEMPDIR_TARGET = "app.extensions.apps.om_bootstrap.dispatch.gettempdir"
 _STEP_SCRIPT = b"#!/bin/sh\necho step\n"
+#: The artifact types allowed to serve one file to many downloads: files a person
+#: authored ahead of any run, which carry no secret of the run that fetches them.
+_REUSABLE_ARTIFACT_TYPES = frozenset({ARTIFACT_TYPE_SNIPPET, ARTIFACT_TYPE_DIPPER})
 
 
 def _make_token(payload: dict, salt: str = ARTIFACT_DOWNLOAD_SALT) -> str:
@@ -174,6 +178,20 @@ class TestCollectSingleUseTypes:
         )
 
         assert collect_single_use_types() == {"once", "twice"}
+
+    def test_only_allowlisted_artifact_types_are_reusable(self) -> None:
+        """Assert every registered type outside the allowlist is single-use.
+
+        A type whose files an app writes for a run can carry that run's secrets,
+        so a new type fails here until it is declared single-use or added to
+        ``_REUSABLE_ARTIFACT_TYPES``.
+        """
+        single_use = collect_single_use_types()
+        reusable = collect_base_dirs().keys() - single_use
+
+        assert ARTIFACT_TYPE in single_use
+        assert ARTIFACT_TYPE_SNIPPET in reusable
+        assert reusable <= _REUSABLE_ARTIFACT_TYPES
 
 
 class TestClaimSingleUseArtifact:
