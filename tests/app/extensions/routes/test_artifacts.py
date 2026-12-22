@@ -15,10 +15,13 @@
 
 """Define tests for the app.extensions.routes.artifacts module."""
 
+import asyncio
+import hashlib
 import time
 from pathlib import Path
 from unittest.mock import patch
 
+import aiofiles.os
 import pytest
 from fastapi import status
 
@@ -39,10 +42,20 @@ from app.extensions.snippets.constants import ARTIFACT_TYPE_SNIPPET
 
 _SNIPPETS_DIR_TARGET = "app.extensions.snippets.config.snippets_settings.SNIPPETS_DIR"
 _OM_BOOTSTRAP_TEMPDIR_TARGET = "app.extensions.apps.om_bootstrap.dispatch.gettempdir"
+_STEP_SCRIPT = b"#!/bin/sh\necho step\n"
 
 
 def _make_token(payload: dict, salt: str = ARTIFACT_DOWNLOAD_SALT) -> str:
     return crypto_timestamp_serializer.dumps(payload, salt=salt)
+
+
+def _md5(content: bytes) -> str:
+    """Return the MD5 hex digest a download token carries for ``content``.
+
+    :param content: The artifact's bytes.
+    :return: Their MD5 hex digest.
+    """
+    return hashlib.md5(content, usedforsecurity=False).hexdigest()
 
 
 class TestCollectBaseDirs:
@@ -166,27 +179,132 @@ class TestCollectSingleUseTypes:
 class TestClaimSingleUseArtifact:
     """Cover the atomic claim that lets one request serve a single-use artifact."""
 
-    def test_moves_the_file_aside_keeping_its_stem_and_suffix(self, tmp_path) -> None:
-        """Leave nothing at the old name and keep the bytes under the claimed one."""
-        script = tmp_path / "run_host_step.sh"
-        script.write_text("#!/bin/sh\n")
+    pytestmark = pytest.mark.asyncio
 
-        claimed = _claim_single_use_artifact(script)
+    @pytest.fixture
+    def script(self, tmp_path) -> Path:
+        """Write a step script into ``tmp_path``.
+
+        :param tmp_path: The test's scratch directory.
+        :return: The script's path.
+        """
+        script = tmp_path / "run_host_step.sh"
+        script.write_bytes(_STEP_SCRIPT)
+        return script
+
+    async def test_moves_the_file_aside_keeping_its_stem_and_suffix(
+        self, script
+    ) -> None:
+        """Leave nothing at the old name and keep the bytes under the claimed one."""
+        claimed = await _claim_single_use_artifact(script, _md5(_STEP_SCRIPT))
 
         assert not script.exists()
-        assert claimed.parent == tmp_path
+        assert claimed.parent == script.parent
         assert claimed.name.startswith("run_host_step.")
         assert claimed.suffix == ".sh"
-        assert claimed.read_text() == "#!/bin/sh\n"
+        assert claimed.read_bytes() == _STEP_SCRIPT
 
-    def test_a_request_losing_the_race_answers_404(self, tmp_path) -> None:
+    async def test_a_request_losing_the_race_answers_404(self, script) -> None:
         """Refuse a claim on a file another request already claimed."""
-        script = tmp_path / "run_host_step.sh"
-        script.write_text("#!/bin/sh\n")
-        _claim_single_use_artifact(script)
+        await _claim_single_use_artifact(script, _md5(_STEP_SCRIPT))
 
         with pytest.raises(HTTPNotFoundException):
-            _claim_single_use_artifact(script)
+            await _claim_single_use_artifact(script, _md5(_STEP_SCRIPT))
+
+    async def test_exactly_one_of_racing_requests_claims_the_file(self, script) -> None:
+        """Hand the file to one of several concurrent claims and 404 the rest."""
+        claims = await asyncio.gather(
+            *(_claim_single_use_artifact(script, _md5(_STEP_SCRIPT)) for _ in range(8)),
+            return_exceptions=True,
+        )
+
+        winners = [claim for claim in claims if isinstance(claim, Path)]
+        refused = [c for c in claims if isinstance(c, HTTPNotFoundException)]
+        assert len(winners) == 1
+        assert len(refused) == len(claims) - 1
+        assert winners[0].read_bytes() == _STEP_SCRIPT
+
+    async def test_a_file_already_gone_answers_404(self, tmp_path) -> None:
+        """Answer 404 when no file is left under the name to check."""
+        with pytest.raises(HTTPNotFoundException):
+            await _claim_single_use_artifact(
+                tmp_path / "run_host_step.sh", _md5(_STEP_SCRIPT)
+            )
+
+    @pytest.mark.parametrize(
+        "md5_digest",
+        [_md5(b"#!/bin/sh\necho earlier attempt\n"), None],
+        ids=["other-content", "no-digest"],
+    )
+    async def test_a_link_for_other_content_never_moves_the_file(
+        self, script, md5_digest, mocker
+    ) -> None:
+        """Answer 404 without renaming the file, which stays for its own link.
+
+        :param md5_digest: The digest the refused link was signed for.
+        """
+        rename = mocker.spy(aiofiles.os, "rename")
+
+        with pytest.raises(HTTPNotFoundException):
+            await _claim_single_use_artifact(script, md5_digest)
+
+        rename.assert_not_called()
+        assert [path.name for path in script.parent.iterdir()] == [script.name]
+        assert script.read_bytes() == _STEP_SCRIPT
+
+    @pytest.mark.parametrize(
+        ("written_after_rename", "kept"),
+        [
+            (None, b"#!/bin/sh\necho retry\n"),
+            (b"#!/bin/sh\necho second retry\n", b"#!/bin/sh\necho second retry\n"),
+        ],
+        ids=["name-free", "name-retaken"],
+    )
+    async def test_a_rewrite_after_the_check_keeps_the_newest_file(
+        self, script, mocker, written_after_rename, kept
+    ) -> None:
+        """Refuse a claim whose file was rewritten after its check, keeping the newest.
+
+        The rewrite lands between the check and the rename, so the claimed file
+        no longer holds the content the link was signed for. It goes back under
+        its name, unless another write has taken the name since the rename.
+
+        :param written_after_rename: The content written under the name once the
+            file was renamed, or ``None`` when nothing was.
+        :param kept: The content left under the name.
+        """
+        rename = aiofiles.os.rename
+
+        async def rewrite_then_rename(source: Path, target: Path) -> None:
+            script.write_bytes(b"#!/bin/sh\necho retry\n")
+            await rename(source, target)
+            if written_after_rename is not None:
+                script.write_bytes(written_after_rename)
+
+        mocker.patch.object(aiofiles.os, "rename", rewrite_then_rename)
+
+        with pytest.raises(HTTPNotFoundException):
+            await _claim_single_use_artifact(script, _md5(_STEP_SCRIPT))
+
+        assert [path.name for path in script.parent.iterdir()] == [script.name]
+        assert script.read_bytes() == kept
+
+    async def test_a_file_removed_once_claimed_answers_404(
+        self, script, mocker
+    ) -> None:
+        """Answer 404 when the claimed file is gone before it is checked again."""
+        rename = aiofiles.os.rename
+
+        async def rename_then_remove(source: Path, target: Path) -> None:
+            await rename(source, target)
+            Path(target).unlink()
+
+        mocker.patch.object(aiofiles.os, "rename", rename_then_remove)
+
+        with pytest.raises(HTTPNotFoundException):
+            await _claim_single_use_artifact(script, _md5(_STEP_SCRIPT))
+
+        assert not list(script.parent.iterdir())
 
 
 class TestDownloadArtifact:
@@ -231,26 +349,63 @@ class TestDownloadArtifact:
         with patch(_OM_BOOTSTRAP_TEMPDIR_TARGET, return_value=str(tmp_path)):
             scripts_dir = step_scripts_dir()
             script = scripts_dir / "run_host_step.sh"
-            script.write_text("#!/bin/sh\necho step\n")
+            script.write_bytes(_STEP_SCRIPT)
             token = _make_token(
-                {"type": ARTIFACT_TYPE, "filename": script.name, "md5": "abc123"}
+                {
+                    "type": ARTIFACT_TYPE,
+                    "filename": script.name,
+                    "md5": _md5(_STEP_SCRIPT),
+                }
             )
 
             first = test_client.get(f"/artifacts/download/{token}")
             second = test_client.get(f"/artifacts/download/{token}")
 
         assert first.status_code == status.HTTP_200_OK
-        assert first.content == b"#!/bin/sh\necho step\n"
+        assert first.content == _STEP_SCRIPT
         assert not list(scripts_dir.iterdir())
         assert second.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_single_use_artifact_refuses_a_link_for_other_content(
+        self, test_client, tmp_path
+    ):
+        """Answer 404 to a link signed for other content and keep the step script."""
+        with patch(_OM_BOOTSTRAP_TEMPDIR_TARGET, return_value=str(tmp_path)):
+            script = step_scripts_dir() / "run_host_step.sh"
+            script.write_bytes(_STEP_SCRIPT)
+            stale = _make_token(
+                {
+                    "type": ARTIFACT_TYPE,
+                    "filename": script.name,
+                    "md5": _md5(b"#!/bin/sh\necho earlier attempt\n"),
+                }
+            )
+            current = _make_token(
+                {
+                    "type": ARTIFACT_TYPE,
+                    "filename": script.name,
+                    "md5": _md5(_STEP_SCRIPT),
+                }
+            )
+
+            refused = test_client.get(f"/artifacts/download/{stale}")
+            served = test_client.get(f"/artifacts/download/{current}")
+
+        assert refused.status_code == status.HTTP_404_NOT_FOUND
+        assert served.status_code == status.HTTP_200_OK
+        assert served.content == _STEP_SCRIPT
 
     def test_head_does_not_consume_a_single_use_artifact(self, test_client, tmp_path):
         """Refuse ``HEAD`` and keep the step script for the ``GET`` that follows."""
         with patch(_OM_BOOTSTRAP_TEMPDIR_TARGET, return_value=str(tmp_path)):
             script = step_scripts_dir() / "run_host_step.sh"
-            script.write_text("#!/bin/sh\necho step\n")
+            script.write_bytes(_STEP_SCRIPT)
             token = _make_token(
-                {"type": ARTIFACT_TYPE, "filename": script.name, "md5": "abc123"}
+                {
+                    "type": ARTIFACT_TYPE,
+                    "filename": script.name,
+                    "md5": _md5(_STEP_SCRIPT),
+                }
             )
 
             head = test_client.head(f"/artifacts/download/{token}")

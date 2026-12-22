@@ -119,8 +119,9 @@ class BaseApp(BaseModel):
         The generic artifact-download route flattens these across the registry
         to resolve a signed token to a file on disk; defaults to empty.
     :param single_use_artifact_types: The artifact types in ``artifact_base_dirs``
-        whose file the first download request claims and the route then
-        deletes, so each download link works once; defaults to empty.
+        whose file the first download request signed for its content claims and
+        the route then deletes, so each download link works once; defaults to
+        empty.
     :param periodic_task_schedules: This app's beat contributions as a plain
         list of :class:`AppPeriodicTask`, a zero-arg callable returning such a
         list (for variable-length expansion), or ``None`` when the app owns
