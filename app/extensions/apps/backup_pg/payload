@@ -500,7 +500,6 @@ class LocalConfig:
         self.raw_cfg_data = data
 
         default_server = {
-            "PORT": 3306,
             "NOWRITE_TIMEOUT": LocalConfig.default_nowrite_timeout,
             "BINLOG_PURGE_DAYS": LocalConfig.default_purge_days,
         }

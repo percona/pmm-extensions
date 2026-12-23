@@ -132,6 +132,7 @@ class ArchiverPurgeFields:
     :param dest_table: The destination table name (``DEST_TABLE``).
     :param dest_file: The destination file/storage path (``DEST_FILE``).
     :param source_query: An optional source query (``SOURCE_QUERY``).
+    :param table_pattern: The table name pattern of a pattern task (``TABLE_PATTERN``).
     """
 
     source_db: str | None
@@ -141,16 +142,21 @@ class ArchiverPurgeFields:
     dest_table: str | None
     dest_file: str | None
     source_query: str | None
+    table_pattern: str | None = None
 
     @property
     def source(self) -> str | None:
         """Return the ``SOURCE_DB.SOURCE_TABLE`` display string.
+
+        A pattern task shows ``SOURCE_DB.TABLE_PATTERN`` instead.
 
         :return: The composed source identifier, or ``None`` when either part
             is missing.
         """
         if self.source_db and self.source_table:
             return f"{self.source_db}.{self.source_table}"
+        if self.source_db and self.table_pattern:
+            return f"{self.source_db}.{self.table_pattern}"
         return None
 
     @property
@@ -220,6 +226,7 @@ def parse_archiver_purge_config(config_yaml: str | None) -> ArchiverPurgeFields 
         dest_table=purge_item.get("DEST_TABLE"),
         dest_file=purge_item.get("DEST_FILE"),
         source_query=purge_item.get("SOURCE_QUERY"),
+        table_pattern=purge_item.get("TABLE_PATTERN"),
     )
 
 

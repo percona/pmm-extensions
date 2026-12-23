@@ -284,6 +284,21 @@ def test_verify_local_cluster(
             backup.assert_not_called()
 
 
+def test_legacy_task_without_port_is_refused(
+    payload_module: ModuleType, tmp_path: Path
+) -> None:
+    """Do not infer a port for a saved task that has none."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "ALL_SERVERS: {}\nSERVER_LIST:\n  - HOST: 127.0.0.1\n    ALIAS: test-pg\n"
+    )
+    server = payload_module.LocalConfig(cfg).server_data_list[0]
+    assert "PORT" not in server
+    pg = _make_pgbackrest(payload_module, tmp_path, **server)
+    with pytest.raises(payload_module.BackupError, match="Missing service endpoint"):
+        pg._verify_target()
+
+
 def test_runner_propagates_target_failure(
     payload_module: ModuleType, tmp_path: Path
 ) -> None:

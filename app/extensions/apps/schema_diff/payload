@@ -35,6 +35,8 @@ def main():
                 else:
                     sys.exit("Unable to confirm how many tables were compared.")
                 count = int(summary[1])
+            if type(count) is not int or count < 0:
+                sys.exit("Unable to confirm how many tables were compared.")
             if count == 0:
                 sys.exit("No tables matched the filters. Check the table names.")
             report.seek(0)
