@@ -325,7 +325,7 @@ def withheld_download_values(meta: Mapping[str, Any] | None) -> tuple[str, ...]:
 
     :param meta: The run's execution-request ``meta``, or ``None`` when it has none.
     :return: Each non-empty string held under :data:`DOWNLOAD_REFERENCE_META_KEYS`,
-        in that order, then the URL's last path segment when it has one.
+        in that order, then the URL's last path segment when it parses and has one.
     """
     if not isinstance(meta, Mapping):
         return ()
@@ -335,7 +335,7 @@ def withheld_download_values(meta: Mapping[str, Any] | None) -> tuple[str, ...]:
         if isinstance(value := meta.get(key), str) and value
     ]
     source = meta.get(SNIPPET_SOURCE_META_KEY)
-    if isinstance(source, str) and (token := PurePosixPath(urlsplit(source).path).name):
+    if isinstance(source, str) and (token := _url_token(source)):
         values.append(token)
     return tuple(values)
 
@@ -409,6 +409,18 @@ def redact_request_leaves_for_log(document: Mapping[str, Any]) -> dict[str, Any]
     for _, container, name in sites:
         container[name] = REDACTED_LEAF
     return result
+
+
+def _url_token(url: str) -> str:
+    """Return the last path segment of ``url``, or ``""`` when ``url`` does not parse.
+
+    :param url: The script download URL.
+    :return: The segment, empty when the URL has none.
+    """
+    try:
+        return PurePosixPath(urlsplit(url).path).name
+    except ValueError:
+        return ""
 
 
 def _copy_with_leaf_sites(

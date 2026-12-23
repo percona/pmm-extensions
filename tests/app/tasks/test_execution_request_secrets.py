@@ -583,8 +583,12 @@ class TestWithholdDownloadReference:
                 {"snippet_source": "https://u/download/t.k", "md5_checksum": "d"},
                 ("https://u/download/t.k", "d", "t.k"),
             ),
+            (
+                {"snippet_source": "https://[u/download/t.k", "md5_checksum": "d"},
+                ("https://[u/download/t.k", "d"),
+            ),
         ],
-        ids=["none", "empty-values", "no-path", "with-token"],
+        ids=["none", "empty-values", "no-path", "with-token", "unparseable-url"],
     )
     def test_quotes_only_usable_reference_values(self, meta, expected):
         """Assert the non-empty values and the URL's token are searched for elsewhere.
