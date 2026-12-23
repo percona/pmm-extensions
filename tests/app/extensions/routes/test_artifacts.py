@@ -324,6 +324,21 @@ class TestClaimSingleUseArtifact:
 
         assert not list(script.parent.iterdir())
 
+    async def test_a_claimed_file_that_cannot_be_read_goes_back(
+        self, script, mocker
+    ) -> None:
+        """Put the file back under its name when its second check cannot read it."""
+        mocker.patch(
+            "app.extensions.routes.artifacts.digest_file",
+            side_effect=[_md5(_STEP_SCRIPT), OSError("cannot read")],
+        )
+
+        with pytest.raises(OSError, match="cannot read"):
+            await _claim_single_use_artifact(script, _md5(_STEP_SCRIPT))
+
+        assert [path.name for path in script.parent.iterdir()] == [script.name]
+        assert script.read_bytes() == _STEP_SCRIPT
+
 
 class TestDownloadArtifact:
     """Tests for the GET /artifacts/download/{token} endpoint."""

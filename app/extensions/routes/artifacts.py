@@ -93,6 +93,18 @@ async def _file_md5(path: Path) -> str | None:
         return None
 
 
+async def _release_claim(claimed: Path, resolved: Path) -> None:
+    """Put a claimed file back under its name, unless a newer file has taken it.
+
+    :param claimed: The claimed file.
+    :param resolved: The name the file was claimed from.
+    """
+    with suppress(FileExistsError, FileNotFoundError):
+        await asyncio.to_thread(os.link, claimed, resolved)
+    with suppress(FileNotFoundError):
+        await aiofiles.os.unlink(claimed)
+
+
 async def _claim_single_use_artifact(resolved: Path, md5_digest: str | None) -> Path:
     """Rename a single-use artifact to a name only this request knows, and return it.
 
@@ -103,7 +115,8 @@ async def _claim_single_use_artifact(resolved: Path, md5_digest: str | None) -> 
     name's pattern still finds a claimed file whose response never finished. A
     rewrite landing between the check and the rename fails the same check on the
     claimed file, which then goes back under its name unless a newer file has
-    taken that name meanwhile.
+    taken that name meanwhile. A claimed file the second check cannot read goes
+    back the same way before the error propagates.
 
     :param resolved: The artifact file the token resolved to.
     :param md5_digest: The MD5 digest the token was signed for, or ``None`` when
@@ -111,6 +124,7 @@ async def _claim_single_use_artifact(resolved: Path, md5_digest: str | None) -> 
     :return: The claimed file's path, in the same directory.
     :raises HTTPNotFoundException: If the file is gone, another request claimed it
         first, or it holds content other than ``md5_digest`` describes.
+    :raises OSError: If the file cannot be read.
     """
     if md5_digest is None or await _file_md5(resolved) != md5_digest:
         raise HTTPNotFoundException
@@ -119,11 +133,13 @@ async def _claim_single_use_artifact(resolved: Path, md5_digest: str | None) -> 
         await aiofiles.os.rename(resolved, claimed)
     except FileNotFoundError as exc:
         raise HTTPNotFoundException from exc
-    if await _file_md5(claimed) != md5_digest:
-        with suppress(FileExistsError, FileNotFoundError):
-            await asyncio.to_thread(os.link, claimed, resolved)
-        with suppress(FileNotFoundError):
-            await aiofiles.os.unlink(claimed)
+    try:
+        claimed_md5 = await _file_md5(claimed)
+    except OSError:
+        await _release_claim(claimed, resolved)
+        raise
+    if claimed_md5 != md5_digest:
+        await _release_claim(claimed, resolved)
         raise HTTPNotFoundException
     return claimed
 
