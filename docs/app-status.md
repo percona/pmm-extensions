@@ -1,22 +1,26 @@
 # App status
 
-This page lists every app in this repository: the five that PMM ships, and the twelve that it does not. For each app that does not ship, it says what the app does and what state it is in. It also says what it costs to bring the app into PMM.
+This page lists the nine apps in the development image and the nine that do not ship. For each app that does not ship, it says what the app does and what state it is in. It also says what it costs to bring the app into PMM.
 
 The page states facts about the code. It does not rank the apps by value.
 
 ## What ships
 
-The PMM Extensions image ships the apps that `sidecar/settings.yaml` lists. Today there are five.
+The PMM Extensions image ships the apps that `sidecar/settings.yaml` lists. The development image includes nine.
 
 | App | Where a user finds it |
 |---|---|
 | MySQL Backups (`mysql_backups`) | **Apps → MySQL Backups** in PMM |
 | Support diagnostics (`atw`) | **Apps → Support diagnostics** in PMM |
+| [PostgreSQL Backups](../app/extensions/apps/backup_pg/README.md) (`backup_pg`) | **Apps → PostgreSQL Backups** with the matching PMM UI |
+| [Checksums](../app/extensions/apps/checksums/README.md) (`checksums`) | **Apps → Checksums** with the matching PMM UI |
+| [Archives](../app/extensions/apps/archives/README.md) (`archives`) | **Apps → Archives** with the matching PMM UI |
+| [Schema Diff](../app/extensions/apps/schema_diff/README.md) (`schema_diff`) | **Apps → Schema Diff** with the matching PMM UI |
 | Inventory (`inventory`) | Nowhere. It has no page. The other apps read their services and hosts from it. |
 | Operations Inventory (`om_inventory`) | Nowhere. PMM's own pages for MongoDB operations read from it. |
 | Operations Bootstrap (`om_bootstrap`) | Nowhere. PMM's own pages for MongoDB operations call it. |
 
-PMM's documentation describes the two apps that have pages.
+PMM 3.11.0 needs [UI changes](how-to/add-an-app-to-the-pmm-ui.md) for PostgreSQL Backups, Checksums, Archives and Schema Diff. Checksums also needs selectors for multiple databases and tables. Archives previews each task until you enable **Apply Changes**.
 
 ## How the cost is judged
 
@@ -30,32 +34,11 @@ An app appears in PMM after two changes. In this repository, it is added to the 
 
 Every app that runs a tool needs that tool on the database host. PMM Extensions installs nothing on a host.
 
-Only PostgreSQL Backups has run inside PMM. The other eleven entries below rest on the apps' tests and on their code. PostgreSQL Backups passed all its tests and still failed on its first run on a real host. Expect the same kind of defect in the others.
+Test each port on a database host. Passing tests alone can miss tool and server configuration requirements.
 
 ## Apps that do not ship
 
 The test counts are from each app's own tests on the current `main`.
-
-### PostgreSQL Backups (`backup_pg`)
-
-- **What it does:** Runs pgBackRest backups of a PostgreSQL service: full, incremental and differential, with retention settings. On the host it runs `pgbackrest`, as the `postgres` user.
-- **State:** 898 lines of Python. 143 tests pass. Its pages are drawn from its form schema. It has run inside PMM: the app appeared under **Apps**, and one backup finished.
-- **What stands between it and PMM:** A host with pgBackRest and a configured stanza. When PMM Client runs as another user, the task switches to `postgres` with `sudo`, and that user needs the permission without a password. Nothing else is known.
-- **Cost:** S.
-
-### Checksums (`checksums`)
-
-- **What it does:** Checks that MySQL replicas hold the same data as their source. It runs `pt-table-checksum` from Percona Toolkit, on the databases and tables that the user selects.
-- **State:** 905 lines of Python. 72 tests pass. Its pages are drawn from its form schema.
-- **What stands between it and PMM:** A host with Percona Toolkit. It has not run inside PMM.
-- **Cost:** S.
-
-### Archives (`archives`)
-
-- **What it does:** Deletes or archives the rows of a MySQL table that match a condition. It runs `pt-archiver` from Percona Toolkit, and it can export rows to a file or copy them to another table.
-- **State:** 1,586 lines of Python. 150 tests pass. Its pages are drawn from its form schema.
-- **What stands between it and PMM:** A host with Percona Toolkit. Its form uses groups where the user picks one of several branches. Nobody has checked that PMM's UI draws them.
-- **Cost:** S.
 
 ### Schema Change (`alters`)
 
@@ -102,7 +85,7 @@ The test counts are from each app's own tests on the current `main`.
 ### Alert Templates (`alerts`)
 
 - **What it does:** Creates alert rules in PMM from a set of templates, and configures where the alerts are sent. It also keeps backups of the alert configuration. It uses PMM's API and runs nothing on a host.
-- **State:** 1,834 lines of Python. 231 tests pass. Its UI is a wizard written by hand, in 1,187 lines of frontend code. It is the only one of the twelve that has a database table of its own.
+- **State:** 1,834 lines of Python. 231 tests pass. Its UI is a wizard written by hand, in 1,187 lines of frontend code. It is the only one of the nine that has a database table of its own.
 - **What stands between it and PMM:** The hand-written wizard, and a product decision. PMM has its own alert rule templates.
 - **Cost:** L.
 
@@ -124,9 +107,6 @@ The test counts are from each app's own tests on the current `main`.
 
 | App | Tool on the host | Pages | Cost |
 |---|---|---|---|
-| PostgreSQL Backups | pgBackRest | From the schema | S |
-| Checksums | Percona Toolkit | From the schema | S |
-| Archives | Percona Toolkit | From the schema | S |
 | Schema Change | Percona Toolkit | From the schema, with one view of its own | M |
 | Topology | none beyond MySQL | Written by hand | L |
 | Health & Security Report | none | Written by hand | L |

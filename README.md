@@ -10,9 +10,11 @@ Version 0.13.1 was the last release that ran without PMM. Its installer and its 
 
 ## What ships
 
-The image ships five apps. Two have pages in PMM, under **Apps**: MySQL Backups and Support diagnostics. The other three have no page. The apps and PMM's own pages use them: Inventory, Operations Inventory and Operations Bootstrap.
+The development image includes nine apps. MySQL Backups and Support diagnostics have pages under **Apps** in PMM 3.11.
 
-This repository holds twelve more apps that do not ship. [App status](docs/app-status.md) lists all seventeen.
+PostgreSQL Backups, Checksums, Archives and Schema Diff need a matching PMM UI build. Inventory, Operations Inventory and Operations Bootstrap serve other apps and PMM itself.
+
+[App status](docs/app-status.md) lists these nine apps and the nine others that do not ship.
 
 ## Where the UI is
 

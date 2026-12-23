@@ -66,6 +66,7 @@
           "type": "host"
         },
         {
+          "description": "Choose a local PostgreSQL service on the execution host. Its port must match the stanza.",
           "label": "Database Service",
           "name": "service_id",
           "required": true,

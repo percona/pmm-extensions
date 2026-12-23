@@ -1,0 +1,51 @@
+"""Run a read-only comparison on the execution host."""
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import sys
+
+
+def main():
+    """Keep drift distinct from tool errors before Nomad sees the exit status."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True, type=argparse.FileType("r"))
+    args = json.load(parser.parse_args().config)
+    with tempfile.TemporaryFile() as report:
+        try:
+            result = subprocess.run(["pt-schema-diff", *args], stdout=report)
+        except FileNotFoundError:
+            sys.exit("Install pt-schema-diff on the execution host and check the task runner's PATH.")
+        report.seek(0)
+        if result.returncode == 0:
+            # v0.1.0 reports a match when the filters select no tables.
+            if "--format=json" in args:
+                if report.seek(0, 2) > 16 * 1024 * 1024:
+                    sys.exit("JSON summary exceeds 16 MiB. Narrow the table filters or use text.")
+                report.seek(0)
+                count = json.load(report)["summary"]["tables"]
+            else:
+                for chunk in iter(lambda: report.readline(65536), b""):
+                    summary = re.match(rb"^(?:# )?(\d+) tables?:", chunk)
+                    if summary:
+                        break
+                else:
+                    sys.exit("Unable to confirm how many tables were compared.")
+                count = int(summary[1])
+            if type(count) is not int or count < 0:
+                sys.exit("Unable to confirm how many tables were compared.")
+            if count == 0:
+                sys.exit("No tables matched the filters. Check the table names.")
+            report.seek(0)
+
+        if result.returncode in (0, 2) and "--format=json" not in args:
+            print("Schema drift detected." if result.returncode == 2 else "Schemas match.", flush=True)
+        shutil.copyfileobj(report, sys.stdout.buffer)
+        return 0 if result.returncode == 2 else result.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

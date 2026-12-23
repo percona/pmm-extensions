@@ -79,6 +79,13 @@ class TestParseArchiverPurgeConfig:
         )
         assert fields.target == "/backups/out.csv"
 
+    def test_pattern_task_shows_database_and_pattern(self):
+        """Show the database and pattern as source when no table is named."""
+        fields = parse_archiver_purge_config(
+            _config_yaml(SOURCE_TABLE=None, TABLE_PATTERN="events_%")
+        )
+        assert fields.source == "sbtest.events_%"
+
     def test_only_first_purge_list_entry_used(self):
         """Use only the first PURGE_LIST entry's fields."""
         cfg = yaml.dump(

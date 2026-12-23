@@ -95,11 +95,16 @@
       },
       "archives__ArchivesCreate": {
         "additionalProperties": false,
-        "description": "Represent an Archives creation form as a model-first ``TaskFormModel``.\n\nSource, destination, and destination-host are discriminated-union one-of groups;\nthe schema / table / database references are collapsed free-solo fields\n(``int`` inventory id or free-typed ``str`` name). The ``task_name`` /\n``hostname`` Task-section fields and the ``alert_on_fail`` capability control\nare inherited from :class:`TaskFormModel`.\n\n:param task_name: The human-readable task name; required and non-empty\n    (inherited from :class:`TaskFormModel`).\n:param hostname: The executor host the task runs on; required and non-empty\n    (inherited from :class:`TaskFormModel`).\n:param service_id: The inventory id of the source MySQL service (the host whose\n    rows are archived; the connectivity probe targets it).\n:param swap_drop: The archive type; only ``PURGE_ONLY`` is currently supported.\n:param source: The source rows, by schema+table or by query.\n:param destination: The destination table or file; ``None`` when ``delete_data``.\n:param host: The destination host, by service or manual entry; ``None`` reuses\n    the source host.\n:param swp_table_suffix: The swap-table date suffix (SWAP_ARCHIVE_DROP only).\n:param where: The WHERE clause filtering rows; required unless SWAP_DROP.\n:param use_index: An index hint to optimise the query.\n:param extra_args: Additional pt-archiver CLI arguments.\n:param limit: The maximum rows per archiver run.\n:param sleep: The sleep duration between chunk operations (seconds).\n:param disable_binlog: Whether to disable binary logging for the operation.\n:param disable_bulk_insert: Whether to disable the bulk-insert optimisation.\n:param delete_data: Whether to delete source rows without archiving them.",
+        "description": "Represent an Archives creation form as a model-first ``TaskFormModel``.\n\nSource, destination, and destination-host are discriminated-union one-of groups;\nthe schema / table / database references are collapsed free-solo fields\n(``int`` inventory id or free-typed ``str`` name). The ``task_name`` /\n``hostname`` Task-section fields and the ``alert_on_fail`` capability control\nare inherited from :class:`TaskFormModel`.\n\n:param task_name: The human-readable task name; required and non-empty\n    (inherited from :class:`TaskFormModel`).\n:param hostname: The executor host the task runs on; required and non-empty\n    (inherited from :class:`TaskFormModel`).\n:param service_id: The inventory id of the source MySQL service (the host whose\n    rows are archived; the connectivity probe targets it).\n:param swap_drop: The archive type; only ``PURGE_ONLY`` is currently supported.\n:param source: The source table or table pattern.\n:param destination: The destination table or file; ``None`` when ``delete_data``.\n:param host: The destination host, by service or manual entry; ``None`` reuses\n    the source host.\n:param swp_table_suffix: The swap-table date suffix (SWAP_ARCHIVE_DROP only).\n:param where: The WHERE clause filtering rows; required unless SWAP_DROP.\n:param use_index: An index hint to optimise the query.\n:param limit: The maximum rows per archiver run.\n:param sleep: The sleep duration between chunk operations (seconds).\n:param disable_binlog: Whether to disable binary logging for the operation.\n:param apply_changes: Explicitly allow this task to remove matching source rows.\n:param delete_data: Whether to delete source rows without archiving them.",
         "properties": {
           "alert_on_fail": {
             "default": false,
             "title": "Alert On Fail",
+            "type": "boolean"
+          },
+          "apply_changes": {
+            "default": false,
+            "title": "Apply Changes",
             "type": "boolean"
           },
           "delete_data": {
@@ -148,29 +153,6 @@
               }
             ],
             "title": "Disable Binlog"
-          },
-          "disable_bulk_insert": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Disable Bulk Insert"
-          },
-          "extra_args": {
-            "anyOf": [
-              {
-                "minLength": 1,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Extra Args"
           },
           "host": {
             "anyOf": [
@@ -233,7 +215,7 @@
           "source": {
             "discriminator": {
               "mapping": {
-                "query": "#/components/schemas/archives__SourceByQuery",
+                "pattern": "#/components/schemas/archives__SourceByPattern",
                 "table": "#/components/schemas/archives__SourceByTable"
               },
               "propertyName": "mode"
@@ -243,7 +225,7 @@
                 "$ref": "#/components/schemas/archives__SourceByTable"
               },
               {
-                "$ref": "#/components/schemas/archives__SourceByQuery"
+                "$ref": "#/components/schemas/archives__SourceByPattern"
               }
             ],
             "title": "Source"
@@ -424,25 +406,31 @@
         "title": "HostManual",
         "type": "object"
       },
-      "archives__SourceByQuery": {
-        "description": "Represent a custom-query source selection.\n\n:param mode: The one-of discriminator (``\"query\"``).\n:param source_query: The query defining the rows to archive.",
+      "archives__SourceByPattern": {
+        "description": "Discover base tables in a single database.\n\n:param mode: Select pattern matching.\n:param source_db: The database to search.\n:param table_pattern: A MySQL LIKE pattern for table names.",
         "properties": {
           "mode": {
-            "const": "query",
-            "default": "query",
+            "const": "pattern",
+            "default": "pattern",
             "title": "Mode",
             "type": "string"
           },
-          "source_query": {
+          "source_db": {
             "minLength": 1,
-            "title": "Source Query",
+            "title": "Source Db",
+            "type": "string"
+          },
+          "table_pattern": {
+            "minLength": 1,
+            "title": "Table Pattern",
             "type": "string"
           }
         },
         "required": [
-          "source_query"
+          "source_db",
+          "table_pattern"
         ],
-        "title": "SourceByQuery",
+        "title": "SourceByPattern",
         "type": "object"
       },
       "archives__SourceByTable": {

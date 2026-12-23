@@ -2907,6 +2907,85 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/apps/schema_diff/': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List */
+    get: operations['schema_diff__list_paginated_api_apps_schema_diff__get'];
+    put?: never;
+    /** Create */
+    post: operations['schema_diff__create_api_apps_schema_diff__post'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/schema_diff/schema': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get Schema
+     * @description Return the plugin schema captured at registration time.
+     *
+     *     :return: The plugin schema instance.
+     */
+    get: operations['schema_diff_get_schema_api_apps_schema_diff_schema_get'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/schema_diff/{task_name}': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Detail */
+    get: operations['schema_diff__detail_api_apps_schema_diff__task_name__get'];
+    /** Update */
+    put: operations['schema_diff__update_api_apps_schema_diff__task_name__put'];
+    post?: never;
+    /** Delete */
+    delete: operations['schema_diff__delete_api_apps_schema_diff__task_name__delete'];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/schema_diff/{task_name}/execute': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Schema Diff Api Execute
+     * @description Resolve, dispatch, and wrap a standard task execution.
+     */
+    post: operations['schema_diff_schema_diff_api_execute_api_apps_schema_diff__task_name__execute_post'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/apps/snippets/': {
     parameters: {
       query?: never;
@@ -6199,18 +6278,17 @@ export interface components {
      *     :param service_id: The inventory id of the source MySQL service (the host whose
      *         rows are archived; the connectivity probe targets it).
      *     :param swap_drop: The archive type; only ``PURGE_ONLY`` is currently supported.
-     *     :param source: The source rows, by schema+table or by query.
+     *     :param source: The source table or table pattern.
      *     :param destination: The destination table or file; ``None`` when ``delete_data``.
      *     :param host: The destination host, by service or manual entry; ``None`` reuses
      *         the source host.
      *     :param swp_table_suffix: The swap-table date suffix (SWAP_ARCHIVE_DROP only).
      *     :param where: The WHERE clause filtering rows; required unless SWAP_DROP.
      *     :param use_index: An index hint to optimise the query.
-     *     :param extra_args: Additional pt-archiver CLI arguments.
      *     :param limit: The maximum rows per archiver run.
      *     :param sleep: The sleep duration between chunk operations (seconds).
      *     :param disable_binlog: Whether to disable binary logging for the operation.
-     *     :param disable_bulk_insert: Whether to disable the bulk-insert optimisation.
+     *     :param apply_changes: Explicitly allow this task to remove matching source rows.
      *     :param delete_data: Whether to delete source rows without archiving them.
      */
     archives__ArchivesCreate: {
@@ -6219,6 +6297,11 @@ export interface components {
        * @default false
        */
       alert_on_fail: boolean;
+      /**
+       * Apply Changes
+       * @default false
+       */
+      apply_changes: boolean;
       /** Delete Data */
       delete_data?: boolean | null;
       /** Destination */
@@ -6230,10 +6313,6 @@ export interface components {
         | null;
       /** Disable Binlog */
       disable_binlog?: boolean | null;
-      /** Disable Bulk Insert */
-      disable_bulk_insert?: boolean | null;
-      /** Extra Args */
-      extra_args?: string | null;
       /** Host */
       host?:
         | (
@@ -6252,7 +6331,7 @@ export interface components {
       /** Source */
       source:
         | components['schemas']['archives__SourceByTable']
-        | components['schemas']['archives__SourceByQuery'];
+        | components['schemas']['archives__SourceByPattern'];
       /**
        * Swap Drop
        * @default 0
@@ -6340,20 +6419,23 @@ export interface components {
       mode: 'manual';
     };
     /**
-     * SourceByQuery
-     * @description Represent a custom-query source selection.
+     * SourceByPattern
+     * @description Discover base tables in a single database.
      *
-     *     :param mode: The one-of discriminator (``"query"``).
-     *     :param source_query: The query defining the rows to archive.
+     *     :param mode: Select pattern matching.
+     *     :param source_db: The database to search.
+     *     :param table_pattern: A MySQL LIKE pattern for table names.
      */
-    archives__SourceByQuery: {
+    archives__SourceByPattern: {
       /**
        * @description discriminator enum property added by openapi-typescript
        * @enum {string}
        */
-      mode: 'query';
-      /** Source Query */
-      source_query: string;
+      mode: 'pattern';
+      /** Source Db */
+      source_db: string;
+      /** Table Pattern */
+      table_pattern: string;
     };
     /**
      * SourceByTable
@@ -7365,7 +7447,7 @@ export interface components {
      *     Task-section fields and the ``alert_on_fail`` capability control are inherited
      *     from :class:`TaskFormModel` (``alert_on_fail`` is ``Hidden``, off-schema).
      *     Unknown fields are rejected by the inherited ``extra="forbid"`` (for example a
-     *     stale FE submitting ``host`` / ``port``, which the payload pins itself).
+     *     stale FE submitting ``host`` / ``port``, which come from the selected service).
      */
     backup_pg__BackupPgForm: {
       /**
@@ -7522,8 +7604,7 @@ export interface components {
      *     The single source of the JSON request body (the field types and defaults the
      *     server validates) *and* the derived ``GET /schema`` form (driven by the
      *     :class:`Ui` / reference / :class:`Choices` markers). Field set, types, and
-     *     model defaults match the previous hand-written request body; the form-display
-     *     defaults that differ from the model default are carried on ``Ui(default=...)``.
+     *     defaults govern new tasks. Saved commands retain their original flags.
      *
      *     Field declaration order is load-bearing. The spec builder assembles
      *     ``--databases`` / ``--tables`` from the multi-value reference fields, then the
@@ -7566,7 +7647,7 @@ export interface components {
       dsn_table: string;
       /**
        * Explain Arg
-       * @default false
+       * @default true
        */
       explain_arg: boolean;
       /**
@@ -7599,8 +7680,9 @@ export interface components {
       /**
        * Recursion Method
        * @default processlist
+       * @enum {string}
        */
-      recursion_method: string;
+      recursion_method: 'default' | 'processlist' | 'hosts' | 'dsn' | 'none';
       /** Service Id */
       service_id: number;
       /**
@@ -12128,6 +12210,71 @@ export interface components {
       entries?: components['schemas']['report__UptimeEntry'][];
     };
     /**
+     * SchemaDiffForm
+     * @description Compare two live MySQL schemas using credentials on the execution host.
+     *
+     *     :param service_id: The reference MySQL service.
+     *     :param source_schema: The reference database ID or name.
+     *     :param source_file: The reference login's client file on the executor.
+     *     :param target_service_id: The MySQL service to compare with the reference.
+     *     :param target_schema: The target database ID or name.
+     *     :param target_file: The target login's client file on the executor.
+     *     :param tables: Comma-separated table names to include.
+     *     :param ignore_tables: Comma-separated table names to exclude.
+     *     :param show_same: Whether to include identical tables.
+     *     :param ddl_diff: Whether to display changes in table definitions.
+     *     :param report_format: The output format for the comparison.
+     */
+    schema_diff__SchemaDiffForm: {
+      /**
+       * Alert On Fail
+       * @default false
+       */
+      alert_on_fail: boolean;
+      /**
+       * Ddl Diff
+       * @default true
+       */
+      ddl_diff: boolean;
+      /** Hostname */
+      hostname: string;
+      /**
+       * Ignore Tables
+       * @default
+       */
+      ignore_tables: string;
+      /**
+       * Report Format
+       * @default text
+       * @enum {string}
+       */
+      report_format: 'text' | 'markdown' | 'json';
+      /** Service Id */
+      service_id: number;
+      /**
+       * Show Same
+       * @default false
+       */
+      show_same: boolean;
+      /** Source File */
+      source_file: string;
+      /** Source Schema */
+      source_schema: number | string;
+      /**
+       * Tables
+       * @default
+       */
+      tables: string;
+      /** Target File */
+      target_file: string;
+      /** Target Schema */
+      target_schema: number | string;
+      /** Target Service Id */
+      target_service_id: number;
+      /** Task Name */
+      task_name: string;
+    };
+    /**
      * ExecutorHostMetadata
      * @description Represent one executor host option for display on the task detail page.
      *
@@ -16569,6 +16716,225 @@ export interface operations {
         };
         content: {
           'application/json': components['schemas']['report__ReportJobResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  schema_diff__list_paginated_api_apps_schema_diff__get: {
+    parameters: {
+      query?: {
+        offset?: number;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__PaginatedResponse_BaseTaskResponse_'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  schema_diff__create_api_apps_schema_diff__post: {
+    parameters: {
+      query?: {
+        check_connectivity?: boolean;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['schema_diff__SchemaDiffForm'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__BaseTaskResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  schema_diff_get_schema_api_apps_schema_diff_schema_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__AppSchema'];
+        };
+      };
+    };
+  };
+  schema_diff__detail_api_apps_schema_diff__task_name__get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__BaseTaskResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  schema_diff__update_api_apps_schema_diff__task_name__put: {
+    parameters: {
+      query?: {
+        check_connectivity?: boolean;
+      };
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['schema_diff__SchemaDiffForm'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__BaseTaskResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  schema_diff__delete_api_apps_schema_diff__task_name__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  schema_diff_schema_diff_api_execute_api_apps_schema_diff__task_name__execute_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['framework__TaskExecuteWrite'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['framework__TaskExecutionResponse'];
         };
       };
       /** @description Validation Error */

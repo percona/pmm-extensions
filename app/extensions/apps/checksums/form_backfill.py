@@ -108,7 +108,7 @@ def reconstruct_checksums_form(
 
     parsed = parse_checksums_task_args(meta)
     recursion_method, dsn_table = _split_checksums_dsn_recursion(
-        parsed.pop("recursion_method", "processlist")
+        parsed.pop("recursion_method", "default")
     )
     parsed.pop("extra_args", None)
     for key in ("databases", "tables"):

@@ -80,20 +80,22 @@ class SourceByTable(BaseModel):
     ]
 
 
-class SourceByQuery(BaseModel):
-    """Represent a custom-query source selection.
+class SourceByPattern(BaseModel):
+    """Discover base tables in a single database.
 
-    :param mode: The one-of discriminator (``"query"``).
-    :param source_query: The query defining the rows to archive.
+    :param mode: Select pattern matching.
+    :param source_db: The database to search.
+    :param table_pattern: A MySQL LIKE pattern for table names.
     """
 
-    mode: Literal["query"] = "query"
-    source_query: Annotated[
+    mode: Literal["pattern"] = "pattern"
+    source_db: Annotated[NonEmptyStr, Ui(label="Database name", section="Source")]
+    table_pattern: Annotated[
         NonEmptyStr,
         Ui(
-            label="Source Query",
+            label="Table name pattern",
             section="Source",
-            description="Custom query defining source rows.",
+            description="MySQL LIKE pattern. % matches any sequence and _ matches one character. Every matching base table is included.",
         ),
     ]
 
@@ -153,7 +155,7 @@ class DestByFile(BaseModel):
         Ui(
             label="Destination File",
             section="Destination",
-            description="File path for archiving rows instead of a table.",
+            description="Include %t for the table name when archiving by pattern.",
         ),
     ]
 
@@ -244,18 +246,17 @@ class ArchivesCreate(TaskFormModel):
     :param service_id: The inventory id of the source MySQL service (the host whose
         rows are archived; the connectivity probe targets it).
     :param swap_drop: The archive type; only ``PURGE_ONLY`` is currently supported.
-    :param source: The source rows, by schema+table or by query.
+    :param source: The source table or table pattern.
     :param destination: The destination table or file; ``None`` when ``delete_data``.
     :param host: The destination host, by service or manual entry; ``None`` reuses
         the source host.
     :param swp_table_suffix: The swap-table date suffix (SWAP_ARCHIVE_DROP only).
     :param where: The WHERE clause filtering rows; required unless SWAP_DROP.
     :param use_index: An index hint to optimise the query.
-    :param extra_args: Additional pt-archiver CLI arguments.
     :param limit: The maximum rows per archiver run.
     :param sleep: The sleep duration between chunk operations (seconds).
     :param disable_binlog: Whether to disable binary logging for the operation.
-    :param disable_bulk_insert: Whether to disable the bulk-insert optimisation.
+    :param apply_changes: Explicitly allow this task to remove matching source rows.
     :param delete_data: Whether to delete source rows without archiving them.
     """
 
@@ -283,7 +284,7 @@ class ArchivesCreate(TaskFormModel):
         ),
     ] = SwapDropEnum.PURGE_ONLY
     source: Annotated[
-        SourceByTable | SourceByQuery,
+        SourceByTable | SourceByPattern,
         Field(discriminator="mode"),
         Ui(section="Source"),
     ]
@@ -307,8 +308,17 @@ class ArchivesCreate(TaskFormModel):
         Requires(when=F("swap_drop") != SwapDropEnum.SWAP_DROP),
         Forbidden(when=F("swap_drop") == SwapDropEnum.SWAP_DROP),
     ] = None
+    apply_changes: Annotated[
+        bool,
+        Field(strict=True),
+        Ui(
+            section="Options",
+            label="Apply Changes",
+            description="Leave off to preview the plan without running queries or pt-archiver.",
+            destructive="Every run of this task will remove matching source rows, even when archiving a copy.",
+        ),
+    ] = False
     use_index: Annotated[NonEmptyStr | EmptyStrToNone, Ui(section="Advanced")] = None
-    extra_args: Annotated[NonEmptyStr | EmptyStrToNone, Ui(section="Advanced")] = None
     limit: Annotated[
         int | None,
         Field(ge=1),
@@ -320,7 +330,6 @@ class ArchivesCreate(TaskFormModel):
         Ui(label="Sleep (s)", section="Advanced", default=1),
     ] = None
     disable_binlog: Annotated[bool | None, Ui(section="Advanced")] = None
-    disable_bulk_insert: Annotated[bool | None, Ui(section="Advanced")] = None
     delete_data: Annotated[
         bool | None,
         Ui(
@@ -333,6 +342,18 @@ class ArchivesCreate(TaskFormModel):
         ),
     ] = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_legacy_bulk_flag(cls, data: object) -> object:
+        """Keep saved forms editable after retiring bulk inserts."""
+        if isinstance(data, dict) and "disable_bulk_insert" in data:
+            return {
+                key: value
+                for key, value in data.items()
+                if key != "disable_bulk_insert"
+            }
+        return data
+
     @model_validator(mode="after")
     def _check_destination_presence(self) -> ArchivesCreate:
         """Require a destination for an archiving run; forbid one when deleting.
@@ -344,6 +365,14 @@ class ArchivesCreate(TaskFormModel):
         :raises ValueError: When a destination is missing for an archiving run, or
             present alongside ``delete_data``.
         """
+        if (
+            isinstance(self.source, SourceByPattern)
+            and isinstance(self.destination, DestByFile)
+            and "%t" not in self.destination.dest_file
+        ):
+            raise ValueError(
+                "Pattern archives require %t in the destination file path."
+            )
         if self.delete_data and self.destination is not None:
             raise ValueError(
                 "A destination cannot be set when deleting without archiving."
@@ -381,8 +410,8 @@ class PurgeConfigItem(BaseCaseInsensitiveModel):
     :type source_db: NonEmptyStr | None
     :param source_table: The name of the source table within the specified schema.
     :type source_table: NonEmptyStr | None
-    :param source_query: Optional; a query defining the source data to be purged.
-    :type source_query: NonEmptyStr | None
+    :param table_pattern: Optional MySQL LIKE pattern for base table names.
+    :type table_pattern: NonEmptyStr | None
     :param where: Optional; The WHERE condition that defines which data will be purged
         from the source table. Must be None when swap_drop is SWAP_DROP.
     :type where: NonEmptyStr | None
@@ -398,8 +427,6 @@ class PurgeConfigItem(BaseCaseInsensitiveModel):
     :type swp_table_suffix: date | None
     :param use_index: Optional; The index to be used for optimizing the query.
     :type use_index: NonEmptyStr | None
-    :param extra_args: Optional; Additional arguments for the archive task.
-    :type extra_args: NonEmptyStr | None
     :param limit: Optional; The maximum number of records to be processed.
     :type limit: int | None
     :param sleep: Optional; Sleep duration between operations for rate limiting.
@@ -407,10 +434,7 @@ class PurgeConfigItem(BaseCaseInsensitiveModel):
     :param disable_binlog: Optional integer flag (0 or 1) to disable binary logging.
         ``None`` means the checkbox was left unset (binary logging stays enabled).
     :type disable_binlog: int | None
-    :param disable_bulk_insert: Optional integer flag (0 or 1) to disable bulk
-        insert. If ``None``, the setting is left unset so existing/default behavior is
-        preserved.
-    :type disable_bulk_insert: int | None
+    :param apply_changes: Whether the host may run the archive operation.
     :param delete_data: Optional integer flag (0 or 1). When set to 1, source
         rows are deleted without being written to any destination; dest_table
         and dest_file must not be set, and vice versa.
@@ -426,14 +450,13 @@ class PurgeConfigItem(BaseCaseInsensitiveModel):
     alias: NonEmptyStr
     source_db: NonEmptyStr | None = None
     source_table: NonEmptyStr | None = None
-    source_query: NonEmptyStr | None = None
+    table_pattern: NonEmptyStr | None = None
     where: NonEmptyStr | None = None
     dest_table: NonEmptyStr | None = None
     dest_file: NonEmptyStr | None = None
     swap_drop: int = Field(..., ge=0, le=2)
     swp_table_suffix: date | None = None
     use_index: NonEmptyStr | None = None
-    extra_args: NonEmptyStr | None = None
     limit: int | None = None
     sleep: int | None = None
     disable_binlog: int | None = Field(
@@ -442,12 +465,7 @@ class PurgeConfigItem(BaseCaseInsensitiveModel):
         le=1,
         description="Optional flag to disable binary logging; set to 0 or 1",
     )
-    disable_bulk_insert: int | None = Field(
-        None,
-        ge=0,
-        le=1,
-        description="Optional flag to disable bulk insert; set to 0 or 1",
-    )
+    apply_changes: bool = False
     delete_data: int | None = Field(
         None,
         ge=0,

@@ -58,7 +58,7 @@ _CASES = [
             "tables": "db1.t1,db1.t2",
             "pause_file": "/var/run/checksums.pause",
             "binary_index": True,
-            "explain_arg": True,
+            "explain_arg": False,
             "fail_on_stopped_replication": True,
             "truncate_replicate_table": True,
             "progress": "time,10",
@@ -180,3 +180,13 @@ def test_spec_path_payload_matrix_matches_golden():
     assert_or_update(
         PAYLOAD_DIR / "checksums__spec_path.json", canonical_json(payloads)
     )
+
+
+def test_tool_default_and_preview():
+    """Omit the discovery flag for Toolkit defaults and preview unless opted in."""
+    case = dict(_CASES[0], form={"recursion_method": "default"})
+    args = _spec_envelope(case)["data"]["meta"]["args"]
+    assert "--recursion-method" not in args
+    assert "--explain" in args
+    case = dict(_CASES[0], form={"recursion_method": "default", "explain_arg": False})
+    assert "--explain" not in _spec_envelope(case)["data"]["meta"]["args"]

@@ -15,13 +15,15 @@
 
 """Define tests for the app.extensions.apps.backup_pg.deps and spec modules."""
 
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
 
 from app.core.exceptions import HTTPUnprocessableEntityException
 from app.core.utils.path import resolve_payload_reference
+from app.extensions.apps.backup_pg import preflight
 from app.extensions.apps.backup_pg.deps import (
     build_backup_pg_api_detail_response,
     build_backup_pg_api_task_response,
@@ -106,11 +108,9 @@ def test_build_backup_pg_spec_produces_run_python_config():
     cfg = yaml.safe_load(spec.config)
     server_config = cfg["SERVER_LIST"][0]
     assert server_config["ALIAS"] == "extensions-test"
-    assert server_config["HOST"] == "localhost"
+    assert server_config["HOST"] == "db.internal"
     assert server_config["BACKUP_TYPE"] == BackupType.PGBACKREST.value
-    # BackupConfigServer declares no ``port`` field, so the server entry carries
-    # no PORT; the executor port travels on the envelope's connectivity meta key.
-    assert "PORT" not in server_config
+    assert server_config["PORT"] == service.port
 
 
 def test_build_backup_pg_spec_uses_stanza_as_alias():
@@ -393,3 +393,34 @@ class TestCheckCreateHasNoConflictedRunningTasks:
             "/backup-task/history/",
             "/backup-task/history/",
         ]
+
+
+@pytest.mark.asyncio
+async def test_preflight_reports_only_affected_tasks(monkeypatch, capsys):
+    """Identify legacy tasks and their schedules without saving changes."""
+
+    async def batches(*args, **kwargs):
+        yield [
+            TaskFactory.build(
+                name=name,
+                data={"meta": {"config": yaml.safe_dump({"SERVER_LIST": [server]})}},
+            )
+            for name, server in (
+                ("legacy", {"ALIAS": "dev"}),
+                ("current", {"HOST": "db", "PORT": 5432}),
+            )
+        ]
+
+    monkeypatch.setattr(preflight, "task_sessions", MagicMock())
+    monkeypatch.setattr(preflight, "beat_sessions", MagicMock())
+    monkeypatch.setattr(preflight.TaskManager, "iter_active_batches", batches)
+    schedule = SimpleNamespace(
+        name="daily", enabled=True, args="[]", kwargs='{"task_name":"legacy"}'
+    )
+    monkeypatch.setattr(
+        preflight.PeriodicTaskManager, "list", AsyncMock(return_value=[schedule])
+    )
+    assert await preflight.main() == 1
+    output = capsys.readouterr().out
+    assert "legacy: daily (enabled=True)" in output
+    assert "current" not in output

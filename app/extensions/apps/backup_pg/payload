@@ -79,7 +79,7 @@ class BackupError(Exception):
     """Typical backup error."""
 
     def __init__(self, message) -> None:
-        super().__init__(self, message)
+        super().__init__(message)
         self.message = message
 
 
@@ -431,7 +431,7 @@ class Backup(BaseBackup):
         super().__init__(server_data, backup_code, logger)
         self.host = server_data.get("HOST", "localhost")
         self.alias = server_data.get("ALIAS", self.host)
-        self.port = server_data.get("PORT", 3306)
+        self.port = server_data.get("PORT")
         self.hostname = str(
             server_data.get("HOSTNAME", socket.gethostname().split(".")[0])
         )
@@ -500,7 +500,6 @@ class LocalConfig:
         self.raw_cfg_data = data
 
         default_server = {
-            "PORT": 3306,
             "NOWRITE_TIMEOUT": LocalConfig.default_nowrite_timeout,
             "BINLOG_PURGE_DAYS": LocalConfig.default_purge_days,
         }
@@ -508,13 +507,6 @@ class LocalConfig:
         self.base = default_server.copy()
 
         for server in data["SERVER_LIST"]:
-            if (
-                "HOST" in server
-                and isinstance(server["HOST"], str)
-                and server["HOST"].count(":") > 1
-            ):
-                logging.warning("Unsupported host format %s", server["HOST"])
-                continue
             server_data = default_server.copy()
             server_data.update(server)
             self.server_data_list.append(server_data)
@@ -568,19 +560,23 @@ class PgBackRestRunner(multiprocessing.Process):
             if settings.get('DEBUG'):
                 self.logger = logging_setup(logging_dir, LOGGING_NAME, logging.DEBUG)
 
+        if not servers:
+            raise BackupError("No PostgreSQL target configured.")
         # Iterate over servers
         for server_data in servers:
             bkp = PgBackRest(server_data, logger=self.logger)
-            # Catch exceptions so we can continue with other servers.
+            # A failed backup must fail the task as well as the metrics report.
             try:
                 bkp.run()
             except BackupError as exc:
                 self.logger.error(exc.message)
                 self.logger.error('Backup failed for this host.')
                 bkp.notify(BackupNotifyStatus.CRITICAL, exc.message)
-            except:
+                raise
+            except Exception:
                 self.logger.exception('Unhandled exception occurred.')
-                bkp.notify(BackupNotifyStatus.CRITICAL, 'Unhandled exception occured.')
+                bkp.notify(BackupNotifyStatus.CRITICAL, 'Unhandled exception occurred.')
+                raise
 
             logging_set_host(None, LOGGING_NAME)
 
@@ -633,6 +629,7 @@ class PgBackRest(Backup):
         """Start backup for individual server."""
         start_time = time.time()
 
+        self._verify_target()
         if not os.path.isdir(self.backup_server_dir):
             try:
                 os.makedirs(self.backup_server_dir)
@@ -653,6 +650,51 @@ class PgBackRest(Backup):
         self.logger.info(msg)
         self.notify(BackupNotifyStatus.OK, msg)
 
+    def _verify_target(self):
+        """Require a local service and match the running cluster before any writes."""
+        if not self.port or not self.server_data.get("HOST"):
+            raise BackupError("Missing service endpoint. Edit and save this task before running it.")
+        try:
+            for family, kind, proto, _, address in socket.getaddrinfo(self.host, 0, type=socket.SOCK_STREAM):
+                if address[0] in ("0.0.0.0", "::"):
+                    raise BackupError("A wildcard address cannot identify a PostgreSQL server.")
+                with socket.socket(family, kind, proto) as local:
+                    local.bind(address)
+            config = configparser.ConfigParser(interpolation=None)
+            if os.path.isfile(self.pgbackrest_config_file):
+                with open(self.pgbackrest_config_file) as stream:
+                    config.read_file(stream)
+                stanza = config[self.alias]
+                if any(key.startswith("pg") and key.endswith("-host") for key in stanza):
+                    raise BackupError("Only local pgBackRest stanzas are supported.")
+                self.pg_datadir = stanza["pg1-path"]
+                if int(stanza.get("pg1-port", self.port)) != self.port:
+                    raise BackupError("The stanza port differs from the selected service.")
+            directory = Path(self.pg_datadir)
+            pid = (directory / "postmaster.pid").read_text().splitlines()
+            if int(pid[3]) != self.port or Path(pid[1]).resolve() != directory.resolve():
+                raise BackupError("The stanza data directory or port differs from the selected service.")
+            # Local clusters can share a port on different addresses.
+            if not Path(pid[4]).is_absolute():
+                raise BackupError("A local PostgreSQL socket is required to verify this stanza.")
+            local_id = self._cluster_identity(pid[4], "postgres")
+            selected_id = self._cluster_identity(self.host, "pmm")
+            if local_id != selected_id or Path(local_id[1]).resolve() != directory.resolve():
+                raise BackupError("The selected service and stanza identify different PostgreSQL clusters.")
+        except (OSError, KeyError, IndexError, ValueError, configparser.Error, subprocess.SubprocessError) as error:
+            raise BackupError("Cannot verify a local PostgreSQL cluster for this service and stanza.") from error
+
+    def _cluster_identity(self, host, user):
+        """Read the cluster ID and directory using the executor's libpq credentials."""
+        result = subprocess.check_output(
+            ["psql", "-XwAt", "-v", "ON_ERROR_STOP=1", "-h", host, "-p", str(self.port),
+             "-U", user, "-d", "postgres", "-c",
+             "SELECT system_identifier, current_setting('data_directory') FROM pg_catalog.pg_control_system()"],
+            text=True, timeout=10,
+        )
+        identifier, directory = result.rstrip("\n").split("|", 1)
+        return int(identifier), directory
+
     def _check_stanza(self):
         """Check Stanza config"""
 
@@ -661,6 +703,7 @@ class PgBackRest(Backup):
             cmd = [self.pgbackrest_bin,
                     '--config={0}'.format(self.pgbackrest_config_file),
                     '--stanza={0}'.format(self.alias),
+                    '--pg1-port={0}'.format(self.port),
                     '--log-level-console=info',
                     'check']
             self.logger.info('Running: {0}'.format(' '.join(cmd)))
@@ -677,6 +720,8 @@ class PgBackRest(Backup):
         #Cluster
         stanza.add_section(self.alias)
         stanza.set(self.alias, 'pg1-path', self.pg_datadir)
+        if self.port:
+            stanza.set(self.alias, 'pg1-port', str(self.port))
 
         #Globals
         stanza.add_section('global')
@@ -723,6 +768,7 @@ class PgBackRest(Backup):
                '--config={0}'.format(self.pgbackrest_config_file),
                '--stanza={0}'.format(self.alias),
                '--repo={0}'.format(self.pg_repo),
+               '--pg1-port={0}'.format(self.port),
                '--log-level-console=info',
                'backup']
 

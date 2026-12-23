@@ -139,3 +139,14 @@ class TestChecksumsDefaultsFile:
         defaults_file_index = field_names.index("defaults_file")
 
         assert defaults_file_index == max_lag_index + 1
+
+
+def test_dry_run_cannot_truncate() -> None:
+    """Keep preview from truncating the results table."""
+    with pytest.raises(ValidationError, match="Turn off Explain"):
+        ChecksumsForm.model_validate(_minimal_body(truncate_replicate_table=True))
+    with pytest.raises(ValidationError):
+        ChecksumsForm.model_validate(_minimal_body(explain_arg="false"))
+    assert not ChecksumsForm.model_validate(
+        _minimal_body(explain_arg=False, truncate_replicate_table=True)
+    ).explain_arg

@@ -1,8 +1,8 @@
 # Port an app
 
-This page shows how to make an app that is in this repository run inside PMM. The example is PostgreSQL Backups, `backup_pg`. Replace `backup_pg` with your app's name.
+This page shows how to make an app that is in this repository run inside PMM. The example shows how PostgreSQL Backups, `backup_pg`, joined the development image. Replace `backup_pg` with your app's name.
 
-Twelve apps in this repository do not ship inside PMM. [App status](../app-status.md) lists them and what each one needs.
+Nine apps in this repository do not ship inside PMM. [App status](../app-status.md) lists them and what each one needs.
 
 This page covers this repository only. Users see the app after PMM's UI has it too, and after a PMM release carries both changes. The last section links to those steps.
 
@@ -17,7 +17,7 @@ This page covers this repository only. Users see the app after PMM's UI has it t
 The apps were written when PMM Extensions ran without PMM and had a UI of its own. Check three things before you start.
 
 - **Its pages.** PMM's UI draws an app's pages from the app's form schema. An app whose pages were written by hand needs those pages written again in PMM's UI. [App status](../app-status.md) says how each app draws its pages.
-- **Its tables.** An app with a `migrations/` directory creates tables of its own. PMM Extensions applies them when the container starts. Only `alerts` among the twelve has tables, and nobody has run it inside PMM.
+- **Its tables.** An app with a `migrations/` directory creates tables of its own. PMM Extensions applies them when the container starts. Only `alerts` among the nine has tables, and nobody has run it inside PMM.
 - **Its tool.** A task runs a tool on the database host, and PMM Extensions installs nothing there. The host needs the tool, its configuration, and credentials in a file.
 
 `backup_pg` draws its pages from its schema and has no tables. Its tool is pgBackRest, which the local PMM's PostgreSQL host has.

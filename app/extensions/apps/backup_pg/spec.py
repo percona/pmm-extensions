@@ -28,6 +28,7 @@ serialise the pgBackRest YAML config and injects :attr:`BackupType.PGBACKREST`
 import yaml
 from fastapi.encoders import jsonable_encoder
 
+from app.core.exceptions import HTTPUnprocessableEntityException
 from app.core.utils.path import payload_uri
 from app.extensions.apps.backup_pg.models import (
     BackupConfig,
@@ -37,31 +38,28 @@ from app.extensions.apps.backup_pg.models import (
     BackupType,
 )
 from app.extensions.apps.framework.spec import ResolvedEntities, RunPythonSpec
+from app.inventory.constants import DEFAULT_POSTGRESQL_PORT
 
 _REQUIREMENTS = "packaging\nPyYAML"
 
 
 def build_backup_pg_spec(
-    form: BackupPgForm, _resolved: ResolvedEntities
+    form: BackupPgForm, resolved: ResolvedEntities
 ) -> RunPythonSpec:
     """Build the ``run-python`` pgBackRest spec from the validated form.
 
-    Serialize the pgBackRest ``config`` YAML from the kept ``BackupConfig``
-    validators — the ``ALL_SERVERS`` general settings from the form's
-    pgbackrest_* / logging / backup-dir fields and a single ``SERVER_LIST`` entry
-    aliased by the stanza, pinned to ``localhost``, with the backup type fixed to
-    :attr:`BackupType.PGBACKREST`. The framework's ``assemble_envelope`` fills
-    ``target`` (the executor ``HostRef``), ``_service_name``, and the connectivity
-    keys — including the resolved service port — around this spec.
+    Bind the stanza to the inventory endpoint for verification on the executor.
 
-    :param form: The validated create form (a ``BackupPgForm``).
-    :param _resolved: The entities resolved from the form's reference fields, part
-        of the framework's ``(form, resolved) -> RunPythonSpec`` builder contract.
-        Unused here: the ``SERVER_LIST`` host is the fixed ``localhost`` and the
-        service port is carried by ``assemble_envelope``'s connectivity meta, not
-        the dumped config.
-    :return: The run-python spec consumed by ``assemble_envelope``.
+    :param form: The validated backup settings.
+    :param resolved: Inventory references for the selected PostgreSQL service.
+    :return: The pgBackRest configuration and host payload.
+    :raises HTTPUnprocessableEntityException: If the service has no host address.
     """
+    service = resolved.service
+    if service is None or not service.node or not service.node.address:
+        raise HTTPUnprocessableEntityException(
+            detail="Select a PostgreSQL service with a host address."
+        )
     all_config = form.model_dump(
         exclude={"task_name", "hostname", "service_id", "stanza"}
     )
@@ -69,7 +67,8 @@ def build_backup_pg_spec(
     server_config = {
         "alias": form.stanza,
         "backup_type": BackupType.PGBACKREST,
-        "host": "localhost",
+        "host": service.node.address,
+        "port": service.port or DEFAULT_POSTGRESQL_PORT,
     }
 
     backup_config = BackupConfig(

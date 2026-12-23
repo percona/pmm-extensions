@@ -92,11 +92,12 @@ def _non_empty_str(value: Any) -> str | None:
 
 def _build_source(purge_item: dict[str, Any]) -> dict[str, Any] | None:
     """Fold ``PURGE_LIST`` source fields into the ``source`` one-of branch."""
-    source_query = _non_empty_str(_case_get(purge_item, "source_query"))
-    if source_query is not None:
-        return {"mode": "query", "source_query": source_query}
-
+    if _case_get(purge_item, "source_query") or _case_get(purge_item, "extra_args"):
+        return None
     source_db = _non_empty_str(_case_get(purge_item, "source_db"))
+    pattern = _non_empty_str(_case_get(purge_item, "table_pattern"))
+    if pattern and source_db:
+        return {"mode": "pattern", "source_db": source_db, "table_pattern": pattern}
     source_table = _non_empty_str(_case_get(purge_item, "source_table"))
     if source_db is None or source_table is None:
         return None
@@ -177,6 +178,8 @@ def _resolve_source_service_id(
 
 def _apply_purge_options(body: dict[str, Any], purge_item: dict[str, Any]) -> None:
     """Merge optional purge-entry fields into a create-model body in place."""
+    if _case_get(purge_item, "apply_changes") is True:
+        body["apply_changes"] = True
     where = _non_empty_str(_case_get(purge_item, "where"))
     if where is not None:
         body["where"] = where
@@ -187,7 +190,6 @@ def _apply_purge_options(body: dict[str, Any], purge_item: dict[str, Any]) -> No
 
     for field_name, purge_key in (
         ("use_index", "use_index"),
-        ("extra_args", "extra_args"),
         ("limit", "limit"),
         ("sleep", "sleep"),
     ):
@@ -197,7 +199,6 @@ def _apply_purge_options(body: dict[str, Any], purge_item: dict[str, Any]) -> No
 
     for field_name, purge_key in (
         ("disable_binlog", "disable_binlog"),
-        ("disable_bulk_insert", "disable_bulk_insert"),
         ("delete_data", "delete_data"),
     ):
         bool_value = _int_flag_to_bool(_case_get(purge_item, purge_key))
