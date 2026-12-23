@@ -478,6 +478,17 @@ def _capture_hold_step_state(alloc: dict[str, Any]) -> str | None:
     return _alloc_step_state(alloc, NomadStep.LOG_CAPTURE_HOLD).get("State")
 
 
+def _producing_steps(alloc: dict[str, Any]) -> list[str]:
+    """Return the allocation's persistable producing steps, the hold excluded.
+
+    :param alloc: The allocation details from Nomad.
+    :return: The persistable step names, in task-state order.
+    """
+    return [
+        step for step in _alloc_task_states(alloc) if NomadStep.is_persistable(step)
+    ]
+
+
 def _detect_capture_hold_ready(alloc: dict[str, Any]) -> bool:
     """Return ``True`` when every producing step is done and a hold is present.
 
@@ -492,13 +503,31 @@ def _detect_capture_hold_ready(alloc: dict[str, Any]) -> bool:
     :return: ``True`` when a hold step is present and every non-hold step
         reports ``dead``; ``False`` otherwise.
     """
-    task_states = _alloc_task_states(alloc)
-    if NomadStep.LOG_CAPTURE_HOLD not in task_states:
+    if NomadStep.LOG_CAPTURE_HOLD not in _alloc_task_states(alloc):
         return False
-    producing_steps = [step for step in task_states if NomadStep.is_persistable(step)]
+    producing_steps = _producing_steps(alloc)
     return bool(producing_steps) and all(
         _alloc_step_state(alloc, step).get("State") == NOMAD_DEAD_TASK_STATE
         for step in producing_steps
+    )
+
+
+def _all_producers_finished(alloc: dict[str, Any]) -> bool:
+    """Return whether every producing step has stopped, its hold state aside.
+
+    Keys on ``FinishedAt`` rather than a ``dead`` task state, so a step Nomad
+    ran to completion but never marked ``dead`` still counts as stopped. That
+    gap is the one :func:`_detect_capture_hold_ready` cannot see and the shape a
+    stalled capture leaves behind: the work is done, yet the hold is never
+    released and the job never dies.
+
+    :param alloc: The allocation details from Nomad.
+    :return: ``True`` when at least one producing step is present and all of
+        them carry a ``FinishedAt``; ``False`` otherwise.
+    """
+    producing_steps = _producing_steps(alloc)
+    return bool(producing_steps) and all(
+        _alloc_step_state(alloc, step).get("FinishedAt") for step in producing_steps
     )
 
 
@@ -2300,6 +2329,13 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         ``ModifyTime``, which may predate the timeout on a never-placed
         allocation and would under-report ``duration``.
 
+        When instead the allocation carries task states, the job still lives,
+        and no hold release is due, the row is normally left RUNNING for a later
+        sync. :meth:`_finalize_if_capture_hold_stalled` overrides that once
+        every producing step has finished yet the allocation has sat unchanged
+        past ``CAPTURE_HOLD_STALL_TIMEOUT_SECONDS``, so a hold Nomad never marks
+        ``dead`` cannot strand the row.
+
         :param queue_item: The running task history record to stamp.
         :param alloc: The current Nomad allocation dict.
         :param job: The Nomad job dict backing the allocation.
@@ -2346,6 +2382,7 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
             return
 
         if task_states:
+            self._finalize_if_capture_hold_stalled(queue_item, alloc, sentinel)
             return
         dead_end_status = self.get_task_history_status_from_alloc_status(
             alloc.get("ClientStatus"),
@@ -2398,6 +2435,48 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         bound = tasks_config.tasks_settings.PENDING_ALLOCATION_TIMEOUT_SECONDS
         elapsed = utc_now() - make_datetime_utc(queue_item.started_at)
         return elapsed.total_seconds() >= bound
+
+    def _finalize_if_capture_hold_stalled(
+        self,
+        queue_item: TaskHistory,
+        alloc: dict[str, Any],
+        sentinel: TaskHistoryStatusEnum | None,
+    ) -> None:
+        """Finalize a row stranded behind a hold that never released.
+
+        Reached only where the allocation carries task states, the job still
+        lives, and :func:`_detect_capture_hold_ready` is unmet, so the ordinary
+        paths leave the row RUNNING for a later sync. When every producing step
+        has finished yet one is never marked ``dead``, no hold release is due
+        and the job never dies, so nothing advances the row. Once the allocation
+        has then sat unchanged past ``CAPTURE_HOLD_STALL_TIMEOUT_SECONDS``,
+        finalize it from the producing steps' own outcomes rather than wait out
+        a transition Nomad will not make. A still-running producer has no
+        ``FinishedAt`` and is left alone; a transient where the last step has
+        just finished has not yet been quiescent long enough.
+
+        :param queue_item: The RUNNING task history row under sync.
+        :param alloc: The current Nomad allocation dict.
+        :param sentinel: The prestart-abort status when one fired, else
+            ``None``; it overrides the derived status as on the other paths.
+        """
+        if not _all_producers_finished(alloc):
+            return
+        modify_time = alloc.get("ModifyTime")
+        if not modify_time:
+            return
+        from app.tasks import (  # noqa: PLC0415 - tasks.config imports NomadExecutor from this module (cycle)
+            config as tasks_config,
+        )
+
+        bound = tasks_config.tasks_settings.CAPTURE_HOLD_STALL_TIMEOUT_SECONDS
+        quiescent_for = utc_now() - self.timestamp_to_datetime(modify_time)
+        if quiescent_for.total_seconds() < bound:
+            return
+        self._stamp_finished_at(queue_item, alloc)
+        status = sentinel if sentinel is not None else _status_from_step_states(alloc)
+        queue_item.status = status
+        queue_item.set_failure_reason(_terminal_status_reason(status, alloc))
 
     async def _persist_nomad_task_logs(
         self,
