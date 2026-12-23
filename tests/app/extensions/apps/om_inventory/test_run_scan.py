@@ -626,7 +626,12 @@ class TestRunScan:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "profile", [ScanProfile.PBM_INSTALL_CHECK, ScanProfile.PBM_UNINSTALL_CHECK]
+        "profile",
+        [
+            ScanProfile.PBM_INSTALL_CHECK,
+            ScanProfile.PBM_UNINSTALL_CHECK,
+            ScanProfile.PBM_CONFIGURE_CHECK,
+        ],
     )
     async def test_folds_in_host_facts_for_a_pbm_check(
         self, session: AsyncSession, profile: ScanProfile
@@ -651,6 +656,7 @@ class TestRunScan:
                     "installed": True,
                     "package_version": "2.17.0",
                     "uri_path": "/etc/pbm-agent/pbm_connection.yaml",
+                    "storage_key_file": "too_open",
                 },
                 "owned_packages": ["percona-server-mongodb"],
                 "system": {"os_id": "ubuntu"},
@@ -676,6 +682,7 @@ class TestRunScan:
             "pbm.host.installed": True,
             "pbm.host.package_version": "2.17.0",
             "pbm.host.uri_path": "/etc/pbm-agent/pbm_connection.yaml",
+            "pbm.host.storage_key_file": "too_open",
         }
 
     @pytest.mark.asyncio

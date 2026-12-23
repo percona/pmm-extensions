@@ -23,11 +23,15 @@ recorded on real hosts.
 """
 
 import io
+import os
+import stat
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from app.extensions.apps.om_backup.scripts import STORAGE_KEY_FILE
 from app.extensions.apps.om_inventory.payload import probe
 
 #: A connection string with a password, used across the redaction and resolution tests.
@@ -628,8 +632,147 @@ class TestUnitReadStaysSafe:
         assert "MainPID" in requested
 
 
+class TestStorageKeyFile:
+    """Report the storage key file's state from its own and its directory's status."""
+
+    def test_it_is_the_file_the_drop_in_loads(self) -> None:
+        """Read the file PMM's pbm-agent drop-in loads."""
+        assert str(STORAGE_KEY_FILE) == probe.PBM_STORAGE_KEY_FILE
+
+    def test_a_missing_directory_is_absent(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Report a host with no directory for the storage key file as absent."""
+        monkeypatch.setattr(
+            probe, "PBM_STORAGE_KEY_FILE", str(tmp_path / "pbm-agent" / "storage.env")
+        )
+
+        assert probe._storage_key_file_state() == "absent"
+
+    @staticmethod
+    def _statuses(
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        statuses: dict[str, tuple[int, int] | OSError],
+    ) -> None:
+        """Point the key file into ``tmp_path`` and answer ``lstat`` with fixed statuses.
+
+        Nothing exists at the paths, only the statuses the stub returns, so reading the
+        file's contents would fail the test.
+
+        :param monkeypatch: The patcher.
+        :param tmp_path: The test's temporary directory.
+        :param statuses: The ``(mode, uid)`` or error ``lstat`` gives for ``"file"`` and
+            ``"directory"``.
+        """
+        directory = str(tmp_path / "pbm-agent")
+        path = f"{directory}/storage.env"
+        answers = {path: statuses["file"], directory: statuses["directory"]}
+        real_lstat = os.lstat
+
+        def fake_lstat(target: str, **kwargs: Any) -> os.stat_result:
+            if target not in answers:
+                return real_lstat(target, **kwargs)
+            answer = answers[target]
+            if isinstance(answer, OSError):
+                raise answer
+            mode, uid = answer
+            return os.stat_result((mode, 1, 1, 1, uid, 0, 64, 0, 0, 0))
+
+        monkeypatch.setattr(probe, "PBM_STORAGE_KEY_FILE", path)
+        monkeypatch.setattr(probe.os, "lstat", fake_lstat)
+
+    @pytest.mark.parametrize(
+        ("file", "directory", "state"),
+        [
+            (FileNotFoundError(), FileNotFoundError(), "absent"),
+            (FileNotFoundError(), (stat.S_IFDIR | 0o755, 0), "absent"),
+            (FileNotFoundError(), (stat.S_IFDIR | 0o777, 0), "too_open"),
+            (FileNotFoundError(), (stat.S_IFDIR | 0o755, 1000), "too_open"),
+            ((stat.S_IFREG | 0o600, 0), (stat.S_IFDIR | 0o755, 0), "ok"),
+            ((stat.S_IFREG | 0o400, 0), (stat.S_IFDIR | 0o750, 0), "ok"),
+            ((stat.S_IFREG | 0o640, 0), (stat.S_IFDIR | 0o755, 0), "too_open"),
+            ((stat.S_IFREG | 0o604, 0), (stat.S_IFDIR | 0o755, 0), "too_open"),
+            ((stat.S_IFREG | 0o610, 0), (stat.S_IFDIR | 0o755, 0), "too_open"),
+            ((stat.S_IFREG | 0o600, 1000), (stat.S_IFDIR | 0o755, 0), "too_open"),
+            ((stat.S_IFLNK | 0o600, 0), (stat.S_IFDIR | 0o755, 0), "too_open"),
+            ((stat.S_IFIFO | 0o600, 0), (stat.S_IFDIR | 0o755, 0), "too_open"),
+            ((stat.S_IFREG | 0o600, 0), (stat.S_IFDIR | 0o755, 1000), "too_open"),
+            ((stat.S_IFREG | 0o600, 0), (stat.S_IFDIR | 0o775, 0), "too_open"),
+            ((stat.S_IFREG | 0o600, 0), (stat.S_IFDIR | 0o757, 0), "too_open"),
+            ((stat.S_IFREG | 0o600, 0), (stat.S_IFLNK | 0o755, 0), "too_open"),
+            (NotADirectoryError(), (stat.S_IFREG | 0o644, 0), "too_open"),
+        ],
+        ids=[
+            "no-directory",
+            "no-file",
+            "no-file-loose-directory",
+            "no-file-other-owner-directory",
+            "root-rw",
+            "root-r-group-dir",
+            "group-read",
+            "other-read",
+            "group-exec",
+            "other-owner",
+            "symlink",
+            "fifo",
+            "directory-other-owner",
+            "directory-group-write",
+            "directory-other-write",
+            "directory-symlink",
+            "directory-is-a-file",
+        ],
+    )
+    def test_only_a_root_only_file_in_a_root_only_directory_is_ok(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        file: tuple[int, int] | OSError,
+        directory: tuple[int, int] | OSError,
+        state: str,
+    ) -> None:
+        """Accept a root-only regular file in a directory only root can write.
+
+        A directory others can write is too open with no file in it too.
+        """
+        self._statuses(monkeypatch, tmp_path, {"file": file, "directory": directory})
+
+        assert probe._storage_key_file_state() == state
+
+    @pytest.mark.parametrize(
+        ("file", "directory"),
+        [
+            (NotADirectoryError(), (stat.S_IFDIR | 0o755, 0)),
+            ((stat.S_IFREG | 0o600, 0), PermissionError()),
+        ],
+        ids=["file", "directory"],
+    )
+    def test_a_status_that_cannot_be_read_is_not_reported(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        file: tuple[int, int] | OSError,
+        directory: tuple[int, int] | OSError,
+    ) -> None:
+        """Report no state where either status cannot be read."""
+        self._statuses(monkeypatch, tmp_path, {"file": file, "directory": directory})
+
+        assert probe._storage_key_file_state() is None
+
+
 class TestPbmAgentUnit:
     """Read the pbm-agent unit, taking one systemd cannot find as absent."""
+
+    @pytest.fixture(autouse=True)
+    def no_key_file(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """Point the storage key file into a directory no test host has.
+
+        :param monkeypatch: The patcher.
+        :param tmp_path: The test's temporary directory.
+        """
+        monkeypatch.setattr(
+            probe, "PBM_STORAGE_KEY_FILE", str(tmp_path / "pbm-agent" / "storage.env")
+        )
 
     @staticmethod
     def _host(
@@ -696,6 +839,7 @@ class TestPbmAgentUnit:
         assert facts["unit_restarts"] is None
         assert facts["unit_dropins"] is None
         assert facts["env_file_sets_uri"] is False
+        assert facts["storage_key_file"] == "absent"
         assert facts["uri_path"] is None
         assert facts["read_reason"] == "agent_not_running"
 

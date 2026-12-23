@@ -70,6 +70,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess  # nosec B404 - the payload's whole job is asking the host
 import sys
 import time
@@ -139,6 +140,16 @@ PBM_AGENT_OBJECT = "/org/freedesktop/systemd1/unit/pbm_2dagent_2eservice"
 PBM_CREDENTIALS_DIR = "/run/credentials/pbm-agent.service/"
 #: The environment variable PBM reads the connection string from.
 PBM_URI_ENV = "PBM_MONGODB_URI"
+#: The environment file an admin may keep PBM's storage keys in, which PMM's pbm-agent
+#: drop-in loads when it exists. Only its status is read, never its contents.
+PBM_STORAGE_KEY_FILE = "/etc/pbm-agent/storage.env"
+#: The states the storage key file is reported in: absent when ``/etc/pbm-agent`` is
+#: missing, or when it is a directory root owns that no group or other user can write
+#: and holds no file; ok when that directory holds a regular file root owns with no group
+#: or other permission bit; too_open for anything else.
+PBM_KEY_FILE_ABSENT = "absent"
+PBM_KEY_FILE_OK = "ok"
+PBM_KEY_FILE_TOO_OPEN = "too_open"
 #: Bound on captured PBM output. A cluster status with many backups is far larger than the
 #: line or two the other probes emit, so it has its own cap (256 KiB) rather than
 #: MAX_COMMAND_OUTPUT.
@@ -1581,6 +1592,43 @@ def _connection_file_facts(path, pid):
     return owner, oct(info.st_mode & 0o777)[2:]
 
 
+def _storage_key_file_state():
+    """Return whether the storage key file is absent, safe from all but root, or too open.
+
+    Reads the status of the file's directory and then of the file only, never the file's
+    contents, which can hold storage keys. Neither is followed through a symbolic link,
+    so a link reads as too open, and a directory others can write is too open even with
+    no file in it, as anyone who can write it can place one.
+
+    :return: :data:`PBM_KEY_FILE_ABSENT` when ``/etc/pbm-agent`` is missing, or when it
+        is a directory root owns that no group or other user can write and holds no
+        file; :data:`PBM_KEY_FILE_OK` when that directory holds a regular file root owns
+        with no group or other permission bit; :data:`PBM_KEY_FILE_TOO_OPEN` for anything
+        else; ``None`` when a status cannot be read.
+    """
+    try:
+        directory = os.lstat(os.path.dirname(PBM_STORAGE_KEY_FILE))
+    except FileNotFoundError:
+        return PBM_KEY_FILE_ABSENT
+    except OSError:
+        return None
+    if not (
+        stat.S_ISDIR(directory.st_mode)
+        and directory.st_uid == 0
+        and not directory.st_mode & 0o022
+    ):
+        return PBM_KEY_FILE_TOO_OPEN
+    try:
+        info = os.lstat(PBM_STORAGE_KEY_FILE)
+    except FileNotFoundError:
+        return PBM_KEY_FILE_ABSENT
+    except OSError:
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077:
+        return PBM_KEY_FILE_OK
+    return PBM_KEY_FILE_TOO_OPEN
+
+
 def _resolve_pbm_connection(unit):
     """Resolve the connection string the running PBM agent uses, without recording it.
 
@@ -1727,10 +1775,10 @@ def _unit_credential_names(prop):
 def collect_pbm_host_facts():
     """Return the host's PBM facts and the agent's connection string.
 
-    Credential-free in the record: the package and CLI versions, the unit state, and the
-    connection source as a form, path, owner and mode -- never the string's value. The
-    resolved string is returned separately for the cluster read (E2c) and is kept out of
-    the record, logs and arguments.
+    Credential-free in the record: the package and CLI versions, the unit state, the
+    connection source as a form, path, owner and mode, never the string's value, and the
+    state of the storage key file, never its contents. The resolved string is returned
+    separately for the cluster read and is kept out of the record, logs and arguments.
 
     :return: A ``(facts, uri)`` pair. ``facts`` is the ``pbm_host`` record; ``uri`` is the
         resolved connection string, or ``None`` when none was resolved.
@@ -1753,6 +1801,7 @@ def collect_pbm_host_facts():
         else None,
         "unit_dropins": unit.get("DropInPaths") or None,
         "env_file_sets_uri": _env_file_sets_uri(env_files),
+        "storage_key_file": _storage_key_file_state(),
     }
     facts.update(connection)
     return facts, uri
