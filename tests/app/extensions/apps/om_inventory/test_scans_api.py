@@ -30,6 +30,7 @@ import pytest
 from fastapi import status
 from httpx import AsyncClient
 from kombu.exceptions import OperationalError as KombuOperationalError
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.utils.date_time import utc_now
@@ -217,19 +218,27 @@ class TestRequestScan:
         assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(KombuOperationalError("Connection refused"), id="broker-down"),
+            # The redis result store raises outside OSError / KombuError.
+            pytest.param(
+                RedisConnectionError("Error while reading from socket"),
+                id="result-store-down",
+            ),
+        ],
+    )
     async def test_a_scan_that_cannot_be_queued_is_failed(
-        self, api: AsyncClient, session: AsyncSession
+        self, api: AsyncClient, session: AsyncSession, error: Exception
     ) -> None:
-        """Answer 503 and fail the run, rather than leave it running, without a broker.
+        """Answer 503 and fail the run, rather than leave it running, when dispatch fails.
 
         :param api: The authenticated client.
         :param session: The database session the route shares.
+        :param error: The dispatch failure to simulate.
         """
-        with patch.object(
-            celery_module.run_om_scan,
-            "delay",
-            side_effect=KombuOperationalError("Connection refused"),
-        ):
+        with patch.object(celery_module.run_om_scan, "delay", side_effect=error):
             response = await api.post(
                 f"{BASE}/scans",
                 json={

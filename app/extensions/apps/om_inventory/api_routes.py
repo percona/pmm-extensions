@@ -46,13 +46,12 @@ so it has a route of its own that only the service principal may use.
 """
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 from fastapi import status as http_status
-from kombu.exceptions import KombuError
 from pydantic import ValidationError
 from sqlmodel import col
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -621,6 +620,30 @@ async def trigger_probe(
     )
 
 
+async def _dispatch_or_fail(
+    session: AsyncSession, run_id: UUID, dispatch: Callable[[], object]
+) -> None:
+    """Hand a recorded run to Celery, failing it when the dispatch cannot be made.
+
+    The run is already recorded, so any dispatch error fails it and answers 503
+    rather than leaving it stuck running: the result store raises outside ``OSError``
+    / ``KombuError``, so a narrower catch would orphan the run.
+
+    :param session: The database session.
+    :param run_id: The recorded run to dispatch, or fail when the dispatch cannot be
+        made.
+    :param dispatch: Calls ``.delay`` to hand the run's task to the broker.
+    :raises HTTPServiceUnavailableException: When the dispatch fails; the run is
+        recorded failed.
+    """
+    try:
+        dispatch()
+    except Exception as exc:
+        logger.exception("OM inventory: could not queue run %s", run_id)
+        await fail_running_run(session, run_id, QUEUE_UNAVAILABLE_DETAIL)
+        raise HTTPServiceUnavailableException(detail=QUEUE_UNAVAILABLE_DETAIL) from exc
+
+
 async def _queue_sweep(
     session: AsyncSession, node_ids: list[str], *, automatic: bool = False
 ) -> ProbeRun:
@@ -630,17 +653,16 @@ async def _queue_sweep(
     :param node_ids: The hosts to sweep; empty means the whole estate.
     :param automatic: Whether the app starts it on its own, so the worker re-checks
         ``AUTO_SCAN`` before sweeping.
-    :raises HTTPServiceUnavailableException: When the broker cannot take it, in which
-        case the run is recorded failed.
+    :raises HTTPServiceUnavailableException: When the run cannot be queued, in which
+        case it is recorded failed.
     :return: The queued run.
     """
     run = await ProbeRunManager.save(session, ProbeRun(scope=node_ids or None))
-    try:
-        run_om_probe.delay(str(run.id), node_ids or None, automatic=automatic)
-    except (OSError, KombuError) as exc:
-        logger.exception("OM inventory: could not queue sweep %s", run.id)
-        await fail_running_run(session, run.id, QUEUE_UNAVAILABLE_DETAIL)
-        raise HTTPServiceUnavailableException(detail=QUEUE_UNAVAILABLE_DETAIL) from exc
+    await _dispatch_or_fail(
+        session,
+        run.id,
+        lambda: run_om_probe.delay(str(run.id), node_ids or None, automatic=automatic),
+    )
     return run
 
 
@@ -724,12 +746,7 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
             scope=won.scope,
         )
 
-    try:
-        run_om_scan.delay(str(run.id))
-    except (OSError, KombuError) as exc:
-        logger.exception("OM inventory: could not queue scan %s", run.id)
-        await fail_running_run(session, run.id, QUEUE_UNAVAILABLE_DETAIL)
-        raise HTTPServiceUnavailableException(detail=QUEUE_UNAVAILABLE_DETAIL) from exc
+    await _dispatch_or_fail(session, run.id, lambda: run_om_scan.delay(str(run.id)))
     return ProbeRunAccepted(
         run_id=run.id,
         status=str(run.status),
