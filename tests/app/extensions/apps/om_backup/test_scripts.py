@@ -21,9 +21,12 @@ it calls replaced by a stub on ``PATH`` that records its argv and environment, w
 there too. Nothing touches the host.
 """
 
+import json
+import os
 import shutil
 import stat
 import subprocess
+import time
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,7 +46,9 @@ from app.extensions.apps.om_backup.models import (
 from app.extensions.apps.om_backup.outcome import read_outcome
 from app.extensions.apps.om_backup.scripts import (
     _AGENT_ENVIRONMENT_FILES,
+    _RESYNC_QUERY,
     build_agents_script,
+    build_config_apply_script,
     build_install_script,
     build_uninstall_script,
     connection_uri,
@@ -55,7 +60,12 @@ from app.extensions.apps.om_inventory.payload import probe
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR, render_script
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
 from app.extensions.apps.shared.om.step_contract import StepResultKind
-from tests.app.extensions.apps.om_backup.conftest import AGENTS_UNCONFIGURED
+from tests.app.extensions.apps.om_backup.conftest import (
+    AGENTS_UNCONFIGURED,
+    CONFIG_DOCUMENT,
+    KEY_ID,
+    SECRET_KEY,
+)
 
 _NONCE = "0a1b2c3d4e5f"
 _PASSWORD = "pa:ss@w/rd%25'x"
@@ -129,15 +139,26 @@ _STUBS = {
     ),
     "dnf": 'case "$*" in *list*) [ -z "${STUB_NO_CANDIDATE:-}" ] ;; esac\n',
     "mongosh": (
-        'printf "%s" "$OM_AGENTS_URI" > "$STUB_CAPTURE/mongosh-uri"\n'
+        'printf "%s" "$OM_QUERY_URI" > "$STUB_CAPTURE/mongosh-uri"\n'
         'printf "%s" "$HOME" > "$STUB_CAPTURE/mongosh-home"\n'
-        'cp --preserve=mode -- "${!#}" "$STUB_CAPTURE/agents.js"\n'
-        'printf "Connecting to: %s\\n" "$OM_AGENTS_URI"\n'
-        'printf "MongoServerError: bad auth %s\\n" "$OM_AGENTS_URI" >&2\n'
+        "query=${!#}\n"
+        'cp --preserve=mode -- "$query" "$STUB_CAPTURE/${query##*/}"\n'
+        'printf "Connecting to: %s\\n" "$OM_QUERY_URI"\n'
+        'printf "MongoServerError: bad auth %s\\n" "$OM_QUERY_URI" >&2\n'
         'if [ -n "${STUB_MONGOSH_WRITES:-}" ]; then\n'
-        '  printf "%s\\n" "$STUB_MONGOSH_WRITES" > "$OM_AGENTS_OUT"\n'
+        '  printf "%s\\n" "$STUB_MONGOSH_WRITES" > "$OM_QUERY_OUT"\n'
         "fi\n"
         'exit "${STUB_MONGOSH_RC:-0}"\n'
+    ),
+    "pbm": (
+        'if [ "$*" = "config --force-resync" ]; then\n'
+        '  printf "%s\\n" "${STUB_RESYNC_OUTPUT-}"\n'
+        '  exit "${STUB_RESYNC_RC:-0}"\n'
+        "fi\n"
+        'cat > "$STUB_CAPTURE/pbm-stdin"\n'
+        'printf "%s\\n" "${STUB_PBM_OUTPUT-}"\n'
+        'printf "Error: %s\\n" "$(<"$STUB_CAPTURE/pbm-stdin")" >&2\n'
+        'exit "${STUB_PBM_RC:-0}"\n'
     ),
     "apt-get": "",
     "dpkg": "",
@@ -156,6 +177,7 @@ class StepRun:
 
     :param returncode: The script's exit status.
     :param stdout: The script's stdout.
+    :param stderr: The script's stderr.
     :param argv: Every stubbed command's argv, one line each.
     :param environments: Each stubbed command's environment, by command name.
     :param capture: Where the ``install``, ``systemd-creds`` and ``mongosh`` stubs put
@@ -165,6 +187,7 @@ class StepRun:
 
     returncode: int
     stdout: str
+    stderr: str
     argv: str
     environments: dict[str, str]
     capture: Path
@@ -225,6 +248,7 @@ def run_step(
     return StepRun(
         returncode=result.returncode,
         stdout=result.stdout,
+        stderr=result.stderr,
         argv=argv_log.read_text(encoding="utf-8") if argv_log.exists() else "",
         environments={
             path.name: path.read_text(encoding="utf-8") for path in logs.glob("env.*")
@@ -235,21 +259,25 @@ def run_step(
 
 
 def secret_forms() -> list[str]:
-    """Return every spelling of the secret a leak could take.
+    """Return every spelling of a secret a leak could take.
 
-    :return: The password as sent, percent-encoded, and the whole connection string.
+    :return: The password as sent, percent-encoded, the whole connection string, the
+        configuration's storage keys and the whole configuration.
     """
-    return [_PASSWORD, _ENCODED, _URI]
+    return [_PASSWORD, _ENCODED, _URI, KEY_ID, SECRET_KEY, CONFIG_DOCUMENT]
 
 
 def step_secret(body: str) -> SecretStr | None:
-    """Return the secret the runner hands a body: the string, when the body reads it.
+    """Return the secret the runner hands a body, when the body reads one.
 
     :param body: The step body.
-    :return: The connection string for the install step, else ``None``.
+    :return: The configuration for the configure step, the connection string for
+        the install step, else ``None``.
     """
     if CREDENTIAL_VAR not in body:
         return None
+    if body == apply_body():
+        return SecretStr(CONFIG_DOCUMENT)
     return connection_uri(SecretStr(_PASSWORD), _PORT)
 
 
@@ -262,6 +290,43 @@ def install_body(os_: OperatingSystem = OperatingSystem.UBUNTU) -> str:
     return build_install_script(nonce=_NONCE, os_=os_, pbm_version=_RELEASE)
 
 
+def apply_body() -> str:
+    """Render the configure step's body.
+
+    :return: The body.
+    """
+    return build_config_apply_script(nonce=_NONCE)
+
+
+def store_connection(
+    tmp_path: Path, form: ConnectionFileForm, text: str | None = None
+) -> None:
+    """Store the connection string where the install puts it in one form.
+
+    :param tmp_path: The test's temporary directory.
+    :param form: The form; the stubbed ``systemd-creds`` stores it unencrypted.
+    :param text: The file's text, when not the string as the install writes it.
+    """
+    path = tmp_path / "root" / CONNECTION_FILE_PATHS[form].lstrip("/")
+    path.parent.mkdir(parents=True)
+    path.write_text(text or f"mongodb-uri: '{_URI}'\n", encoding="utf-8")
+
+
+def without_mongosh(tmp_path: Path) -> dict[str, str]:
+    """Return a ``PATH`` holding the stubs and the host tools a step needs, no more.
+
+    :param tmp_path: The test's temporary directory.
+    :return: The ``PATH`` variable, for a run that leaves the ``mongosh`` stub out.
+    """
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in _HOST_TOOLS:
+        found = shutil.which(name)
+        assert found is not None, name
+        (tools / name).symlink_to(found)
+    return {"PATH": f"{tmp_path / 'bin'}:{tools}"}
+
+
 def every_body() -> list[str]:
     """Render every step's body, on every OS.
 
@@ -271,6 +336,7 @@ def every_body() -> list[str]:
         *(install_body(os_) for os_ in OperatingSystem),
         *(build_uninstall_script(nonce=_NONCE, os_=os_) for os_ in OperatingSystem),
         build_agents_script(nonce=_NONCE),
+        apply_body(),
     ]
 
 
@@ -332,8 +398,9 @@ class TestEveryStep:
                 build_uninstall_script(nonce=_NONCE, os_=OperatingSystem.UBUNTU),
             ),
             (BackupStepKind.PBM_AGENTS, build_agents_script(nonce=_NONCE)),
+            (BackupStepKind.PBM_CONFIG_APPLY, apply_body()),
         ],
-        ids=["install", "uninstall", "agents"],
+        ids=["install", "uninstall", "agents", "apply"],
     )
     def test_temporary_files_live_on_the_run_tmpfs_and_go(
         self, tmp_path: Path, step_kind: BackupStepKind, body: str
@@ -833,26 +900,12 @@ class TestUninstallRun:
 class TestAgentsRun:
     """Run the agents step for real against a stubbed ``mongosh``."""
 
-    @staticmethod
-    def store(
-        tmp_path: Path, form: ConnectionFileForm, text: str | None = None
-    ) -> None:
-        """Store the connection string where the install puts it in one form.
-
-        :param tmp_path: The test's temporary directory.
-        :param form: The form; the stubbed ``systemd-creds`` stores it unencrypted.
-        :param text: The file's text, when not the string as the install writes it.
-        """
-        path = tmp_path / "root" / CONNECTION_FILE_PATHS[form].lstrip("/")
-        path.parent.mkdir(parents=True)
-        path.write_text(text or f"mongodb-uri: '{_URI}'\n", encoding="utf-8")
-
     @pytest.mark.parametrize("form", list(ConnectionFileForm))
     def test_mongosh_reads_with_the_agent_string(
         self, tmp_path: Path, form: ConnectionFileForm
     ) -> None:
         """Hand ``mongosh`` the stored string and print the line its query wrote."""
-        self.store(tmp_path, form)
+        store_connection(tmp_path, form)
 
         run = run_step(
             tmp_path,
@@ -876,7 +929,7 @@ class TestAgentsRun:
         self, tmp_path: Path
     ) -> None:
         """Pass the string to ``mongosh`` alone, through its environment, never argv."""
-        self.store(tmp_path, ConnectionFileForm.ENCRYPTED)
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
 
         run = run_step(
             tmp_path,
@@ -886,6 +939,7 @@ class TestAgentsRun:
 
         assert "mongosh " in run.argv
         assert not any(leak in run.argv for leak in secret_forms())
+        assert not any(leak in run.stderr for leak in secret_forms())
         holding = {name for name, text in run.environments.items() if _URI in text}
         assert len(holding) == 1
         assert holding.pop().startswith("env.mongosh.")
@@ -894,7 +948,7 @@ class TestAgentsRun:
         self, tmp_path: Path
     ) -> None:
         """Write the query ``0600`` in the private directory, with no secret in it."""
-        self.store(tmp_path, ConnectionFileForm.GROUP_FILE)
+        store_connection(tmp_path, ConnectionFileForm.GROUP_FILE)
 
         run = run_step(
             tmp_path,
@@ -917,7 +971,7 @@ class TestAgentsRun:
 
     def test_what_mongosh_prints_is_discarded(self, tmp_path: Path) -> None:
         """Print only the reports and the query's line, never ``mongosh``'s output."""
-        self.store(tmp_path, ConnectionFileForm.LOAD_CREDENTIAL)
+        store_connection(tmp_path, ConnectionFileForm.LOAD_CREDENTIAL)
 
         run = run_step(
             tmp_path,
@@ -930,6 +984,7 @@ class TestAgentsRun:
             AGENTS_UNCONFIGURED,
             f"{REPORT_PREFIX}:{_NONCE}:agents_end",
         ]
+        assert not any(leak in run.stderr for leak in secret_forms())
 
     @pytest.mark.parametrize(
         "stub_env",
@@ -940,11 +995,12 @@ class TestAgentsRun:
         self, tmp_path: Path, stub_env: dict[str, str]
     ) -> None:
         """Report a failed or empty read without anything ``mongosh`` printed."""
-        self.store(tmp_path, ConnectionFileForm.ENCRYPTED)
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
 
         run = run_step(tmp_path, build_agents_script(nonce=_NONCE), env=stub_env)
 
         assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:agents_unread"]
+        assert not any(leak in run.stderr for leak in secret_forms())
         outcome = read_outcome(BackupStepKind.PBM_AGENTS, _NONCE, run.stdout)
         assert outcome is not None
         assert outcome.result.kind is StepResultKind.FAILED
@@ -969,7 +1025,7 @@ class TestAgentsRun:
         self, tmp_path: Path, text: str | None, stub_env: dict[str, str]
     ) -> None:
         """Report a stored string it cannot decrypt or parse, running no ``mongosh``."""
-        self.store(tmp_path, ConnectionFileForm.ENCRYPTED, text)
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED, text)
 
         run = run_step(tmp_path, build_agents_script(nonce=_NONCE), env=stub_env)
 
@@ -978,18 +1034,12 @@ class TestAgentsRun:
 
     def test_a_member_without_mongosh_is_blocked(self, tmp_path: Path) -> None:
         """Report a member with no ``mongosh`` before reading the string."""
-        self.store(tmp_path, ConnectionFileForm.ENCRYPTED)
-        tools = tmp_path / "tools"
-        tools.mkdir()
-        for name in _HOST_TOOLS:
-            found = shutil.which(name)
-            assert found is not None, name
-            (tools / name).symlink_to(found)
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
 
         run = run_step(
             tmp_path,
             build_agents_script(nonce=_NONCE),
-            env={"PATH": f"{tmp_path / 'bin'}:{tools}"},
+            env=without_mongosh(tmp_path),
             omit={"mongosh"},
         )
 
@@ -998,3 +1048,434 @@ class TestAgentsRun:
         outcome = read_outcome(BackupStepKind.PBM_AGENTS, _NONCE, run.stdout)
         assert outcome is not None
         assert outcome.result.kind is StepResultKind.BLOCKED
+
+
+class TestConfigApplyScript:
+    """Assert what the configure step's body says, before it runs."""
+
+    def test_the_document_only_feeds_a_printf_builtin(self) -> None:
+        """Expand the document only to match the mask and as the ``printf`` argument."""
+        lines = [line for line in apply_body().splitlines() if CREDENTIAL_VAR in line]
+
+        assert lines == [
+            f"case ${CREDENTIAL_VAR} in *'\"***\"'*) report masked_value; exit 1;; esac",
+            (
+                f"if ! printf '%s' \"${CREDENTIAL_VAR}\" | PBM_MONGODB_URI=$uri "
+                'pbm config --file - >"$work/apply.out" 2>&1; then'
+            ),
+        ]
+
+    def test_each_pbm_alone_gets_the_string(self) -> None:
+        """Set the connection string for each ``pbm`` process alone, never exported."""
+        body = apply_body()
+
+        assert body.count("PBM_MONGODB_URI=") == body.count(
+            "PBM_MONGODB_URI=$uri pbm config "
+        )
+        assert body.count("PBM_MONGODB_URI=") == len(("--file", "--force-resync"))
+        assert "export" not in body
+
+    @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+    @pytest.mark.parametrize(
+        ("uri", "connected"),
+        [
+            (
+                _URI,
+                f"{_URI}&directConnection=false&readPreference=primary",
+            ),
+            (
+                "mongodb://localhost:27018/",
+                (
+                    "mongodb://localhost:27018/?directConnection=false"
+                    "&readPreference=primary"
+                ),
+            ),
+        ],
+        ids=["stored", "no-options"],
+    )
+    def test_the_resync_count_reads_the_primary(
+        self, tmp_path: Path, uri: str, connected: str
+    ) -> None:
+        """Connect the resync query to the replica set's primary, not the member alone.
+
+        ``node`` runs the query against a stand-in ``Mongo`` that records its string.
+        """
+        query = tmp_path / "resync.js"
+        query.write_text(_RESYNC_QUERY, encoding="utf-8")
+        stand_in = (
+            "globalThis.Mongo = function (uri) {"
+            ' require("fs").writeFileSync(process.env.OM_TEST_SEEN, uri);'
+            " this.getDB = () => ({getCollection: () => ({countDocuments: () => 0})});"
+            "};"
+            f" require({json.dumps(str(query))});"
+        )
+        seen = tmp_path / "seen"
+
+        subprocess.run(
+            ["node", "-e", stand_in],
+            env={
+                "PATH": os.environ["PATH"],
+                "OM_QUERY_URI": uri,
+                "OM_QUERY_SINCE": "0",
+                "OM_QUERY_OUT": str(tmp_path / "count"),
+                "OM_TEST_SEEN": str(seen),
+            },
+            check=True,
+        )
+
+        assert seen.read_text(encoding="utf-8") == connected
+        assert (tmp_path / "count").read_text(encoding="utf-8") == "0\n"
+
+
+def _pbm_commands(run: StepRun) -> list[str]:
+    """Return the ``pbm`` commands a run ran, in order.
+
+    :param run: The run.
+    :return: Each ``pbm`` command's argv line.
+    """
+    return [line for line in run.argv.splitlines() if line.startswith("pbm ")]
+
+
+class TestConfigApplyRun:
+    """Run the configure step for real against a stubbed ``pbm`` and ``mongosh``.
+
+    The stubbed ``mongosh`` writes what ``STUB_MONGOSH_WRITES`` holds as the count
+    of resyncs sent since the step started.
+    """
+
+    @pytest.mark.parametrize("form", list(ConnectionFileForm))
+    def test_pbm_takes_the_document_on_its_stdin(
+        self, tmp_path: Path, form: ConnectionFileForm
+    ) -> None:
+        """Pipe the document whole into ``pbm config --file -`` and report it applied."""
+        store_connection(tmp_path, form)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="1",
+        )
+
+        assert run.returncode == 0
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:applied"]
+        stdin = (run.capture / "pbm-stdin").read_text(encoding="utf-8")
+        assert stdin == CONFIG_DOCUMENT
+        assert _pbm_commands(run) == ["pbm config --file -"]
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.OK
+        assert outcome.reason is None
+
+    @pytest.mark.parametrize(
+        ("sent", "commands"),
+        [
+            ("0", ["pbm config --file -", "pbm config --force-resync"]),
+            ("1", ["pbm config --file -"]),
+            ("2", ["pbm config --file -"]),
+        ],
+        ids=["storage-unchanged", "storage-changed", "two-sent"],
+    )
+    def test_a_resync_is_forced_only_when_pbm_sent_none(
+        self, tmp_path: Path, sent: str, commands: list[str]
+    ) -> None:
+        """Force a resync after a document that left the storage as it was, only then."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES=sent,
+        )
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == commands
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:applied"]
+
+    def test_the_resync_count_runs_after_pbm_from_the_step_start(
+        self, tmp_path: Path
+    ) -> None:
+        """Count after ``pbm`` ran, from the step's start time in seconds."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+        before = int(time.time())
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="1",
+        )
+
+        mongosh_env = next(
+            text for name, text in run.environments.items() if "mongosh" in name
+        )
+        since = dict(
+            line.split("=", 1) for line in mongosh_env.splitlines() if "=" in line
+        )["OM_QUERY_SINCE"]
+        assert before <= int(since) <= int(time.time())
+        argv = run.argv.splitlines()
+        assert argv.index("pbm config --file -") < next(
+            index for index, line in enumerate(argv) if line.startswith("mongosh ")
+        )
+
+    def test_no_process_sees_the_document_and_only_pbm_and_mongosh_the_string(
+        self, tmp_path: Path
+    ) -> None:
+        """Keep the document off every argv and environment, the string off all but three."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="0",
+        )
+
+        assert "pbm config --force-resync" in run.argv
+        texts = [run.argv, run.stdout, *run.environments.values()]
+        document_forms = (KEY_ID, SECRET_KEY, CONFIG_DOCUMENT)
+        assert not any(leak in text for text in texts for leak in document_forms)
+        assert not any(leak in run.argv for leak in secret_forms())
+        assert not any(leak in run.stderr for leak in secret_forms())
+        holding = sorted(
+            name.split(".")[1]
+            for name, text in run.environments.items()
+            if _URI in text
+        )
+        assert holding == ["mongosh", "pbm", "pbm"]
+        assert not run.script.exists()
+
+    def test_the_resync_query_file_is_private_and_holds_no_secret(
+        self, tmp_path: Path
+    ) -> None:
+        """Write the query ``0600`` in the private directory, with no secret in it."""
+        store_connection(tmp_path, ConnectionFileForm.GROUP_FILE)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="1",
+        )
+
+        query = run.capture / "resync.js"
+        assert stat.S_IMODE(query.stat().st_mode) == _PRIVATE_FILE
+        text = query.read_text(encoding="utf-8")
+        assert not any(leak in text for leak in secret_forms())
+        work = tmp_path / "work"
+        assert f"mongosh --nodb --quiet --norc --file {work}/resync.js" in (
+            run.argv.splitlines()
+        )
+        assert (run.capture / "mongosh-home").read_text(encoding="utf-8") == str(work)
+        assert not work.exists()
+
+    @pytest.mark.parametrize("returncode", ["0", "1"])
+    def test_what_pbm_and_mongosh_print_is_discarded(
+        self, tmp_path: Path, returncode: str
+    ) -> None:
+        """Print only the report, never what ``pbm`` printed, which may quote a key."""
+        store_connection(tmp_path, ConnectionFileForm.LOAD_CREDENTIAL)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_PBM_OUTPUT=f"secret-access-key: {SECRET_KEY}",
+            STUB_MONGOSH_WRITES="0",
+            STUB_RESYNC_RC=returncode,
+            STUB_RESYNC_OUTPUT=f"Error: check read access: {SECRET_KEY}",
+        )
+
+        assert "pbm config --force-resync" in run.argv
+        assert len(run.stdout.splitlines()) == 1
+        assert not any(leak in run.stdout for leak in secret_forms())
+        assert not any(leak in run.stderr for leak in secret_forms())
+        assert not (tmp_path / "work").exists()
+
+    @pytest.mark.parametrize(
+        ("printed", "report", "reason", "detail"),
+        [
+            (
+                (
+                    "Error: another operation in progress, Snapshot backup/6789abcd "
+                    "[rs0/node01:27017]"
+                ),
+                "pbm_busy",
+                HostStepReason.PBM_BUSY,
+                (
+                    "PBM was running another operation and refused the configuration "
+                    "or the storage resync after it"
+                ),
+            ),
+            (
+                (
+                    "Error: parse config: yaml: unmarshal errors: field secret-key "
+                    f"{SECRET_KEY} not found"
+                ),
+                "config_refused",
+                HostStepReason.CONFIG_REFUSED,
+                "PBM refused the configuration",
+            ),
+            (
+                "",
+                "config_refused",
+                HostStepReason.CONFIG_REFUSED,
+                "PBM refused the configuration",
+            ),
+        ],
+        ids=["busy", "parse-error", "silent"],
+    )
+    def test_a_refusal_is_reported_by_its_reason(
+        self,
+        tmp_path: Path,
+        printed: str,
+        report: str,
+        reason: HostStepReason,
+        detail: str,
+    ) -> None:
+        """Tell a lock held by another PBM operation from any other refusal."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_PBM_RC="1",
+            STUB_PBM_OUTPUT=printed,
+        )
+
+        assert run.returncode == 1
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:{report}"]
+        assert "mongosh " not in run.argv
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is reason
+        assert outcome.result.detail == detail
+
+    @pytest.mark.parametrize(
+        ("printed", "report", "reason"),
+        [
+            (
+                (
+                    "Error: another operation in progress, Snapshot backup/6789abcd "
+                    "[rs0/node01:27017]"
+                ),
+                "pbm_busy",
+                HostStepReason.PBM_BUSY,
+            ),
+            (
+                "Error: resync: send command: connection refused",
+                "resync_refused",
+                HostStepReason.RESYNC_REFUSED,
+            ),
+        ],
+        ids=["busy", "refused"],
+    )
+    def test_a_refused_resync_is_reported_by_its_reason(
+        self, tmp_path: Path, printed: str, report: str, reason: HostStepReason
+    ) -> None:
+        """Fail a step whose configuration PBM took when PBM refused the resync."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="0",
+            STUB_RESYNC_RC="1",
+            STUB_RESYNC_OUTPUT=printed,
+        )
+
+        assert run.returncode == 1
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:{report}"]
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is reason
+
+    @pytest.mark.parametrize(
+        "stub_env",
+        [
+            {"STUB_MONGOSH_RC": "1", "STUB_MONGOSH_WRITES": "0"},
+            {},
+            {"STUB_MONGOSH_WRITES": "MongoServerError"},
+        ],
+        ids=["mongosh-failed", "nothing-written", "not-a-count"],
+    )
+    def test_an_unread_resync_count_forces_no_resync(
+        self, tmp_path: Path, stub_env: dict[str, str]
+    ) -> None:
+        """Fail the step, and run no second ``pbm``, when the count did not read."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path, apply_body(), secret=SecretStr(CONFIG_DOCUMENT), env=stub_env
+        )
+
+        assert run.returncode == 1
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:resync_unknown"]
+        assert _pbm_commands(run) == ["pbm config --file -"]
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is HostStepReason.RESYNC_UNKNOWN
+
+    def test_a_member_without_mongosh_is_blocked_before_pbm(
+        self, tmp_path: Path
+    ) -> None:
+        """Report a member with no ``mongosh`` before ``pbm`` changes anything."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            env=without_mongosh(tmp_path),
+            omit={"mongosh"},
+        )
+
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:no_mongosh"]
+        assert "pbm " not in run.argv
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.BLOCKED
+
+    def test_a_masked_document_never_reaches_pbm(self, tmp_path: Path) -> None:
+        """Refuse a document holding ``"***"`` before ``pbm`` runs."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+        masked = CONFIG_DOCUMENT.replace(SECRET_KEY, "***")
+
+        run = run_step(tmp_path, apply_body(), secret=SecretStr(masked))
+
+        assert run.returncode != 0
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:masked_value"]
+        assert "pbm " not in run.argv
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.MASKED_VALUE
+        assert outcome.result.detail == (
+            "the configuration held a masked value and was not applied"
+        )
+
+    def test_a_member_without_the_string_is_reported(self, tmp_path: Path) -> None:
+        """Report a member PMM stored no connection string on, running no ``pbm``."""
+        run = run_step(tmp_path, apply_body(), secret=SecretStr(CONFIG_DOCUMENT))
+
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:no_connection"]
+        assert "pbm " not in run.argv
+
+    def test_the_leak_checks_see_what_pbm_prints_on_stderr(
+        self, tmp_path: Path
+    ) -> None:
+        """Show the stderr the leak checks read holds what an unredirected ``pbm`` prints.
+
+        The stubbed ``pbm`` echoes its stdin to stderr, so the checks above that find
+        no secret there would fail on a body that let its output through.
+        """
+        body = f"printf '%s' \"${CREDENTIAL_VAR}\" | pbm config --file -\n"
+
+        run = run_step(tmp_path, body, secret=SecretStr(CONFIG_DOCUMENT))
+
+        assert SECRET_KEY in run.stderr

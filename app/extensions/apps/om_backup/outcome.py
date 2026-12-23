@@ -103,6 +103,32 @@ _FAILURES: Mapping[StepReport, tuple[StepResultKind, str]] = {
         StepResultKind.FAILED,
         "mongosh could not read the PBM agents on the member",
     ),
+    StepReport.PBM_BUSY: (
+        StepResultKind.FAILED,
+        (
+            "PBM was running another operation and refused the configuration or "
+            "the storage resync after it"
+        ),
+    ),
+    StepReport.CONFIG_REFUSED: (
+        StepResultKind.FAILED,
+        "PBM refused the configuration",
+    ),
+    StepReport.MASKED_VALUE: (
+        StepResultKind.FAILED,
+        "the configuration held a masked value and was not applied",
+    ),
+    StepReport.RESYNC_UNKNOWN: (
+        StepResultKind.FAILED,
+        (
+            "PBM took the configuration, but mongosh could not read whether a "
+            "storage resync started"
+        ),
+    ),
+    StepReport.RESYNC_REFUSED: (
+        StepResultKind.FAILED,
+        "PBM took the configuration but refused the storage resync after it",
+    ),
 }
 
 
@@ -162,6 +188,17 @@ def _install_outcome(reports: list[str]) -> StepOutcome | None:
             stored = ConnectionFileForm(form)
             summary = PbmInstallResult(form=stored, path=CONNECTION_FILE_PATHS[stored])
             return StepOutcome(StepResult(kind=StepResultKind.OK), summary, None)
+    return None
+
+
+def _apply_outcome(reports: list[str]) -> StepOutcome | None:
+    """Read a configure step's report that PBM took the configuration and resynced.
+
+    :param reports: The step's reports.
+    :return: The outcome, or ``None`` when the step did not report it applied.
+    """
+    if StepReport.APPLIED in reports:
+        return StepOutcome(StepResult(kind=StepResultKind.OK), None, None)
     return None
 
 
@@ -228,6 +265,8 @@ def read_outcome(
         return _install_outcome(reports)
     if step_kind is BackupStepKind.PBM_AGENTS:
         return _agents_outcome(stdout, nonce, reports)
+    if step_kind is BackupStepKind.PBM_CONFIG_APPLY:
+        return _apply_outcome(reports)
     if StepReport.UNINSTALLED in reports:
         return StepOutcome(StepResult(kind=StepResultKind.OK), None, None)
     return None

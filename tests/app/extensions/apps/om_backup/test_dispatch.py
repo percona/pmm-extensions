@@ -15,16 +15,41 @@
 
 """Test how a PBM host step request becomes what the shared dispatch submits."""
 
+from typing import Any
+
 import pytest
 from pydantic import TypeAdapter
 
 from app.extensions.apps.om_backup.dispatch import plan_step, STEP_CONTRACTS
 from app.extensions.apps.om_backup.models import BackupStepKind, HostStepWrite
 from app.extensions.apps.om_backup.scripts import connection_uri
+from app.extensions.apps.shared.om.dispatch import descriptor_fingerprint
 from app.extensions.apps.shared.om.step_contract import StepPrivilege, StepTargetKind
-from tests.app.extensions.apps.om_backup.conftest import install_body, plain_body
+from tests.app.extensions.apps.om_backup.conftest import (
+    CONFIG_DOCUMENT,
+    CONFIG_VERSION,
+    configure_body,
+    install_body,
+    KEY_ID,
+    plain_body,
+    SECRET_KEY,
+)
 
 _ADAPTER = TypeAdapter(HostStepWrite)
+#: The test configuration with another secret key, which keeps its version.
+_OTHER_DOCUMENT = CONFIG_DOCUMENT.replace(SECRET_KEY, "other")
+
+
+def _apply_fingerprint(body: dict[str, Any]) -> str:
+    """Return the descriptor fingerprint the shared dispatch records for a body.
+
+    :param body: The request body.
+    :return: The fingerprint.
+    """
+    request = plan_step(_ADAPTER.validate_python(body), "n0").request
+    return descriptor_fingerprint(
+        1, request.contract, request.params, request.secret_id
+    )
 
 
 class TestContracts:
@@ -41,10 +66,16 @@ class TestContracts:
         assert contract.target_kind is StepTargetKind.MEMBER
         assert contract.idempotent is True
 
-    @pytest.mark.parametrize("step_kind", list(BackupStepKind))
-    def test_no_step_hands_pbm_a_secret(self, step_kind: BackupStepKind) -> None:
-        """Claim the ``pbm`` CLI exception on no step: none runs ``pbm`` with one."""
-        assert STEP_CONTRACTS[step_kind].pbm_cli_secret_exception is False
+    def test_only_the_configure_step_hands_pbm_a_secret(self) -> None:
+        """Claim the ``pbm`` CLI exception on the one step whose ``pbm`` gets the URI."""
+        claiming = {
+            step_kind
+            for step_kind, contract in STEP_CONTRACTS.items()
+            if contract.pbm_cli_secret_exception
+        }
+
+        assert claiming == {BackupStepKind.PBM_CONFIG_APPLY}
+        assert STEP_CONTRACTS.keys() == set(BackupStepKind)
 
 
 class TestPlanStep:
@@ -72,12 +103,51 @@ class TestPlanStep:
         assert plan.secret is None
         assert plan.request.params == {"step_kind": step_kind.value, "os": "rocky"}
 
+    def test_an_apply_carries_the_document_beside_the_request(self) -> None:
+        """Hand the document over on its own; the request names only its version."""
+        plan = plan_step(_ADAPTER.validate_python(configure_body()), "n0")
+
+        assert plan.secret is not None
+        assert plan.secret.get_secret_value() == CONFIG_DOCUMENT
+        assert plan.request.params == {
+            "step_kind": BackupStepKind.PBM_CONFIG_APPLY.value,
+            "os": "ubuntu",
+            "config_version": CONFIG_VERSION,
+        }
+        assert plan.request.secret_id is None
+        recorded = repr(plan.request.model_dump())
+        assert not any(leak in recorded for leak in (KEY_ID, SECRET_KEY))
+
+    @pytest.mark.parametrize(
+        ("overrides", "matches"),
+        [
+            ({"secret": _OTHER_DOCUMENT}, True),
+            ({"params": {"os": "ubuntu", "config_version": "v1:" + "f" * 64}}, False),
+        ],
+        ids=["other-document", "other-version"],
+    )
+    def test_a_repeat_matches_on_the_version_not_the_document(
+        self, overrides: dict[str, Any], *, matches: bool
+    ) -> None:
+        """Fingerprint a repeat by the configuration's version, never its content.
+
+        Another version under one key drifts the descriptor, so the record function
+        refuses it; another document under one version does not, since no part of
+        the document is hashed.
+        """
+        first = _apply_fingerprint(configure_body())
+
+        repeat = _apply_fingerprint(configure_body(**overrides))
+
+        assert (repeat == first) is matches
+
     @pytest.mark.parametrize(
         "body",
         [
             install_body(),
             plain_body(BackupStepKind.PBM_UNINSTALL_MEMBER),
             plain_body(BackupStepKind.PBM_AGENTS),
+            configure_body(),
         ],
         ids=list(BackupStepKind),
     )

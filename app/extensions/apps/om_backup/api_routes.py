@@ -27,7 +27,8 @@ rather than the caller's.
 
 Request validation errors are reported without the values that failed
 (:class:`~app.extensions.apps.shared.om.secret_route.SecretBodyRoute`), since an
-install body carries a password.
+install body carries a password and a configure body a configuration that may hold
+storage keys.
 """
 
 import secrets

@@ -16,9 +16,10 @@
 """Register Operations backup as a ``BaseApp``.
 
 Owns the Percona Backup for MongoDB host steps on a managed replica set's members:
-installing PBM and its agent, removing them, and reading each agent's heartbeat from
-``admin.pbmAgents`` with the agent's own connection string. Each step is a root
-script the shared exec-artifact runner serves from this app's scratch directory.
+installing PBM and its agent, removing them, reading each agent's heartbeat from
+``admin.pbmAgents`` with the agent's own connection string, and applying PBM's
+configuration through that string. Each step is a root script the shared
+exec-artifact runner serves from this app's scratch directory.
 
 ``sidebar=False`` and ``custom_ui=False``: there is nothing to navigate to. The
 consumer is PMM's ``om`` service, driving this app's API. ``artifact_base_dirs``

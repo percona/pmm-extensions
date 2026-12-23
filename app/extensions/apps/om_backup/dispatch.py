@@ -18,9 +18,11 @@
 Each step runs as root through the shared exec-artifact runner, served from this
 app's own scratch directory (:data:`SCRATCH`). :func:`plan_step` builds the step's
 contract, its script body and the non-secret parameters a repeated dispatch key must
-match, and hands the install step's connection string to the runner on its own, so
-it reaches the script file only and never the argv, the parameters or the dispatch
-record.
+match, and hands a step's secret, the install step's connection string or the
+configure step's document, to the runner on its own, so it reaches the script file
+only and never the argv, the parameters or the dispatch record. A configure step's
+parameters carry the configuration's version, so a repeated dispatch key carrying
+another version is refused.
 """
 
 from collections.abc import Mapping
@@ -33,11 +35,13 @@ from app.extensions.apps.om_backup.models import (
     BackupStepKind,
     HostStepWrite,
     PbmAgentsStepWrite,
+    PbmConfigApplyStepWrite,
     PbmInstallStepWrite,
     PbmUninstallStepWrite,
 )
 from app.extensions.apps.om_backup.scripts import (
     build_agents_script,
+    build_config_apply_script,
     build_install_script,
     build_uninstall_script,
     connection_uri,
@@ -68,8 +72,8 @@ STEP_SCRIPTS_DIR_NAME = "extensions-om-backup-steps"
 SCRATCH = ScriptScratch(artifact_type=ARTIFACT_TYPE, dir_name=STEP_SCRIPTS_DIR_NAME)
 
 #: Each step's declared contract. Every step runs as root on one member and
-#: converges when repeated. None hands a secret to ``pbm``: the agents step reads
-#: with ``mongosh``, not the ``pbm`` CLI.
+#: converges when repeated. Only the configure step runs ``pbm``, each of which
+#: reads the agent's connection string from its own environment alone.
 STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
     BackupStepKind.PBM_INSTALL_MEMBER: StepContract(
         privilege=StepPrivilege.ROOT,
@@ -86,15 +90,23 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
         target_kind=StepTargetKind.MEMBER,
         idempotent=True,
     ),
+    BackupStepKind.PBM_CONFIG_APPLY: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+        pbm_cli_secret_exception=True,
+    ),
 }
 
 #: How long each step's script may run before it is killed, in seconds: the
 #: install and uninstall run the package manager, the agents step one ``mongosh``
-#: query.
+#: query and the configure step one ``pbm config``, one ``mongosh`` query and at
+#: most one more ``pbm config``.
 STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_INSTALL_MEMBER: 900,
     BackupStepKind.PBM_UNINSTALL_MEMBER: 600,
     BackupStepKind.PBM_AGENTS: 120,
+    BackupStepKind.PBM_CONFIG_APPLY: 120,
 }
 
 
@@ -104,8 +116,9 @@ class StepPlan:
 
     :param request: The step's contract, argv and non-secret parameters.
     :param timeout_s: How long the step's script may run.
-    :param secret: The connection string the install step's script reads, or
-        ``None`` for a step that reads no secret from the request.
+    :param secret: What the step's script reads from the runner: the install step's
+        connection string, the configure step's document, or ``None`` for a step
+        that reads no secret from the request.
     """
 
     request: HostStepRequest
@@ -139,6 +152,10 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
             script = build_uninstall_script(nonce=nonce, os_=body.params.os)
         case PbmAgentsStepWrite():
             script = build_agents_script(nonce=nonce)
+        case PbmConfigApplyStepWrite():
+            script = build_config_apply_script(nonce=nonce)
+            params["config_version"] = body.params.config_version
+            secret = body.secret
         case _:
             assert_never(body)
     return StepPlan(

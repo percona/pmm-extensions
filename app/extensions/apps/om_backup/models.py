@@ -19,7 +19,8 @@ A host step is one PBM step pmm-managed dispatches to one member through the sha
 executor adapter. :class:`BackupHostStep` keeps what reading a step back needs and
 the shared dispatch receipt does not hold: which step it is, and the per-dispatch
 nonce its script stamps on its output. It holds no credential: the password an
-install step carries reaches the step's script and is never persisted.
+install step carries, and the configuration a configure step applies, reach the
+step's script and are never persisted.
 
 Alembic loads this module through ``spec_from_file_location`` without running the
 package ``__init__``, so it imports no module through the
@@ -27,7 +28,8 @@ package ``__init__``, so it imports no module through the
 literally. The shared OM modules it imports run no framework code.
 """
 
-from collections.abc import Mapping
+import json
+from collections.abc import Iterator, Mapping
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -40,6 +42,7 @@ from pydantic import (
     Field,
     model_validator,
     NonNegativeInt,
+    SecretStr,
     StringConstraints,
 )
 from sqlalchemy import Column, Text
@@ -56,12 +59,15 @@ from app.extensions.apps.shared.om.secret_route import StepPassword
 from app.extensions.apps.shared.om.step_contract import AgentElevation
 
 __all__ = [
+    "CONFIG_SECTIONS",
     "CONNECTION_FILE_PATHS",
     "MIN_INSTALL_RELEASE",
     "OM_SCHEMA",
+    "PBM_MASK",
     "STEPS_BY_KIND",
     "BackupHostStep",
     "BackupStepKind",
+    "ConfigDocument",
     "ConnectionFileForm",
     "HostStepBase",
     "HostStepObservation",
@@ -73,6 +79,8 @@ __all__ = [
     "PbmAgentsResult",
     "PbmAgentsStepWrite",
     "PbmCheckDocument",
+    "PbmConfigApplyParams",
+    "PbmConfigApplyStepWrite",
     "PbmInstallParams",
     "PbmInstallResult",
     "PbmInstallStepWrite",
@@ -91,6 +99,14 @@ OM_SCHEMA = "om_schema"
 MIN_INSTALL_RELEASE = (2, 17, 0)
 #: The longest text an agents step may report for one field of an agent.
 _MAX_AGENT_TEXT = 512
+#: What ``pbm config`` prints in place of each stored key. A document holding it as a
+#: value would store it as the key.
+PBM_MASK = "***"
+#: The top-level sections of PBM's configuration a configure step may set.
+CONFIG_SECTIONS = frozenset({"storage", "pitr", "backup"})
+#: The shortest and longest configuration document a configure step accepts.
+_MIN_CONFIG_LENGTH = 2
+_MAX_CONFIG_LENGTH = 16384
 
 
 class PbmOperationKind(StrEnum):
@@ -102,6 +118,7 @@ class PbmOperationKind(StrEnum):
 
     INSTALL = "pbm.install"
     UNINSTALL = "pbm.uninstall"
+    CONFIGURE = "pbm.configure"
 
 
 class BackupStepKind(StrEnum):
@@ -114,11 +131,14 @@ class BackupStepKind(StrEnum):
     :cvar PBM_UNINSTALL_MEMBER: Stop the agent and remove what the install laid down.
     :cvar PBM_AGENTS: Read every agent's last heartbeat from ``admin.pbmAgents`` with
         the agent's own connection string.
+    :cvar PBM_CONFIG_APPLY: Replace PBM's configuration with the step's document,
+        through ``pbm config`` and the agent's own connection string.
     """
 
     PBM_INSTALL_MEMBER = "pbm_install_member"
     PBM_UNINSTALL_MEMBER = "pbm_uninstall_member"
     PBM_AGENTS = "pbm_agents"
+    PBM_CONFIG_APPLY = "pbm_config_apply"
 
 
 #: The steps each operation kind may dispatch; any other pairing is refused.
@@ -127,6 +147,9 @@ STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
         {BackupStepKind.PBM_INSTALL_MEMBER, BackupStepKind.PBM_AGENTS}
     ),
     PbmOperationKind.UNINSTALL: frozenset({BackupStepKind.PBM_UNINSTALL_MEMBER}),
+    PbmOperationKind.CONFIGURE: frozenset(
+        {BackupStepKind.PBM_AGENTS, BackupStepKind.PBM_CONFIG_APPLY}
+    ),
 }
 
 
@@ -183,6 +206,89 @@ _PbmRelease = Annotated[
 ]
 
 
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build one JSON object, refusing a key it repeats.
+
+    :param pairs: The object's members, in document order.
+    :return: The object.
+    :raises ValueError: When a key appears twice, which would leave every value but
+        the last unchecked.
+    """
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        raise ValueError("a key repeats")
+    return document
+
+
+def _parsed_object(text: str) -> dict[str, Any] | None:
+    """Parse a configuration document as one JSON object with unique keys.
+
+    :param text: The document.
+    :return: The object, or ``None`` when the text is not one: not JSON, nested
+        deeper than the parser recurses, another JSON value, or a repeated key.
+    """
+    try:
+        parsed = json.loads(text, object_pairs_hook=_unique_keys)
+    except ValueError, RecursionError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _string_leaves(document: Mapping[str, Any]) -> Iterator[str]:
+    """Yield every string value a JSON object holds, at any depth.
+
+    :param document: The object.
+    :return: Each string value, in no set order; keys are not yielded.
+    """
+    pending: list[Any] = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            yield value
+
+
+def _applicable_config(document: SecretStr) -> SecretStr:
+    """Accept a PBM configuration document a configure step may apply.
+
+    PBM replaces its whole configuration with the document, so one without a storage
+    would drop the stored one. The checks name no value of the document, so a refusal
+    carries none.
+
+    :param document: The document, JSON text.
+    :return: The document, unchanged.
+    :raises ValueError: When it is not one JSON object with unique keys, sets a
+        section outside :data:`CONFIG_SECTIONS`, has no ``storage`` section naming a
+        ``type``, or holds :data:`PBM_MASK` as a value at any depth.
+    """
+    parsed = _parsed_object(document.get_secret_value())
+    if parsed is None:
+        raise ValueError("the configuration is not one JSON object with unique keys")
+    if not parsed.keys() <= CONFIG_SECTIONS:
+        sections = ", ".join(sorted(CONFIG_SECTIONS))
+        raise ValueError(f"the configuration may set only {sections}")
+    storage = parsed.get("storage")
+    storage_type = storage.get("type") if isinstance(storage, dict) else None
+    if not isinstance(storage_type, str) or not storage_type:
+        raise ValueError("the configuration sets no storage with its type")
+    if PBM_MASK in _string_leaves(parsed):
+        raise ValueError("the configuration holds a masked value")
+    return document
+
+
+#: The PBM configuration a configure step applies, the JSON document ``pbm config
+#: --file`` reads: masked wherever it is printed, and refused when it sets no storage
+#: or holds a value ``pbm config`` printed masked.
+ConfigDocument = Annotated[
+    SecretStr,
+    Field(min_length=_MIN_CONFIG_LENGTH, max_length=_MAX_CONFIG_LENGTH),
+    AfterValidator(_applicable_config),
+]
+
+
 class PbmStepParams(BaseModel):
     """Carry the member facts every PBM host step needs.
 
@@ -203,6 +309,18 @@ class PbmInstallParams(PbmStepParams):
 
     pbm_version: _PbmRelease
     mongod_port: int = Field(gt=0, le=65535)
+
+
+class PbmConfigApplyParams(PbmStepParams):
+    """Carry what a configure step needs beyond the member's OS.
+
+    :param config_version: The version of the configuration the step applies, as
+        pmm-managed computed it from the document's non-secret content and the ids of
+        the keys it references: ``v1:`` and a SHA-256 in lower-case hex. A repeated
+        dispatch must carry the same.
+    """
+
+    config_version: Annotated[str, StringConstraints(pattern=r"^v1:[0-9a-f]{64}$")]
 
 
 class HostStepBase(BaseModel):
@@ -287,9 +405,28 @@ class PbmAgentsStepWrite(HostStepBase):
     secret: None = None
 
 
+class PbmConfigApplyStepWrite(HostStepBase):
+    """Request one ``pbm_config_apply`` step.
+
+    :param step_kind: ``pbm_config_apply``.
+    :param params: The member's OS and the configuration's version.
+    :param secret: The whole configuration PBM is to hold, as JSON: a ``storage``
+        section naming its ``type``, optionally ``pitr`` and ``backup``, with any
+        storage keys PMM holds filled in. Never echoed, logged or stored, and refused
+        when it holds a value ``pbm config`` prints masked.
+    """
+
+    step_kind: Literal[BackupStepKind.PBM_CONFIG_APPLY]
+    params: PbmConfigApplyParams
+    secret: ConfigDocument
+
+
 #: One PBM host step request, told apart by ``step_kind``.
 HostStepWrite = Annotated[
-    PbmInstallStepWrite | PbmUninstallStepWrite | PbmAgentsStepWrite,
+    PbmInstallStepWrite
+    | PbmUninstallStepWrite
+    | PbmAgentsStepWrite
+    | PbmConfigApplyStepWrite,
     Field(discriminator="step_kind"),
 ]
 
@@ -427,6 +564,11 @@ class HostStepReason(StrEnum):
     NO_MONGOSH = "no_mongosh"
     AGENTS_UNREAD = "agents_unread"
     NO_CREDENTIALS = "no_credentials"
+    PBM_BUSY = "pbm_busy"
+    CONFIG_REFUSED = "config_refused"
+    MASKED_VALUE = "masked_value"
+    RESYNC_UNKNOWN = "resync_unknown"
+    RESYNC_REFUSED = "resync_refused"
     NO_OUTCOME = "no_outcome"
     INVALID_RESULT = "invalid_result"
 

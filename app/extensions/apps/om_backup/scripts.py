@@ -33,6 +33,15 @@ redirection into a file, never through a process's argv or environment. The agen
 step reads the string back from where the install stored it and hands it to one
 ``mongosh`` process in an environment variable set for that process alone. It
 prints only what a fixed query wrote to a file, never anything ``mongosh`` printed.
+
+The configure step's secret, the whole PBM configuration, reaches the script the
+same way and leaves it only through a ``printf`` builtin into the stdin of one
+``pbm config --file -``. The agent's connection string reaches that ``pbm``, one
+``mongosh`` running a fixed query and, when PBM started no storage resync, one
+``pbm config --force-resync``, each in an environment variable set for that process
+alone. Nothing ``pbm`` or ``mongosh`` prints is shown, since a refusal may quote a
+value: the step reports only whether PBM took the configuration and a resync
+started, or which of them PBM refused and why.
 """
 
 import json
@@ -47,6 +56,7 @@ from app.extensions.apps.om_backup.models import (
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
+    PBM_MASK,
     PbmAgentDocument,
     PbmCheckDocument,
 )
@@ -68,6 +78,7 @@ __all__ = [
     "STORAGE_KEY_FILE",
     "StepReport",
     "build_agents_script",
+    "build_config_apply_script",
     "build_install_script",
     "build_uninstall_script",
     "connection_uri",
@@ -115,10 +126,11 @@ _PROBE_RETRY_S = 5
 #: long it must then stay active.
 _AGENT_START_WAIT_S = 30
 _AGENT_SETTLE_S = 5
-#: The variables the agents step's ``mongosh`` reads the connection string and its
-#: output file from.
-_AGENTS_URI_VAR = "OM_AGENTS_URI"
-_AGENTS_OUT_VAR = "OM_AGENTS_OUT"
+#: The variables a step's ``mongosh`` reads the connection string, its output file
+#: and the configure step's start time from.
+_QUERY_URI_VAR = "OM_QUERY_URI"
+_QUERY_OUT_VAR = "OM_QUERY_OUT"
+_QUERY_SINCE_VAR = "OM_QUERY_SINCE"
 #: The ``admin.pbmAgents`` fields the agents step reads, a check by its flag alone,
 #: so no error text PBM records is read.
 _AGENT_PROJECTION = json.dumps(
@@ -133,7 +145,7 @@ _AGENT_PROJECTION = json.dumps(
 #: agents. Written as canonical Extended JSON, so the heartbeat and the cluster time
 #: keep their timestamp form.
 _AGENTS_QUERY = (
-    f"const conn = new Mongo(process.env.{_AGENTS_URI_VAR});\n"
+    f"const conn = new Mongo(process.env.{_QUERY_URI_VAR});\n"
     'conn.setReadPref("secondaryPreferred");\n'
     'const admin = conn.getDB("admin");\n'
     f"const fields = {_AGENT_PROJECTION};\n"
@@ -144,9 +156,32 @@ _AGENTS_QUERY = (
     "const clusterTime = hello.$clusterTime ? hello.$clusterTime.clusterTime : null;\n"
     "const result = {configured: configured, cluster_time: clusterTime, "
     "agents: agents};\n"
-    f'require("fs").writeFileSync(process.env.{_AGENTS_OUT_VAR}, '
+    f'require("fs").writeFileSync(process.env.{_QUERY_OUT_VAR}, '
     'EJSON.stringify(result, {relaxed: false}) + "\\n");\n'
 )
+#: The options that make ``mongosh`` discover the replica set from the member's string
+#: and read its primary, rather than connect to that one member alone as it does for a
+#: string naming a single host.
+_PRIMARY_READ_OPTIONS = "directConnection=false&readPreference=primary"
+#: The query the configure step runs after ``pbm config --file -``: how many storage
+#: resyncs were sent since the step's start time. In every release from 2.6.0 to
+#: 2.17.0, ``pbm`` sends a resync by inserting ``{cmd: "resync", ts: <now>}`` into
+#: ``admin.pbmCmd`` on the primary before it exits, ``<now>`` in seconds by this host's
+#: clock, and only when the configuration changed the storage. The query reads the
+#: primary too, so a secondary that has not replicated the command yet cannot hide it.
+_RESYNC_QUERY = (
+    f"const uri = process.env.{_QUERY_URI_VAR};\n"
+    f'const options = "{_PRIMARY_READ_OPTIONS}";\n'
+    'const conn = new Mongo(uri + (uri.includes("?") ? "&" : "?") + options);\n'
+    'const commands = conn.getDB("admin").getCollection("pbmCmd");\n'
+    'const sent = commands.countDocuments({cmd: "resync", '
+    f"ts: {{$gte: Number(process.env.{_QUERY_SINCE_VAR})}}}});\n"
+    f'require("fs").writeFileSync(process.env.{_QUERY_OUT_VAR}, '
+    'String(sent) + "\\n");\n'
+)
+#: What ``pbm`` prints when another PBM operation holds the lock, in every release
+#: this app installs.
+_PBM_BUSY_TEXT = "another operation in progress"
 
 
 class StepReport(StrEnum):
@@ -170,6 +205,16 @@ class StepReport(StrEnum):
     :cvar AGENTS_UNREAD: ``mongosh`` did not read the agents.
     :cvar AGENTS_BEGIN: The agents read follow, as one canonical Extended JSON line.
     :cvar AGENTS_END: The agents read ended.
+    :cvar APPLIED: PBM took the configuration and a storage resync started.
+    :cvar PBM_BUSY: PBM refused the configuration, or the resync after it, while
+        another operation ran.
+    :cvar CONFIG_REFUSED: PBM refused the configuration for any other reason.
+    :cvar MASKED_VALUE: The configuration held a value ``pbm config`` prints masked,
+        and was not applied.
+    :cvar RESYNC_UNKNOWN: PBM took the configuration, and ``mongosh`` did not read
+        whether a resync started.
+    :cvar RESYNC_REFUSED: PBM took the configuration and refused the resync after it
+        for any other reason than another operation.
     """
 
     INSTALLED = "installed"
@@ -184,6 +229,12 @@ class StepReport(StrEnum):
     AGENTS_UNREAD = HostStepReason.AGENTS_UNREAD.value
     AGENTS_BEGIN = "agents_begin"
     AGENTS_END = "agents_end"
+    APPLIED = "applied"
+    PBM_BUSY = HostStepReason.PBM_BUSY.value
+    CONFIG_REFUSED = HostStepReason.CONFIG_REFUSED.value
+    MASKED_VALUE = HostStepReason.MASKED_VALUE.value
+    RESYNC_UNKNOWN = HostStepReason.RESYNC_UNKNOWN.value
+    RESYNC_REFUSED = HostStepReason.RESYNC_REFUSED.value
 
 
 def connection_uri(password: SecretStr, port: int) -> SecretStr:
@@ -543,13 +594,54 @@ def _read_connection() -> str:
     )
 
 
+def _require_mongosh() -> str:
+    """Return the bash that stops a step on a member without ``mongosh``.
+
+    :return: Bash reporting :attr:`StepReport.NO_MONGOSH` and stopping when no
+        ``mongosh`` is on the ``PATH``.
+    """
+    return (
+        "if ! command -v mongosh >/dev/null; then\n"
+        f"  report {StepReport.NO_MONGOSH}\n"
+        "  exit 1\n"
+        "fi\n"
+    )
+
+
+def _run_query(name: str, query: str, unread: StepReport, *, env: str = "") -> str:
+    """Return the bash that runs one fixed query in ``mongosh`` with the agent's string.
+
+    The query is written to ``$work/<name>.js`` and writes its result to
+    ``$work/<name>.json``. ``mongosh`` alone gets the string, in its environment,
+    with ``HOME`` in the step's private directory so nothing it writes outlives the
+    step, and everything it prints is discarded.
+
+    :param name: The name of the query's files in the private directory.
+    :param query: The query, which reads the string from :data:`_QUERY_URI_VAR` and
+        writes to the file :data:`_QUERY_OUT_VAR` names.
+    :param unread: The report when ``mongosh`` fails or the query wrote nothing.
+    :param env: More ``NAME=value`` assignments, each followed by a space, for the
+        ``mongosh`` process alone.
+    :return: Bash reporting ``unread`` and stopping when the query wrote nothing.
+    """
+    return (
+        f"cat > \"$work/{name}.js\" <<'OM_BACKUP_QUERY'\n"
+        f"{query}"
+        "OM_BACKUP_QUERY\n"
+        f"if ! HOME=$work {env}{_QUERY_URI_VAR}=$uri {_QUERY_OUT_VAR}=$work/{name}.json "
+        f'mongosh --nodb --quiet --norc --file "$work/{name}.js" '
+        f'</dev/null >/dev/null 2>&1 || [ ! -s "$work/{name}.json" ]; then\n'
+        f"  report {unread}\n"
+        "  exit 1\n"
+        "fi\n"
+    )
+
+
 def build_agents_script(*, nonce: str) -> str:
     """Render the ``pbm_agents`` step's body.
 
     Reads the connection string from where the install stored it and runs
-    :data:`_AGENTS_QUERY` in one ``mongosh``, which alone gets the string, in its
-    environment, with ``HOME`` in the step's private directory so nothing it writes
-    outlives the step. Everything ``mongosh`` prints is discarded; the body prints
+    :data:`_AGENTS_QUERY` in one ``mongosh`` (:func:`_run_query`). The body prints
     only the file the query wrote, between its reports.
 
     :param nonce: The dispatch's nonce.
@@ -557,21 +649,65 @@ def build_agents_script(*, nonce: str) -> str:
     """
     return (
         f"{_preamble(nonce)}"
-        "if ! command -v mongosh >/dev/null; then\n"
-        f"  report {StepReport.NO_MONGOSH}\n"
-        "  exit 1\n"
-        "fi\n"
+        f"{_require_mongosh()}"
         f"{_read_connection()}"
-        "cat > \"$work/agents.js\" <<'OM_BACKUP_AGENTS_QUERY'\n"
-        f"{_AGENTS_QUERY}"
-        "OM_BACKUP_AGENTS_QUERY\n"
-        f"if ! HOME=$work {_AGENTS_URI_VAR}=$uri {_AGENTS_OUT_VAR}=$work/agents.json "
-        'mongosh --nodb --quiet --norc --file "$work/agents.js" '
-        '</dev/null >/dev/null 2>&1 || [ ! -s "$work/agents.json" ]; then\n'
-        f"  report {StepReport.AGENTS_UNREAD}\n"
-        "  exit 1\n"
-        "fi\n"
+        f"{_run_query('agents', _AGENTS_QUERY, StepReport.AGENTS_UNREAD)}"
         f"report {StepReport.AGENTS_BEGIN}\n"
         'printf \'%s\\n\' "$(<"$work/agents.json")"\n'
         f"report {StepReport.AGENTS_END}\n"
+    )
+
+
+def build_config_apply_script(*, nonce: str) -> str:
+    """Render the ``pbm_config_apply`` step's body.
+
+    Reads the agent's connection string from where the install stored it, refuses a
+    document holding ``"***"``, then replaces PBM's configuration with the document
+    through ``pbm config --file -``, and ends with a storage resync, which writes
+    PBM's init file to a storage that has none. PBM sends a resync itself only when
+    the document changes the storage, so :data:`_RESYNC_QUERY` counts on the primary
+    the resyncs sent since the step started, and only when there is none does the
+    step run ``pbm config --force-resync``: a resync is sent once, and a document
+    applied again after its storage was fixed still initializes it.
+
+    The document reaches ``pbm`` on its stdin only, the string each ``pbm`` and the
+    ``mongosh`` in its own environment only. What ``pbm`` prints goes to a file in
+    the step's private directory and is read for one fixed text, never shown.
+    Re-running applies the same document again and resyncs again.
+
+    :param nonce: The dispatch's nonce.
+    :return: The body, reading the document from :data:`CREDENTIAL_VAR`.
+    """
+    resync_query = _run_query(
+        "resync",
+        _RESYNC_QUERY,
+        StepReport.RESYNC_UNKNOWN,
+        env=f"{_QUERY_SINCE_VAR}=$since ",
+    )
+    return (
+        f"{_preamble(nonce)}"
+        f"{_require_mongosh()}"
+        f"{_read_connection()}"
+        f"case ${CREDENTIAL_VAR} in *'\"{PBM_MASK}\"'*) "
+        f"report {StepReport.MASKED_VALUE}; exit 1;; esac\n"
+        "refused() {\n"
+        f"  if grep -q '{_PBM_BUSY_TEXT}' \"$1\"; then report {StepReport.PBM_BUSY}; "
+        'else report "$2"; fi\n'
+        "  exit 1\n"
+        "}\n"
+        "since=$(date +%s)\n"
+        f"if ! printf '%s' \"${CREDENTIAL_VAR}\" | PBM_MONGODB_URI=$uri "
+        'pbm config --file - >"$work/apply.out" 2>&1; then\n'
+        f'  refused "$work/apply.out" {StepReport.CONFIG_REFUSED}\n'
+        "fi\n"
+        f"{resync_query}"
+        'sent=$(<"$work/resync.json")\n'
+        "case $sent in\n"
+        f"  '' | *[!0-9]*) report {StepReport.RESYNC_UNKNOWN}; exit 1 ;;\n"
+        "esac\n"
+        'if [ "$sent" -eq 0 ] && ! PBM_MONGODB_URI=$uri pbm config --force-resync '
+        '</dev/null >"$work/resync.out" 2>&1; then\n'
+        f'  refused "$work/resync.out" {StepReport.RESYNC_REFUSED}\n'
+        "fi\n"
+        f"report {StepReport.APPLIED}\n"
     )

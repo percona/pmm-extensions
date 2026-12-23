@@ -133,6 +133,32 @@ class TestReadOutcome:
         assert outcome.summary is None
         assert outcome.reason is None
 
+    def test_an_apply_reports_success(self) -> None:
+        """Read an apply PBM took as ok, with no summary."""
+        stdout = f"pbm noise\n{report(StepReport.APPLIED)}\n"
+
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, stdout)
+
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.OK
+        assert outcome.summary is None
+        assert outcome.reason is None
+
+    @pytest.mark.parametrize(
+        ("step_kind", "stdout"),
+        [
+            (BackupStepKind.PBM_CONFIG_APPLY, report(StepReport.UNINSTALLED)),
+            (BackupStepKind.PBM_UNINSTALL_MEMBER, report(StepReport.APPLIED)),
+            (BackupStepKind.PBM_CONFIG_APPLY, report(StepReport.APPLIED, "0ther")),
+        ],
+        ids=["uninstalled-on-apply", "applied-on-uninstall", "other-nonce"],
+    )
+    def test_another_steps_success_is_no_outcome(
+        self, step_kind: BackupStepKind, stdout: str
+    ) -> None:
+        """Read success only from the report of the step that ran, with its nonce."""
+        assert read_outcome(step_kind, _NONCE, stdout) is None
+
     @pytest.mark.parametrize(
         ("step_kind", "failure", "kind", "reason"),
         [
@@ -177,6 +203,30 @@ class TestReadOutcome:
                 StepReport.AGENTS_UNREAD,
                 StepResultKind.FAILED,
                 HostStepReason.AGENTS_UNREAD,
+            ),
+            (
+                BackupStepKind.PBM_CONFIG_APPLY,
+                StepReport.PBM_BUSY,
+                StepResultKind.FAILED,
+                HostStepReason.PBM_BUSY,
+            ),
+            (
+                BackupStepKind.PBM_CONFIG_APPLY,
+                StepReport.CONFIG_REFUSED,
+                StepResultKind.FAILED,
+                HostStepReason.CONFIG_REFUSED,
+            ),
+            (
+                BackupStepKind.PBM_CONFIG_APPLY,
+                StepReport.MASKED_VALUE,
+                StepResultKind.FAILED,
+                HostStepReason.MASKED_VALUE,
+            ),
+            (
+                BackupStepKind.PBM_CONFIG_APPLY,
+                StepReport.NO_CONNECTION,
+                StepResultKind.FAILED,
+                HostStepReason.NO_CONNECTION,
             ),
         ],
         ids=lambda value: getattr(value, "value", None),

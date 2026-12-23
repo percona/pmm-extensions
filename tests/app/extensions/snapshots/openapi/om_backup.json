@@ -4223,6 +4223,11 @@
           "no_mongosh",
           "agents_unread",
           "no_credentials",
+          "pbm_busy",
+          "config_refused",
+          "masked_value",
+          "resync_unknown",
+          "resync_refused",
           "no_outcome",
           "invalid_result"
         ],
@@ -4361,6 +4366,95 @@
         "title": "PbmAgentsStepWrite",
         "type": "object"
       },
+      "om_backup__PbmConfigApplyParams": {
+        "description": "Carry what a configure step needs beyond the member's OS.\n\n:param config_version: The version of the configuration the step applies, as\n    pmm-managed computed it from the document's non-secret content and the ids of\n    the keys it references: ``v1:`` and a SHA-256 in lower-case hex. A repeated\n    dispatch must carry the same.",
+        "properties": {
+          "config_version": {
+            "pattern": "^v1:[0-9a-f]{64}$",
+            "title": "Config Version",
+            "type": "string"
+          },
+          "os": {
+            "$ref": "#/components/schemas/shared__OperatingSystem"
+          }
+        },
+        "required": [
+          "os",
+          "config_version"
+        ],
+        "title": "PbmConfigApplyParams",
+        "type": "object"
+      },
+      "om_backup__PbmConfigApplyStepWrite": {
+        "description": "Request one ``pbm_config_apply`` step.\n\n:param step_kind: ``pbm_config_apply``.\n:param params: The member's OS and the configuration's version.\n:param secret: The whole configuration PBM is to hold, as JSON: a ``storage``\n    section naming its ``type``, optionally ``pitr`` and ``backup``, with any\n    storage keys PMM holds filled in. Never echoed, logged or stored, and refused\n    when it holds a value ``pbm config`` prints masked.",
+        "properties": {
+          "catalogue_version": {
+            "title": "Catalogue Version",
+            "type": "integer"
+          },
+          "epoch": {
+            "title": "Epoch",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/om_backup__PbmOperationKind"
+          },
+          "measured": {
+            "$ref": "#/components/schemas/shared__AgentElevation"
+          },
+          "node_id": {
+            "minLength": 1,
+            "title": "Node Id",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/components/schemas/om_backup__PbmConfigApplyParams"
+          },
+          "run_id": {
+            "format": "uuid",
+            "title": "Run Id",
+            "type": "string"
+          },
+          "secret": {
+            "format": "password",
+            "maxLength": 16384,
+            "minLength": 2,
+            "title": "Secret",
+            "type": "string",
+            "writeOnly": true
+          },
+          "step_kind": {
+            "const": "pbm_config_apply",
+            "title": "Step Kind",
+            "type": "string"
+          },
+          "target": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "kind",
+          "catalogue_version",
+          "idempotency_key",
+          "epoch",
+          "node_id",
+          "target",
+          "measured",
+          "step_kind",
+          "params",
+          "secret"
+        ],
+        "title": "PbmConfigApplyStepWrite",
+        "type": "object"
+      },
       "om_backup__PbmInstallParams": {
         "description": "Carry what an install step needs beyond the member's OS.\n\n:param pbm_version: The PBM release to install, such as ``2.17.0``: 2.17.0 or\n    later.\n:param mongod_port: The port the member's mongod listens on; the agent connects\n    to it on ``localhost``.",
         "properties": {
@@ -4478,7 +4572,8 @@
         "description": "Name the pmm-managed operation kinds that dispatch PBM host steps.\n\nThe value is the kind's name in pmm-managed, pinned on the shared run the first\ntime a step of the run is dispatched.",
         "enum": [
           "pbm.install",
-          "pbm.uninstall"
+          "pbm.uninstall",
+          "pbm.configure"
         ],
         "title": "PbmOperationKind",
         "type": "string"
@@ -4689,6 +4784,7 @@
                 "discriminator": {
                   "mapping": {
                     "pbm_agents": "#/components/schemas/om_backup__PbmAgentsStepWrite",
+                    "pbm_config_apply": "#/components/schemas/om_backup__PbmConfigApplyStepWrite",
                     "pbm_install_member": "#/components/schemas/om_backup__PbmInstallStepWrite",
                     "pbm_uninstall_member": "#/components/schemas/om_backup__PbmUninstallStepWrite"
                   },
@@ -4703,6 +4799,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/om_backup__PbmAgentsStepWrite"
+                  },
+                  {
+                    "$ref": "#/components/schemas/om_backup__PbmConfigApplyStepWrite"
                   }
                 ],
                 "title": "Body"
