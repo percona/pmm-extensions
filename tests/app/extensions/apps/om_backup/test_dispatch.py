@@ -15,6 +15,8 @@
 
 """Test how a PBM host step request becomes what the shared dispatch submits."""
 
+import re
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
@@ -36,6 +38,26 @@ from tests.app.extensions.apps.om_backup.conftest import (
 )
 
 _ADAPTER = TypeAdapter(HostStepWrite)
+#: A valid request body for each step.
+_BODIES: Mapping[BackupStepKind, dict[str, Any]] = {
+    BackupStepKind.PBM_INSTALL_MEMBER: install_body(),
+    BackupStepKind.PBM_UNINSTALL_MEMBER: plain_body(
+        BackupStepKind.PBM_UNINSTALL_MEMBER
+    ),
+    BackupStepKind.PBM_AGENTS: plain_body(BackupStepKind.PBM_AGENTS),
+    BackupStepKind.PBM_CONFIG_APPLY: configure_body(),
+}
+#: ``PBM_MONGODB_URI`` set as the prefix of a ``pbm`` command, negated or not, that
+#: starts a pipeline stage, a list item or a compound command's body.
+_URI_PREFIXED_PBM = re.compile(
+    r"(?:^|[|;&]|\b(?:then|else|do|if))[ \t]*(?:![ \t]+)?"
+    r"PBM_MONGODB_URI=[^\s;&|]+[ \t]+pbm[ \t]",
+    re.MULTILINE,
+)
+#: A variable assigned the step's connection string, and such an assignment prefixing a
+#: ``mongosh`` command.
+_URI_ASSIGNMENT = re.compile(r"\b[A-Z_]+=\$uri\b")
+_URI_TO_MONGOSH = re.compile(r"\b[A-Z_]+=\$uri\b[^;&|]*\bmongosh\b")
 #: The test configuration with another secret key, which keeps its version.
 _OTHER_DOCUMENT = CONFIG_DOCUMENT.replace(SECRET_KEY, "other")
 
@@ -76,6 +98,52 @@ class TestContracts:
 
         assert claiming == {BackupStepKind.PBM_CONFIG_APPLY}
         assert STEP_CONTRACTS.keys() == set(BackupStepKind)
+
+    @pytest.mark.parametrize(
+        "step_kind",
+        [
+            step_kind
+            for step_kind, contract in STEP_CONTRACTS.items()
+            if contract.pbm_cli_secret_exception
+        ],
+    )
+    def test_a_claiming_step_sets_the_uri_only_on_pbm_commands(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Hand ``pbm`` the URI only as each command's environment, never on its argv.
+
+        The test above pins the claiming steps, so this one runs on at least one.
+        """
+        plan = plan_step(_ADAPTER.validate_python(_BODIES[step_kind]), "n0")
+        script = plan.request.argv[-1]
+        assignments = script.count("PBM_MONGODB_URI=")
+
+        assert "--mongodb-uri" not in script
+        assert assignments >= 1
+        assert len(_URI_PREFIXED_PBM.findall(script)) == assignments
+
+    @pytest.mark.parametrize(
+        "step_kind",
+        [
+            step_kind
+            for step_kind, contract in STEP_CONTRACTS.items()
+            if contract.pbm_cli_secret_exception
+        ],
+    )
+    def test_a_claiming_step_hands_the_uri_to_one_mongosh_at_most(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Hand the URI to no process but ``pbm`` and at most one ``mongosh``."""
+        plan = plan_step(_ADAPTER.validate_python(_BODIES[step_kind]), "n0")
+        handed = [
+            line
+            for line in plan.request.argv[-1].splitlines()
+            if _URI_ASSIGNMENT.search(line) and "PBM_MONGODB_URI=" not in line
+        ]
+
+        assert len(handed) <= 1
+        # vacuous-ok: a claiming step that runs no mongosh hands the URI to pbm alone.
+        assert all(_URI_TO_MONGOSH.search(line) for line in handed)
 
 
 class TestPlanStep:
@@ -141,16 +209,7 @@ class TestPlanStep:
 
         assert (repeat == first) is matches
 
-    @pytest.mark.parametrize(
-        "body",
-        [
-            install_body(),
-            plain_body(BackupStepKind.PBM_UNINSTALL_MEMBER),
-            plain_body(BackupStepKind.PBM_AGENTS),
-            configure_body(),
-        ],
-        ids=list(BackupStepKind),
-    )
+    @pytest.mark.parametrize("body", list(_BODIES.values()), ids=list(_BODIES))
     def test_the_script_is_a_bash_body(self, body: dict[str, object]) -> None:
         """Submit every step as one ``bash -c`` body the runner renders."""
         plan = plan_step(_ADAPTER.validate_python(body), "n0")
