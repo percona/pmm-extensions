@@ -140,6 +140,10 @@ class BootstrapRun(BaseUUIDSQLModel, table=True):
     :param error: The failure detail when the run itself raised, outside any
         single host's steps — e.g. a spec that failed validation before any
         host was touched.
+    :param idempotency_key: The caller's canonical identity for this run, unique
+        across runs when set. A repeat trigger under the same key resolves to
+        this run instead of starting a second one; ``None`` on a run triggered
+        without a key, which never de-duplicates.
     """
 
     __tablename__ = "bootstrap_run"
@@ -224,3 +228,6 @@ class BootstrapRun(BaseUUIDSQLModel, table=True):
         ),
     )
     error: str | None = SQLField(default=None)
+    idempotency_key: str | None = SQLField(
+        default=None, sa_type=Text, index=True, unique=True
+    )

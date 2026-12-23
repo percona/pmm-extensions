@@ -61,7 +61,7 @@ from app.core.exceptions import (
 from app.core.requests import RemoteAPI
 from app.core.security import get_internal_token
 from app.core.utils.date_time import utc_now
-from app.core.utils.fields import UTCDatetime
+from app.core.utils.fields import NonEmptyStr, UTCDatetime
 from app.extensions.apps.framework.api import schema_endpoint
 from app.extensions.apps.om_bootstrap.crud import BootstrapRunManager
 from app.extensions.apps.om_bootstrap.deps import LockedRun
@@ -168,6 +168,11 @@ class TriggerRunRequest(BaseModel):
     :param create_admin_user: Whether to plan a ``create_admin_user`` run step,
         creating the customer's own administrator with the ``root`` role. Its
         credentials arrive with that step's dispatch, like every other secret.
+    :param idempotency_key: The caller's canonical identity for this trigger.
+        Triggering twice under the same key returns the run the first call
+        created rather than starting a second over the same hosts, so a caller
+        that retries without having recorded the first run's id cannot double
+        it. Omitted means no de-duplication: every call creates a run.
     """
 
     hosts: list[HostName]
@@ -183,6 +188,7 @@ class TriggerRunRequest(BaseModel):
     bind_ip: str = Field(default="127.0.0.1", pattern=NO_CONTROL_CHARS_PATTERN)
     member_configs: dict[str, MemberConfig] = {}
     create_admin_user: bool = False
+    idempotency_key: NonEmptyStr | None = None
 
 
 class DispatchStepRequest(BaseModel):
@@ -471,6 +477,11 @@ async def trigger_run(session: SessionDep, request: TriggerRunRequest) -> RunRes
     Actually starting a host's first step is a separate call to
     :func:`dispatch_run_step`.
 
+    When ``request.idempotency_key`` is set, the create is idempotent: a repeat
+    under a key that already created a run returns that run untouched (its steps
+    at whatever progress they have reached) instead of planning a second over
+    the same hosts. Without a key, every call creates a run.
+
     :param session: The database session.
     :param request: The requested run.
     :raises HTTPBadRequestException: When ``request.hosts`` is empty, lists the
@@ -480,7 +491,8 @@ async def trigger_run(session: SessionDep, request: TriggerRunRequest) -> RunRes
         host outside ``hosts``, or ``member_configs`` leaves no host that both
         votes and has a nonzero priority, since ``rs.initiate`` rejects a
         config with no electable member.
-    :return: The created run, every host's steps ``pending``.
+    :return: The run this call created, or the one an earlier call under the
+        same ``idempotency_key`` created.
     """
     if not request.hosts:
         raise HTTPBadRequestException(detail="At least one host is required")
@@ -542,26 +554,29 @@ async def trigger_run(session: SessionDep, request: TriggerRunRequest) -> RunRes
         for host in request.hosts
     ]
     run_steps = plan(strategy.plan_run_steps(spec))
-    run = await BootstrapRunManager.save(
-        session,
-        BootstrapRun(
-            install_method=to_models_install_method(request.install_method),
-            os=to_models_os(request.os),
-            mongodb_version=request.mongodb_version,
-            replica_set_name=request.replica_set_name,
-            data_path=request.data_path,
-            log_path=request.log_path,
-            port=request.port,
-            bind_ip=request.bind_ip,
-            member_configs={
-                host: config.model_dump()
-                for host, config in request.member_configs.items()
-            },
-            hosts=dump_host_states(host_states),
-            run_steps=dump_run_steps(run_steps),
-        ),
+    planned = BootstrapRun(
+        install_method=to_models_install_method(request.install_method),
+        os=to_models_os(request.os),
+        mongodb_version=request.mongodb_version,
+        replica_set_name=request.replica_set_name,
+        data_path=request.data_path,
+        log_path=request.log_path,
+        port=request.port,
+        bind_ip=request.bind_ip,
+        member_configs={
+            host: config.model_dump() for host, config in request.member_configs.items()
+        },
+        hosts=dump_host_states(host_states),
+        run_steps=dump_run_steps(run_steps),
+        idempotency_key=request.idempotency_key,
     )
-    return _run_response(run, hosts=host_states, run_steps=run_steps)
+    if request.idempotency_key is None:
+        run = await BootstrapRunManager.save(session, planned)
+    else:
+        run, _ = await BootstrapRunManager.get_or_create(
+            session, planned, filter_include={"idempotency_key"}
+        )
+    return _run_response(run)
 
 
 @router.get("/supported-releases")

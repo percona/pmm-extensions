@@ -177,6 +177,51 @@ class TestTriggerRun:
                 if step["name"] != "pre_check"
             )
 
+    def test_a_repeat_under_one_idempotency_key_returns_the_first_run(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Return the run the first trigger created, not a second one."""
+        client = api_client(regular_user, session, _fake_tasks_api())
+        body = {
+            "hosts": ["node00"],
+            "install_method": "packages",
+            "os": "ubuntu",
+            "mongodb_version": "8.0",
+            "replica_set_name": "rs-test",
+            "idempotency_key": "op-1/run/bootstrap/1",
+        }
+        first = client.post(f"{BASE}/runs", json=body)
+        second = client.post(f"{BASE}/runs", json=body)
+
+        assert first.status_code == status.HTTP_201_CREATED
+        assert second.status_code == status.HTTP_201_CREATED
+        assert second.json()["id"] == first.json()["id"]
+        listed = {run["id"] for run in client.get(f"{BASE}/runs").json()}
+        assert listed == {first.json()["id"]}
+
+    def test_a_different_idempotency_key_creates_a_new_run(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Create a distinct run for each distinct key."""
+        client = api_client(regular_user, session, _fake_tasks_api())
+        base = {
+            "hosts": ["node00"],
+            "install_method": "packages",
+            "os": "ubuntu",
+            "mongodb_version": "8.0",
+            "replica_set_name": "rs-test",
+        }
+        first = client.post(
+            f"{BASE}/runs", json={**base, "idempotency_key": "op-1/run/bootstrap/1"}
+        )
+        second = client.post(
+            f"{BASE}/runs", json={**base, "idempotency_key": "op-2/run/bootstrap/1"}
+        )
+
+        assert first.json()["id"] != second.json()["id"]
+        listed = {run["id"] for run in client.get(f"{BASE}/runs").json()}
+        assert listed == {first.json()["id"], second.json()["id"]}
+
     def test_accepts_per_host_member_configs(
         self, regular_user: CasdoorUser, session: AsyncSession
     ) -> None:
