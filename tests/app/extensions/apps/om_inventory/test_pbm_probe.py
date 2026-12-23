@@ -17,12 +17,13 @@
 
 The connection string the agent uses is resolved on the host and never enters the
 record, a log line or an argument list. Each test that resolves one asserts the string
-is absent from what the probe returns, and the config reducer keeps only an allowlist of
-non-secret fields. The pbm-agent unit read runs against ``systemctl show`` output
-recorded on real hosts.
+is absent from what the probe returns, the config reducer keeps only an allowlist of
+non-secret fields, and the log reducer only the fixed PBM texts of a message. The
+pbm-agent unit read runs against ``systemctl show`` output recorded on real hosts.
 """
 
 import io
+import json
 import os
 import stat
 import time
@@ -33,6 +34,7 @@ import pytest
 
 from app.extensions.apps.om_backup.scripts import STORAGE_KEY_FILE
 from app.extensions.apps.om_inventory.payload import probe
+from app.extensions.apps.shared.om.pbm import storage_not_initialized
 
 #: A connection string with a password, used across the redaction and resolution tests.
 URI = "mongodb://pbm:s3cr3t-pw@127.0.0.1:27017/?authSource=admin"
@@ -206,6 +208,116 @@ class TestReducePbmConfig:
     def test_non_mapping_input_returns_none(self) -> None:
         """Return None for output that is not a mapping, rather than raising."""
         assert probe.reduce_pbm_config("not a dict") is None
+
+
+#: A storage endpoint and bucket that a PBM error message can quote.
+_STORAGE_ENDPOINT = "https://minio.example:9000"
+_STORAGE_BUCKET = "missing-bucket"
+#: ``pbm logs -e resync -s I -o json`` of a resync that could not write its init file, in
+#: the shape PBM 2.17.0 logged it with an error text that quotes the storage.
+_MISSING_BUCKET_LOG = [
+    {
+        "ts": 1798059504,
+        "s": 3,
+        "rs": "rs0",
+        "node": "h:27017",
+        "e": "resync",
+        "eobj": "",
+        "ep": {"T": 1798059504, "I": 1},
+        "opid": "6b2c35f0d9a56d440c6e8716",
+        "msg": "started",
+    },
+    {
+        "ts": 1798059504,
+        "s": 1,
+        "rs": "rs0",
+        "node": "h:27017",
+        "e": "resync",
+        "eobj": "",
+        "ep": {"T": 1798059504, "I": 1},
+        "opid": "6b2c35f0d9a56d440c6e8716",
+        "msg": (
+            "resync: init storage: write init file: upload to S3: "
+            f"{_STORAGE_ENDPOINT}/{_STORAGE_BUCKET}: api error NoSuchBucket: "
+            "The specified bucket does not exist"
+        ),
+    },
+]
+
+
+class TestReducePbmLog:
+    """Reduce ``pbm logs`` entries to their timestamp, event, operation and fixed texts."""
+
+    def test_keeps_the_fixed_texts_and_drops_the_storage(self) -> None:
+        """Cut a failure to its fixed text so the endpoint and bucket stay on the host."""
+        reduced = probe.reduce_pbm_log(_MISSING_BUCKET_LOG)
+
+        assert reduced == [
+            {
+                "ts": 1798059504,
+                "e": "resync",
+                "opid": "6b2c35f0d9a56d440c6e8716",
+                "msg": None,
+            },
+            {
+                "ts": 1798059504,
+                "e": "resync",
+                "opid": "6b2c35f0d9a56d440c6e8716",
+                "msg": "resync: init storage",
+            },
+        ]
+        text = json.dumps(reduced)
+        assert _STORAGE_ENDPOINT not in text
+        assert _STORAGE_BUCKET not in text
+
+    @pytest.mark.parametrize(
+        ("entries", "expected"),
+        [
+            (_MISSING_BUCKET_LOG, True),
+            (
+                [
+                    *_MISSING_BUCKET_LOG,
+                    {"ts": 1798059600, "e": "resync", "opid": "b", "msg": "started"},
+                    {"ts": 1798059600, "e": "resync", "opid": "b", "msg": "succeed"},
+                ],
+                False,
+            ),
+        ],
+        ids=["failed-init", "later-success"],
+    )
+    def test_the_server_parser_reads_the_reduced_log_as_the_raw_one(
+        self, entries: list[dict[str, Any]], *, expected: bool
+    ) -> None:
+        """Keep every text the server's ``storage_not_initialized`` compares."""
+        reduced = probe.reduce_pbm_log(entries)
+
+        read = (storage_not_initialized(entries), storage_not_initialized(reduced))
+        assert read == (expected, expected)
+
+    @pytest.mark.parametrize(
+        ("message", "kept"),
+        [
+            ("succeed", "succeed"),
+            ("resync: init storage: anything", "resync: init storage"),
+            ("resync: init storages", None),
+            ("resync: check read access: dial tcp minio.example:9000", None),
+            ("not a member of the leader rs", None),
+            (None, None),
+        ],
+    )
+    def test_keeps_a_message_only_as_a_fixed_text(
+        self, message: str | None, kept: str | None
+    ) -> None:
+        """Keep a message that is a fixed text or starts with one and ``:``, else none."""
+        entry = {"ts": 1, "e": "resync", "opid": "a", "msg": message}
+
+        reduced = probe.reduce_pbm_log([entry, "not an entry"])
+
+        assert reduced == [{"ts": 1, "e": "resync", "opid": "a", "msg": kept}]
+
+    def test_non_list_input_returns_none(self) -> None:
+        """Return None for output that is not a list, rather than raising."""
+        assert probe.reduce_pbm_log({"Error": "no logs"}) is None
 
 
 class TestRedactPbm:
@@ -575,17 +687,26 @@ class TestResolvePbmConnection:
 
 
 class TestCollectPbmCluster:
-    """Read the status sections and the config, reducing the config on the host."""
+    """Read the status sections, the config and the resync log, reducing on the host."""
 
     def test_reads_every_section_and_reduces_config(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Return a result per status section and the reduced config."""
+        """Return a result per status section, the reduced config and resync log."""
+        log_args: list[list[str]] = []
 
         def fake_run_pbm(args, uri, deadline):
             if args[0] == "config":
                 return {
                     "stdout": '{"storage": {"type": "s3", "s3": {"bucket": "b"}}}',
+                    "stderr": "",
+                    "exit": 0,
+                    "truncated": False,
+                }
+            if args[0] == "logs":
+                log_args.append(args)
+                return {
+                    "stdout": json.dumps(_MISSING_BUCKET_LOG),
                     "stderr": "",
                     "exit": 0,
                     "truncated": False,
@@ -600,11 +721,69 @@ class TestCollectPbmCluster:
         assert set(cluster["sections"]) == set(probe.PBM_STATUS_SECTIONS)
         assert cluster["config"]["storage"]["fields"]["bucket"] == "b"
         assert cluster["cli_version"] == "2.17.0"
+        assert log_args == [list(probe.PBM_RESYNC_LOG_ARGS)]
+        assert cluster["resync_log"] == probe.reduce_pbm_log(_MISSING_BUCKET_LOG)
+        assert _STORAGE_BUCKET not in json.dumps(cluster)
+
+    def test_the_resync_log_is_read_before_the_budget_is_spent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Read the resync log first, before status calls can spend the budget."""
+        calls: list[str] = []
+
+        def fake_run_pbm(args, uri, deadline):
+            calls.append(args[0])
+            if len(calls) > 1:
+                return {
+                    "stdout": "",
+                    "stderr": "timeout",
+                    "exit": None,
+                    "truncated": False,
+                }
+            return {
+                "stdout": json.dumps(_MISSING_BUCKET_LOG),
+                "stderr": "",
+                "exit": 0,
+                "truncated": False,
+            }
+
+        monkeypatch.setattr(probe, "run_pbm", fake_run_pbm)
+        monkeypatch.setattr(probe, "_pbm_cli_version", lambda: "2.17.0")
+
+        cluster = probe.collect_pbm_cluster(URI)
+
+        assert calls[0] == "logs"
+        assert cluster["resync_log"] == probe.reduce_pbm_log(_MISSING_BUCKET_LOG)
+        assert cluster["sections"]["cluster"]["exit"] is None
+        assert cluster["config"] is None
+
+    def test_a_failed_log_read_records_no_resync_log(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Record no resync log when ``pbm logs`` exits with an error."""
+
+        def fake_run_pbm(args, uri, deadline):
+            if args[0] == "logs":
+                return {
+                    "stdout": "",
+                    "stderr": "Error: connect to mongodb",
+                    "exit": 1,
+                    "truncated": False,
+                }
+            return {"stdout": "{}", "stderr": "", "exit": 0, "truncated": False}
+
+        monkeypatch.setattr(probe, "run_pbm", fake_run_pbm)
+        monkeypatch.setattr(probe, "_pbm_cli_version", lambda: "2.17.0")
+
+        cluster = probe.collect_pbm_cluster(URI)
+
+        assert cluster["resync_log"] is None
+        assert cluster["config"] is not None
 
     def test_bad_config_output_does_not_raise(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Return a null config and an error when the config output is unparseable."""
+        """Return a null config, an error and no resync log for unparseable output."""
 
         def fake_run_pbm(args, uri, deadline):
             return {"stdout": "not json", "stderr": "", "exit": 0, "truncated": False}
@@ -616,6 +795,7 @@ class TestCollectPbmCluster:
 
         assert cluster["config"] is None
         assert cluster["config_error"]
+        assert cluster["resync_log"] is None
 
 
 class TestUnitReadStaysSafe:

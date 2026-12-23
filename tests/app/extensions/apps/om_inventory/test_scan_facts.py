@@ -44,6 +44,11 @@ _CLUSTER_STDOUT = (
 _BACKUPS_STDOUT = (
     '{"backups":{"type":"S3","path":"http://s3:9000/pbm/rs0","snapshot":null}}'
 )
+#: A reduced resync log whose newest resync could not write the storage's init file.
+_FAILED_INIT_LOG = [
+    {"ts": 10, "e": "resync", "opid": "a", "msg": None},
+    {"ts": 10, "e": "resync", "opid": "a", "msg": "resync: init storage"},
+]
 #: The cluster section's stderr as PBM 2.17.0 printed it, exit 1, with no config.
 _UNCONFIGURED_CLUSTER_STDERR = (
     "Error: get status of cluster: get cluster status: get config: get: mongo: "
@@ -56,9 +61,19 @@ def _section(stdout: str, *, stderr: str = "", exit_code: int | None = 0) -> dic
     return {"stdout": stdout, "stderr": stderr, "exit": exit_code, "truncated": False}
 
 
-def _cluster_record(cluster: dict, *, config: dict | None = None) -> dict:
+def _cluster_record(
+    cluster: dict,
+    *,
+    config: dict | None = None,
+    resync_log: list[dict] | None = None,
+) -> dict:
     """Return a ``pbm_cluster`` record built from the given section results."""
-    return {"cli_version": "2.17.0", "sections": cluster, "config": config}
+    return {
+        "cli_version": "2.17.0",
+        "sections": cluster,
+        "config": config,
+        "resync_log": resync_log,
+    }
 
 
 def test_parse_systemd_show_reads_key_value_lines() -> None:
@@ -203,6 +218,7 @@ class TestPbmClusterFacts:
                 "backups": _section(_BACKUPS_STDOUT),
             },
             config=config,
+            resync_log=[],
         )
 
         facts, classes = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
@@ -218,10 +234,40 @@ class TestPbmClusterFacts:
         assert "errors" not in facts["pbm.cluster.agents"][0]
         assert facts["pbm.cluster.agents"][0]["storage_error"] is False
         assert facts["pbm.cluster.config"] == config
+        assert facts["pbm.cluster.storage_not_initialized"] is False
         assert classes["pbm.cluster.storage_location"] is FactClass.SENSITIVE
         # The config repeats the storage location for every backend, so it is admin-only too.
         assert classes["pbm.cluster.config"] is FactClass.SENSITIVE
         assert classes["pbm.cluster.storage_type"] is FactClass.PUBLIC
+        assert classes["pbm.cluster.storage_not_initialized"] is FactClass.PUBLIC
+
+    @pytest.mark.parametrize(
+        ("resync_log", "expected"),
+        [
+            (_FAILED_INIT_LOG, True),
+            (
+                [
+                    *_FAILED_INIT_LOG,
+                    {"ts": 20, "e": "resync", "opid": "b", "msg": "succeed"},
+                ],
+                False,
+            ),
+            ([], False),
+            (None, None),
+        ],
+        ids=["failed-init", "later-success", "no-resync", "not-read"],
+    )
+    def test_storage_not_initialized_follows_the_newest_resync(
+        self, resync_log: list[dict] | None, *, expected: bool | None
+    ) -> None:
+        """Flag a storage the newest resync could not initialize, as a flag only."""
+        record = _cluster_record(
+            {"cluster": _section(_CLUSTER_STDOUT)}, resync_log=resync_log
+        )
+
+        facts, _ = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.storage_not_initialized"] is expected
 
     def test_an_unconfigured_cluster_records_only_the_attempt(self) -> None:
         """Record no error and no storage facts for the sections 2.17.0 gives with no config."""

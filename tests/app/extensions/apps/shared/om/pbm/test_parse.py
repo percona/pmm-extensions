@@ -17,8 +17,11 @@
 
 The parser is pure, so it runs over output recorded from each PBM release from 2.6.0 to
 2.17.0 (``fixtures/<release>/``, recorded by ``./om pbm fixtures``) rather than a live
-host. One case the recordings miss, a node whose storage check has failed, is built from
-the design's wording in ``fixtures/synthesized/``.
+host; ``23-logs-resync.json`` is the resync entries at info level and above of each
+release's recorded ``pbm logs``. Two cases the recordings miss are in
+``fixtures/synthesized/``: a node whose storage check has failed, built from the design's
+wording, and a resync that could not write its init file to a bucket that does not
+exist, the ``pbm logs`` entries PBM 2.17.0 logged on a live cluster.
 """
 
 import dataclasses
@@ -38,6 +41,7 @@ from app.extensions.apps.shared.om.pbm import (
     PbmError,
     PbmErrorKind,
     read_pbm_json,
+    storage_not_initialized,
 )
 
 _FIXTURES = Path(__file__).parent / "fixtures"
@@ -58,6 +62,10 @@ _CREDENTIALS_RELEASE = (2, 13, 0)
 
 #: The release at which ``pbm config`` began reporting lifecycle retention.
 _LIFECYCLE_RELEASE = (2, 16, 0)
+
+#: The resync log fixture of every release and the synthesized missing-bucket one.
+_RESYNC_LOG = "23-logs-resync.json"
+_MISSING_BUCKET_LOG = "missing-bucket-logs-resync.json"
 
 
 def _read(release: str, filename: str) -> str:
@@ -350,3 +358,116 @@ def test_is_supported_release(version: str | None, *, supported: bool) -> None:
 def test_minimum_supported_release_is_recorded() -> None:
     """Pin the minimum at the oldest recorded release, so the corpus and gate agree."""
     assert pbm_version(_RELEASES[0]) == MIN_SUPPORTED_RELEASE
+
+
+def _load_log(release: str, filename: str) -> list[dict[str, Any]]:
+    """Return a recorded ``pbm logs -o json`` file parsed for one release.
+
+    :param release: The release directory name, such as ``2.17.0`` or ``synthesized``.
+    :param filename: The recorded file, such as ``23-logs-resync.json``.
+    :return: The parsed entries.
+    """
+    return json.loads(_read(release, filename))
+
+
+def _resync_entry(opid: str, ts: int, msg: str) -> dict[str, Any]:
+    """Return one ``pbm logs -o json`` resync entry in the shape every release prints.
+
+    :param opid: The resync's operation ID.
+    :param ts: The entry's timestamp in seconds.
+    :param msg: The message the agent logged.
+    :return: The entry.
+    """
+    return {"ts": ts, "s": 3, "e": "resync", "opid": opid, "msg": msg}
+
+
+@pytest.mark.parametrize("release", _RELEASES)
+def test_storage_not_initialized_is_false_on_every_recorded_release(
+    release: str,
+) -> None:
+    """Read every release's recorded resyncs, failed ones included, as initialized."""
+    entries = _load_log(release, _RESYNC_LOG)
+    assert any(entry["msg"] == "succeed" for entry in entries)
+
+    assert storage_not_initialized(entries) is False
+
+
+def test_storage_not_initialized_flags_a_missing_bucket() -> None:
+    """Flag a resync that failed to write the init file to a missing bucket."""
+    entries = _load_log("synthesized", _MISSING_BUCKET_LOG)
+
+    assert storage_not_initialized(entries) is True
+
+
+def test_a_later_successful_resync_clears_storage_not_initialized() -> None:
+    """Read the storage as initialized once a later resync has succeeded."""
+    entries = _load_log("synthesized", _MISSING_BUCKET_LOG)
+    later = entries[-1]["ts"] + 30
+    entries += [
+        _resync_entry("next", later, "started"),
+        _resync_entry("next", later, "succeed"),
+    ]
+
+    assert storage_not_initialized(entries) is False
+
+
+def test_a_resync_that_has_not_ended_hides_an_older_failure() -> None:
+    """Read a configuration's resync that has not ended yet as initialized."""
+    entries = _load_log("synthesized", _MISSING_BUCKET_LOG)
+    entries.append(_resync_entry("next", entries[-1]["ts"], "started"))
+
+    assert storage_not_initialized(entries) is False
+
+
+def test_a_resync_failing_for_another_reason_is_not_storage_not_initialized() -> None:
+    """Leave a resync that failed before reaching the init file to the agents' check."""
+    entries = _load_log("2.6.0", _RESYNC_LOG)[:2]
+    assert entries[-1]["msg"].startswith("resync: check read access:")
+
+    assert storage_not_initialized(entries) is False
+
+
+def test_storage_not_initialized_reads_messages_reduced_to_the_fixed_texts() -> None:
+    """Flag the failure when every message but the fixed texts has been dropped."""
+    entries = [
+        {"ts": 10, "e": "resync", "opid": "a", "msg": None},
+        {"ts": 10, "e": "resync", "opid": "a", "msg": "resync: init storage"},
+    ]
+
+    assert storage_not_initialized(entries) is True
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        [],
+        [1, "resync: init storage"],
+        [{"ts": "10", "e": "resync", "opid": "a", "msg": "resync: init storage: x"}],
+        [{"ts": 10, "e": "resync", "msg": "resync: init storage: x"}],
+        [{"ts": 10, "e": "backup", "opid": "a", "msg": "resync: init storage: x"}],
+        [{"ts": 10, "e": "resync", "opid": "a", "msg": "resync: init storages"}],
+    ],
+    ids=[
+        "no-entries",
+        "not-entries",
+        "text-timestamp",
+        "no-opid",
+        "other-event",
+        "other-message",
+    ],
+)
+def test_storage_not_initialized_reads_a_log_naming_no_failed_resync_as_false(
+    document: Any,
+) -> None:
+    """Return ``False`` rather than raising for a log that names no failed resync."""
+    assert storage_not_initialized(document) is False
+
+
+@pytest.mark.parametrize(
+    "document",
+    [None, {}, "resync: init storage: write init file"],
+    ids=["not-read", "mapping", "text"],
+)
+def test_storage_not_initialized_is_unknown_for_a_log_not_read(document: Any) -> None:
+    """Return ``None``, not ``False``, for a document that is not a log PBM printed."""
+    assert storage_not_initialized(document) is None

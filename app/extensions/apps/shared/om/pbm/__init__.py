@@ -42,6 +42,7 @@ from app.extensions.apps.shared.om.pbm.parse import (
     PbmStorageLocation,
     PbmVersion,
     read_pbm_json,
+    storage_not_initialized,
 )
 
 __all__ = [
@@ -61,4 +62,5 @@ __all__ = [
     "parse_version",
     "pbm_version",
     "read_pbm_json",
+    "storage_not_initialized",
 ]

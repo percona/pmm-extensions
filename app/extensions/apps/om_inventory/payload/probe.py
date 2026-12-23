@@ -161,6 +161,14 @@ PBM_BUDGET_SEC = 60
 #: The status sections read one per call, because ``pbm status`` stops at the first section
 #: that fails and the ``pitr`` section reads the config.
 PBM_STATUS_SECTIONS = ("cluster", "running", "pitr", "backups")
+#: The ``pbm logs`` read of the storage resyncs at info level and above. A resync logs its
+#: outcome last, so the newest 100 entries hold the newest resync's outcome once it has one.
+PBM_RESYNC_LOG_ARGS = ("logs", "-e", "resync", "-s", "I", "-t", "100", "-o", "json")
+#: The ``pbm logs`` messages a scan keeps, each when a message is the text or starts with
+#: it and ``:``. Every other message is dropped on the host, since PBM's error text can
+#: quote the storage endpoint and bucket; the server's parser
+#: (``app.extensions.apps.shared.om.pbm.parse.storage_not_initialized``) reads these.
+PBM_LOG_MESSAGES = ("succeed", "resync: init storage")
 #: Non-secret ``pbm config`` field paths kept per storage type, dotted under
 #: ``storage.<type>``. Everything not listed is dropped, so a field PBM adds later is
 #: omitted until it is added here rather than shipped unreviewed.
@@ -1963,18 +1971,81 @@ def reduce_pbm_config(config):
     return reduced
 
 
+def _kept_log_message(message):
+    """Return the kept text a ``pbm logs`` message is or starts with, or ``None``.
+
+    :param message: An entry's ``msg``.
+    :return: The :data:`PBM_LOG_MESSAGES` text the message equals or starts with followed
+        by ``:``, or ``None`` for any other message.
+    """
+    if isinstance(message, str):
+        for kept in PBM_LOG_MESSAGES:
+            if message == kept or message.startswith(kept + ":"):
+                return kept
+    return None
+
+
+def reduce_pbm_log(entries):
+    """Reduce ``pbm logs -o json`` entries to the fields a scan keeps.
+
+    Each entry keeps its timestamp, event and operation ID. Its message is cut to the
+    :data:`PBM_LOG_MESSAGES` text it is or starts with, and is ``None`` otherwise, so no
+    error text PBM logged leaves the host.
+
+    :param entries: The parsed ``pbm logs -o json`` document.
+    :return: The reduced entries in PBM's order, or ``None`` when the input is not a list.
+    """
+    if not isinstance(entries, list):
+        return None
+    reduced: list[dict[str, Any]] = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            reduced.append(
+                {
+                    "ts": entry.get("ts"),
+                    "e": entry.get("e"),
+                    "opid": entry.get("opid"),
+                    "msg": _kept_log_message(entry.get("msg")),
+                }
+            )
+    return reduced
+
+
+def _read_pbm_reduced(args, uri, deadline, reducer):
+    """Run one ``pbm`` call through :func:`run_pbm` and reduce its JSON output on the host.
+
+    :param args: The ``pbm`` arguments after the program name, ending in ``-o json``.
+    :param uri: The connection string, held only for the length of the call.
+    :param deadline: The monotonic time by which all PBM calls on this host must finish.
+    :param reducer: The function that keeps only the non-secret part of the document.
+    :return: The call's redacted result and the reduced document, the latter ``None``
+        when the call failed or its output was not JSON.
+    """
+    read = run_pbm(args, uri, deadline)
+    if read["exit"] == 0 and read["stdout"]:
+        try:
+            return read, reducer(json.loads(read["stdout"]))
+        except ValueError:
+            pass
+    return read, None
+
+
 def collect_pbm_cluster(uri):
     """Return the cluster's PBM state, read with the connection string in the environment.
 
-    Reads the status one section per call and the config, within a time budget, and
-    reduces the config on the host. The record carries no connection string: every stream
-    is redacted before it returns.
+    Reads the resync log, then the status one section per call and the config, within a
+    time budget, and reduces the log and the config on the host. The log goes first so
+    the status calls cannot spend the budget it needs. The record carries no connection
+    string: every stream is redacted before it returns.
 
     :param uri: The resolved connection string for this cluster's reader.
-    :return: A ``pbm_cluster`` mapping of the CLI version, each section's result and the
-        reduced config.
+    :return: A ``pbm_cluster`` mapping of the CLI version, each section's result, the
+        reduced config and the reduced resync log, ``None`` when it did not read.
     """
     deadline = time.monotonic() + PBM_BUDGET_SEC
+    _, resync_log = _read_pbm_reduced(
+        list(PBM_RESYNC_LOG_ARGS), uri, deadline, reduce_pbm_log
+    )
     # A loop, not a comprehension: the minifier hoists literals and reuses their names as
     # comprehension iteration variables, which collides on some builds (see
     # :func:`find_unregistered`).
@@ -1983,18 +2054,15 @@ def collect_pbm_cluster(uri):
         sections[section] = run_pbm(
             ["status", "-o", "json", "--sections=" + section], uri, deadline
         )
-    config_read = run_pbm(["config", "-o", "json"], uri, deadline)
-    reduced = None
-    if config_read["exit"] == 0 and config_read["stdout"]:
-        try:
-            reduced = reduce_pbm_config(json.loads(config_read["stdout"]))
-        except ValueError:
-            reduced = None
+    config_read, reduced = _read_pbm_reduced(
+        ["config", "-o", "json"], uri, deadline, reduce_pbm_config
+    )
     return {
         "cli_version": _pbm_cli_version(),
         "sections": sections,
         "config": reduced,
         "config_error": None if reduced is not None else config_read["stderr"] or "bad_output",
+        "resync_log": resync_log,
     }
 
 
