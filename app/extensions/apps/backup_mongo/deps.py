@@ -27,7 +27,7 @@ from fastapi import Depends, HTTPException
 from app.core.exceptions import HTTPConflictException, HTTPNotFoundException
 from app.core.requests import as_json_object
 from app.extensions.api.task_history_actors import task_actor_fields
-from app.extensions.apps.backup_mongo.models import (
+from app.extensions.apps.backup_mongo.forms import (
     BackupCreate,
     BackupDerivedTaskSummary,
     BackupTaskDetailResponse,

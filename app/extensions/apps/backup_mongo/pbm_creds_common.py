@@ -49,6 +49,7 @@ payload header before the regen step.
 """
 
 import getpass
+import json
 import os
 import pwd
 import subprocess  # nosec B404
@@ -153,18 +154,166 @@ def pbm_creds(creds_path: str) -> str:
 
 
 # --- BEGIN GENERATED PBM CONFIG APPLY ---
+_PBM_CONFIG_READ_TIMEOUT_SECONDS = 60
+# ``pbm config`` output on a cluster that has never been configured. Such a cluster
+# has no PITR to preserve, so it is the one read failure that is not fatal.
+_PBM_NO_CONFIG_MARKERS = ("no documents in result", "config is not set")
+# ``pitr`` keys ``pbm config`` fills in from the backup options when they are unset.
+_PBM_INHERITED_PITR_KEYS = ("compression", "compressionLevel")
+
+
+def _read_live_pitr() -> dict | None:
+    """Return the cluster's live PBM ``pitr`` section, or ``None`` when it has none.
+
+    PITR is a cluster-level setting owned by the MongoDB Backups app's PITR page, so a
+    backup run must leave it exactly as it found it. ``pbm config --file`` replaces the
+    whole PBM configuration, so the live ``pitr`` section is read here and written back
+    in place of anything the task config carries. Only the ``pitr`` section is taken
+    from the live read: ``pbm config`` masks storage credentials in its output, so no
+    other key may be written back from it.
+
+    Terminates the process (``sys.exit`` non-zero) when the live config cannot be read
+    or parsed, so a run never falls back to writing a default ``pitr`` section.
+
+    :return: The live ``pitr`` mapping, or ``None`` when PBM has no config yet or the
+        config carries no ``pitr`` section (both mean PITR is off).
+    """
+    try:
+        proc = subprocess.run(  # nosec B603
+            ["pbm", "config"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_PBM_CONFIG_READ_TIMEOUT_SECONDS,
+        )
+    # Separate clauses, not a tuple: ruff's py3.14 target would rewrite a tuple to
+    # the unparenthesized form, which older executor-host Pythons cannot parse.
+    except OSError as err:
+        print(
+            f"Failed to read the current PBM config before applying the task config: {err}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except subprocess.TimeoutExpired as err:
+        print(
+            f"Timed out reading the current PBM config before applying the task config: {err}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    output = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0:
+        if any(marker in output.lower() for marker in _PBM_NO_CONFIG_MARKERS):
+            return None
+        print(
+            "Failed to read the current PBM config (pbm config exited "
+            f"{proc.returncode}); the task config was not applied so the cluster's "
+            f"PITR setting stays unchanged: {output.strip()}",
+            file=sys.stderr,
+        )
+        sys.exit(proc.returncode)
+    try:
+        live_config = yaml.safe_load(proc.stdout or "")
+    except yaml.YAMLError as err:
+        print(
+            f"Failed to parse the current PBM config; the task config was not applied: {err}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not isinstance(live_config, dict):
+        print(
+            "The current PBM config is not a mapping; the task config was not applied.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    live_pitr = live_config.get("pitr")
+    if live_pitr is None:
+        return None
+    if not isinstance(live_pitr, dict):
+        print(
+            "The current PBM config has a malformed pitr section; the task config "
+            "was not applied.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return _drop_inherited_pitr_keys(live_pitr)
+
+
+def _drop_inherited_pitr_keys(live_pitr: dict) -> dict:
+    """Drop the ``pitr`` keys PBM filled in rather than read from its stored config.
+
+    ``pbm config`` fills an unset PITR compression (and level) in from the backup
+    options before printing it. Writing that back would turn an inherited value into
+    an explicit override, so only the keys the stored config sets are kept.
+
+    :param live_pitr: The ``pitr`` section as ``pbm config`` printed it.
+    :return: The same mapping without the filled-in keys.
+    """
+    for key in _PBM_INHERITED_PITR_KEYS:
+        if key in live_pitr and _read_stored_config_key("pitr." + key) == "":
+            del live_pitr[key]
+    return live_pitr
+
+
+def _read_stored_config_key(key: str) -> str:
+    """Return the value PBM's stored config holds for ``key``, or ``""`` when unset.
+
+    ``pbm config --key`` reads the stored document without the defaults ``pbm config``
+    fills in. Terminates the process (``sys.exit`` non-zero) when the read fails, so a
+    run never writes a config it could not confirm.
+
+    :param key: The dotted PBM config key, e.g. ``pitr.compression``.
+    :return: The stored value as text, or ``""`` when the key is unset.
+    """
+    try:
+        proc = subprocess.run(  # noqa: S603  # nosec B603
+            ["pbm", "config", "--key", key, "--out", "json"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_PBM_CONFIG_READ_TIMEOUT_SECONDS,
+        )
+    except OSError as err:
+        print(f"Failed to read PBM config key {key}: {err}", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired as err:
+        print(f"Timed out reading PBM config key {key}: {err}", file=sys.stderr)
+        sys.exit(1)
+    value = None
+    if proc.returncode == 0:
+        try:
+            parsed = json.loads(proc.stdout or "")
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            value = parsed.get("value")
+    if value is None:
+        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        print(
+            f"Failed to read PBM config key {key} (pbm config exited "
+            f"{proc.returncode}); the task config was not applied: {output}",
+            file=sys.stderr,
+        )
+        sys.exit(proc.returncode or 1)
+    return str(value)
+
+
 def _apply_pbm_config(config: dict) -> None:
     """Apply the PMM Extensions managed PBM config to the cluster via ``pbm config --file``.
 
     PBM storage is cluster-wide with no per-backup flag, so the per-task config
-    (storage, priority, pitr) is applied here, before the backup runs, rather than
+    (storage, backup options) is applied here, before the backup runs, rather than
     relying on the separate Sync-config task having run. Writes the full config
     (minus PMM Extensions only keys) to the task dir and runs ``pbm config --file``.
 
+    PITR is never taken from the task config: any ``pitr`` key the task carries (task
+    groups created before PITR became a cluster-level setting still store one) is
+    dropped, and the cluster's live ``pitr`` section from :func:`_read_live_pitr` is
+    written instead, so the run leaves the cluster's PITR state unchanged.
+
     Terminates the process (``sys.exit`` non-zero) rather than raising when the task
-    dir is unset, ``pbm`` cannot be run, or PBM rejects the config -- for example an
-    unreachable or non-existent S3 bucket -- so the backup never silently falls back
-    to PBM's pre-existing cluster-wide storage.
+    dir is unset, the live config cannot be read, ``pbm`` cannot be run, or PBM rejects
+    the config -- for example an unreachable or non-existent S3 bucket -- so the backup
+    never silently falls back to PBM's pre-existing cluster-wide storage.
 
     :param config: The parsed task config; PMM Extensions only and ``None``-valued keys are
         dropped before it is written to the PBM config file.
@@ -176,6 +325,8 @@ def _apply_pbm_config(config: dict) -> None:
     pbm_config = {}
     for key, value in config.items():
         if key in extensions_only_keys or value is None:
+            continue
+        if str(key).lower() == "pitr":
             continue
         if key == "backup" and isinstance(value, dict):
             backup_value = {
@@ -193,6 +344,9 @@ def _apply_pbm_config(config: dict) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+    live_pitr = _read_live_pitr()
+    if live_pitr is not None:
+        pbm_config["pitr"] = live_pitr
     config_file = f"{task_dir}/script_config"
     with open(config_file, "w", encoding="utf-8") as f:
         yaml.dump(pbm_config, f, default_flow_style=False, allow_unicode=True)

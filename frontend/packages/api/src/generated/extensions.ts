@@ -1089,6 +1089,77 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/apps/backup_mongo/pitr/scopes': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Backup Mongo Pitr Scopes
+     * @description List every cluster-level PITR scope with its services and stored setting.
+     *
+     *     MongoDB services sharing one inventory ``cluster`` value share one scope; a
+     *     service with no ``cluster`` value is its own scope.
+     *
+     *     :param session: The PMM Extensions database session.
+     *     :param inventory_api: The Inventory API client.
+     *     :param tasks_api: The Tasks API client.
+     *     :return: The scopes, sorted by label.
+     */
+    get: operations['backup_mongo_backup_mongo_pitr_scopes_api_apps_backup_mongo_pitr_scopes_get'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/apps/backup_mongo/pitr/services/{service_id}': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Backup Mongo Pitr Service Scope
+     * @description Return the cluster-level PITR setting shared by a MongoDB service.
+     *
+     *     :param service_id: The MongoDB inventory service id.
+     *     :param session: The PMM Extensions database session.
+     *     :param inventory_api: The Inventory API client.
+     *     :param tasks_api: The Tasks API client.
+     *     :return: The service's scope, its member services and its stored setting.
+     */
+    get: operations['backup_mongo_backup_mongo_pitr_service_scope_api_apps_backup_mongo_pitr_services__service_id__get'];
+    /**
+     * Backup Mongo Pitr Save
+     * @description Save the cluster-level PITR setting of a MongoDB service's scope and apply it.
+     *
+     *     Stores the setting for every service sharing the scope, then runs a one-off
+     *     ``pbm config --set pitr.*`` on ``hostname``. The response reports the apply's
+     *     status; a setting PBM rejects, or whose apply cannot start, is reported as
+     *     ``failed`` and never as applied. A save is refused with 409 while the
+     *     scope's previous apply may still be running.
+     *
+     *     :param service_id: The MongoDB inventory service id the setting is saved from.
+     *     :param body: The PITR setting.
+     *     :param session: The PMM Extensions database session.
+     *     :param inventory_api: The Inventory API client.
+     *     :param tasks_api: The Tasks API client.
+     *     :return: The service's scope with the saved setting and its apply status.
+     */
+    put: operations['backup_mongo_backup_mongo_pitr_save_api_apps_backup_mongo_pitr_services__service_id__put'];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/apps/backup_mongo/restore/': {
     parameters: {
       query?: never;
@@ -7045,9 +7116,6 @@ export interface components {
      *     :param hostname: The target hostname for the task execution.
      *     :param service_id: The Inventory ID of the MongoDB service to connect to.
      *     :param alert_on_fail: If True, send an alert if the task fails.
-     *     :param pitr_oplog_span_min: PITR oplog span in minutes.
-     *     :param pitr_enabled: Whether PITR is enabled.
-     *     :param pitr_compression: PITR compression algorithm.
      *     :param storage_type: Storage backend type (``s3`` or ``filesystem``); required.
      *     :param storage_s3_region: S3 region when ``storage_type`` is ``s3``.
      *     :param storage_s3_bucket: S3 bucket when ``storage_type`` is ``s3``.
@@ -7066,7 +7134,9 @@ export interface components {
      *     :param credentials_path: Path to MongoDB URI credentials on the Nomad node.
      *
      *     A key the model does not declare is rejected with ``422`` rather than
-     *     dropped, as on every task create and update body.
+     *     dropped, as on every task create and update body. A ``pitr_*`` key is
+     *     rejected with a message pointing to the cluster-level PITR setting, since
+     *     PITR is no longer a per-task option.
      */
     backup_mongo__BackupTaskWrite: {
       /**
@@ -7096,15 +7166,6 @@ export interface components {
       credentials_path?: string | null;
       /** Hostname */
       hostname: string;
-      /** Pitr Compression */
-      pitr_compression?: string | null;
-      /**
-       * Pitr Enabled
-       * @default false
-       */
-      pitr_enabled: boolean;
-      /** Pitr Oplog Span Min */
-      pitr_oplog_span_min?: number | null;
       /** Service Id */
       service_id: number;
       /** Storage Filesystem Path */
@@ -7166,6 +7227,151 @@ export interface components {
       offset: number;
       /** Total */
       total: number;
+    };
+    /**
+     * PitrApplyStatus
+     * @description Represent how far the latest save of a PITR setting got on the cluster.
+     *
+     *     :cvar APPLYING: The apply run is queued or running.
+     *     :cvar APPLIED: The apply run finished and PBM accepted the setting.
+     *     :cvar FAILED: The apply could not be dispatched, or its run did not succeed.
+     *     :cvar UNKNOWN: The apply run's outcome could not be read from the Tasks API.
+     * @enum {string}
+     */
+    backup_mongo__PitrApplyStatus: 'applying' | 'applied' | 'failed' | 'unknown';
+    /**
+     * PitrScopeKind
+     * @description Represent what a cluster-level PITR setting is keyed on.
+     *
+     *     MongoDB inventory services sharing one ``cluster`` value share one setting
+     *     (``CLUSTER``); a service with no ``cluster`` value is its own scope
+     *     (``SERVICE``, keyed on the service id).
+     * @enum {string}
+     */
+    backup_mongo__PitrScopeKind: 'cluster' | 'service';
+    /**
+     * PitrScopeListResponse
+     * @description Represent every MongoDB PITR scope known from the inventory.
+     *
+     *     :param items: The scopes, sorted by label.
+     */
+    backup_mongo__PitrScopeListResponse: {
+      /** Items */
+      items: components['schemas']['backup_mongo__PitrScopeResponse'][];
+    };
+    /**
+     * PitrScopeResponse
+     * @description Represent one cluster scope with its member services and PITR setting.
+     *
+     *     :param scope_kind: ``cluster`` when keyed on an inventory ``cluster`` value,
+     *         ``service`` when keyed on a service with no ``cluster`` value.
+     *     :param scope_value: The cluster name, or the service id as text.
+     *     :param label: A display name: the cluster name, or the service's name.
+     *     :param services: Every MongoDB inventory service that shares this setting.
+     *     :param setting: The stored setting, or ``None`` when none was ever saved, in
+     *         which case PMM Extensions leaves the cluster's PITR state alone.
+     */
+    backup_mongo__PitrScopeResponse: {
+      /** Label */
+      label: string;
+      scope_kind: components['schemas']['backup_mongo__PitrScopeKind'];
+      /** Scope Value */
+      scope_value: string;
+      /** Services */
+      services: components['schemas']['backup_mongo__PitrScopeService'][];
+      setting?: components['schemas']['backup_mongo__PitrSettingResponse'] | null;
+    };
+    /**
+     * PitrScopeService
+     * @description Represent one MongoDB inventory service sharing a PITR scope.
+     *
+     *     :param id: The inventory service id.
+     *     :param name: The inventory service name.
+     *     :param node_name: The name of the node the service runs on, if known.
+     *     :param node_address: The address of the node the service runs on, if known.
+     */
+    backup_mongo__PitrScopeService: {
+      /** Id */
+      id: number;
+      /** Name */
+      name: string;
+      /** Node Address */
+      node_address?: string | null;
+      /** Node Name */
+      node_name?: string | null;
+    };
+    /**
+     * PitrSettingResponse
+     * @description Represent a stored PITR setting and the outcome of its latest apply.
+     *
+     *     :param enabled: Whether PITR is on in the stored setting.
+     *     :param oplog_span_min: The stored oplog span in minutes, if set.
+     *     :param compression: The stored PITR compression algorithm.
+     *     :param service_id: The inventory service the setting was last saved from.
+     *     :param hostname: The executor host the apply runs on.
+     *     :param credentials_path: The credentials path the apply uses, if set.
+     *     :param saved_at: When the setting was last saved.
+     *     :param apply_status: How far the latest apply got.
+     *     :param apply_task_name: The per-scope apply task's name.
+     *     :param apply_task_history_id: The task-history id of the latest apply run.
+     *     :param apply_detail: Why the apply failed or could not be read, if it did.
+     */
+    backup_mongo__PitrSettingResponse: {
+      /** Apply Detail */
+      apply_detail?: string | null;
+      apply_status: components['schemas']['backup_mongo__PitrApplyStatus'];
+      /** Apply Task History Id */
+      apply_task_history_id?: number | null;
+      /** Apply Task Name */
+      apply_task_name: string;
+      /** Compression */
+      compression: string;
+      /** Credentials Path */
+      credentials_path?: string | null;
+      /** Enabled */
+      enabled: boolean;
+      /** Hostname */
+      hostname: string;
+      /** Oplog Span Min */
+      oplog_span_min?: number | null;
+      /**
+       * Saved At
+       * Format: date-time
+       */
+      saved_at: string;
+      /** Service Id */
+      service_id: number;
+    };
+    /**
+     * PitrSettingWrite
+     * @description Represent the request body saving a cluster scope's PITR setting.
+     *
+     *     :param hostname: The executor host the apply runs on (it needs ``pbm``).
+     *     :param enabled: Whether PBM oplog slicing (PITR) is on.
+     *     :param oplog_span_min: The PITR oplog chunk span in minutes; omit to keep
+     *         PBM's current value.
+     *     :param compression: The PITR chunk compression algorithm.
+     *     :param credentials_path: Optional MongoDB URI credentials path on the host;
+     *         defaults to ``$HOME/.mongodb_uri`` like the backup tasks.
+     *     :param scope_kind: The scope kind the client edited. When given with
+     *         ``scope_value``, the save is refused with 409 if the service now belongs to
+     *         another scope, so an editor left open never writes into the wrong cluster.
+     *     :param scope_value: The scope value the client edited.
+     */
+    backup_mongo__PitrSettingWrite: {
+      /** @default s2 */
+      compression: components['schemas']['backup_mongo__CompressionAlgorithm'];
+      /** Credentials Path */
+      credentials_path?: string | null;
+      /** Enabled */
+      enabled: boolean;
+      /** Hostname */
+      hostname: string;
+      /** Oplog Span Min */
+      oplog_span_min?: number | null;
+      scope_kind?: components['schemas']['backup_mongo__PitrScopeKind'] | null;
+      /** Scope Value */
+      scope_value?: string | null;
     };
     /**
      * RestoreDerivedTaskSummary
@@ -14029,6 +14235,92 @@ export interface operations {
         };
         content: {
           'application/json': components['schemas']['backup_mongo__BackupTaskDetailResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  backup_mongo_backup_mongo_pitr_scopes_api_apps_backup_mongo_pitr_scopes_get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['backup_mongo__PitrScopeListResponse'];
+        };
+      };
+    };
+  };
+  backup_mongo_backup_mongo_pitr_service_scope_api_apps_backup_mongo_pitr_services__service_id__get: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        service_id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['backup_mongo__PitrScopeResponse'];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HTTPValidationError'];
+        };
+      };
+    };
+  };
+  backup_mongo_backup_mongo_pitr_save_api_apps_backup_mongo_pitr_services__service_id__put: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        service_id: number;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['backup_mongo__PitrSettingWrite'];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['backup_mongo__PitrScopeResponse'];
         };
       };
       /** @description Validation Error */

@@ -27,12 +27,13 @@ import importlib.util
 import pathlib
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 import yaml
 
 from app.extensions.apps.backup_mongo import pbm_creds_common
-from app.extensions.apps.backup_mongo.models import BackupCreate, BackupType
+from app.extensions.apps.backup_mongo.forms import BackupCreate, BackupType
 from app.extensions.apps.backup_mongo.pbm_creds_common import (
     CONFIG_APPLY_BEGIN,
     CONFIG_APPLY_END,
@@ -43,6 +44,7 @@ from app.extensions.apps.backup_mongo.spec import (
     build_backup_mongo_spec,
 )
 from tests.app.extensions.apps.backup_mongo.pbm_payload_exec import (
+    fake_pbm_config_read,
     FakePopen,
     run_payload,
 )
@@ -70,6 +72,15 @@ _PARAMETRIZE_BACKUP = pytest.mark.parametrize("payload", ["logical", "physical"]
 _APPLY_THEN_BACKUP = 2
 # Arbitrary non-zero code PBM reports when it rejects the applied config.
 _PBM_REJECT_CODE = 3
+
+_LIVE_PITR = {"enabled": True, "oplogSpanMin": 10, "compression": "s2"}
+
+
+@pytest.fixture(autouse=True)
+def _live_pbm_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the config-apply region's live ``pbm config`` read (no ``pitr``)."""
+    monkeypatch.setattr(subprocess, "run", fake_pbm_config_read())
+
 
 _S3_CONFIG = {
     "storage": {
@@ -284,7 +295,6 @@ class TestRealSpecThreadsStorageIntoConfigFile:
             hostname="mongo-host",
             service_id=1,
             backup_type=BackupType.PBM_CONFIG,
-            pitr_compression="gzip",
             storage_type="s3",
             storage_s3_region="eu-west-1",
             storage_s3_bucket="backups",
@@ -460,6 +470,221 @@ class TestApplyPbmConfigCanonical:
 
         assert exc.value.code == 1
         assert "Failed to run pbm config" in capsys.readouterr().err
+
+
+class TestLivePitrCarriedThrough:
+    """Assert a backup run never changes the cluster's PITR state (SEP-1570).
+
+    ``pbm config --file`` replaces the whole PBM config, so the config-apply region
+    reads the live ``pitr`` section first and writes it back in place of the task's.
+    """
+
+    @staticmethod
+    def _apply(
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        config: dict,
+        **read: Any,
+    ) -> tuple[list[list[str]], list[list[str]]]:
+        """Run the canonical helper; return the ``Popen`` commands and the reads."""
+        monkeypatch.setenv("NOMAD_TASK_DIR", str(tmp_path))
+        captured: list[list[str]] = []
+        reads: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda cmd, *a, **kw: FakePopen(cmd, *a, captured=captured, **kw),
+        )
+        monkeypatch.setattr(
+            subprocess, "run", fake_pbm_config_read(reads=reads, **read)
+        )
+        pbm_creds_common._apply_pbm_config(config)
+        return captured, reads
+
+    def test_live_pitr_replaces_a_legacy_task_pitr_block(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        """Write the live ``pitr`` section, not the ``pitr`` a legacy task stores."""
+        captured, reads = self._apply(
+            monkeypatch,
+            tmp_path,
+            {
+                "storage": {"type": "s3", "s3": {"bucket": "backups"}},
+                "pitr": {"enabled": False, "compression": "gzip"},
+            },
+            live_config={
+                "storage": {"type": "s3", "s3": {"credentials": "***"}},
+                "pitr": _LIVE_PITR,
+            },
+        )
+
+        assert reads[0] == ["pbm", "config"]
+        assert captured == [["pbm", "config", "--file", f"{tmp_path}/script_config"]]
+        written = yaml.safe_load((tmp_path / "script_config").read_text())
+        assert written == {
+            "storage": {"type": "s3", "s3": {"bucket": "backups"}},
+            "pitr": _LIVE_PITR,
+        }
+
+    def test_never_pins_an_inherited_pitr_compression(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        """Drop the compression ``pbm config`` filled in from the backup options."""
+        captured, reads = self._apply(
+            monkeypatch,
+            tmp_path,
+            {"storage": {"type": "s3", "s3": {"bucket": "backups"}}},
+            live_config={
+                "pitr": {"enabled": True, "compression": "gzip"},
+                "backup": {"compression": "gzip"},
+            },
+            stored_keys={"pitr.compression": ""},
+        )
+
+        assert ["pbm", "config", "--key", "pitr.compression", "--out", "json"] in reads
+        assert captured == [["pbm", "config", "--file", f"{tmp_path}/script_config"]]
+        written = yaml.safe_load((tmp_path / "script_config").read_text())
+        assert written["pitr"] == {"enabled": True}
+
+    def test_takes_only_pitr_from_the_live_read(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        """Never write back a masked live key other than ``pitr``."""
+        self._apply(
+            monkeypatch,
+            tmp_path,
+            {"storage": {"type": "filesystem", "filesystem": {"path": "/b"}}},
+            live_config={
+                "storage": {"type": "s3", "s3": {"credentials": "***"}},
+                "backup": {"compression": "zstd"},
+                "pitr": _LIVE_PITR,
+            },
+        )
+
+        written = yaml.safe_load((tmp_path / "script_config").read_text())
+        assert written == {
+            "storage": {"type": "filesystem", "filesystem": {"path": "/b"}},
+            "pitr": _LIVE_PITR,
+        }
+
+    def test_live_config_without_pitr_writes_none(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        """Write no ``pitr`` section when the live config has none (PITR is off)."""
+        self._apply(
+            monkeypatch,
+            tmp_path,
+            {"storage": {"type": "s3"}, "pitr": {"enabled": True, "compression": "s2"}},
+        )
+
+        written = yaml.safe_load((tmp_path / "script_config").read_text())
+        assert written == {"storage": {"type": "s3"}}
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "Error: get config: mongo: no documents in result",
+            "Error: config is not set",
+        ],
+    )
+    def test_unconfigured_cluster_applies_without_pitr(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, stderr: str
+    ) -> None:
+        """Treat a never-configured cluster as having no PITR to preserve."""
+        captured, _ = self._apply(
+            monkeypatch,
+            tmp_path,
+            {"storage": {"type": "s3"}},
+            live_config="",
+            returncode=1,
+            stderr=stderr,
+        )
+
+        assert captured == [["pbm", "config", "--file", f"{tmp_path}/script_config"]]
+        written = yaml.safe_load((tmp_path / "script_config").read_text())
+        assert written == {"storage": {"type": "s3"}}
+
+    @pytest.mark.parametrize(
+        ("read", "exit_code", "message"),
+        [
+            (
+                {"live_config": "", "returncode": 2, "stderr": "connection refused"},
+                2,
+                "Failed to read the current PBM config",
+            ),
+            ({"live_config": "storage: [unclosed"}, 1, "Failed to parse"),
+            ({"live_config": "- just\n- a list\n"}, 1, "is not a mapping"),
+            ({"live_config": {"pitr": "on"}}, 1, "malformed pitr section"),
+            (
+                {"error": OSError("No such file or directory: 'pbm'")},
+                1,
+                "Failed to read the current PBM config",
+            ),
+            (
+                {"error": subprocess.TimeoutExpired(["pbm", "config"], 60)},
+                1,
+                "Timed out reading the current PBM config",
+            ),
+        ],
+        ids=[
+            "read-fails",
+            "bad-yaml",
+            "not-a-mapping",
+            "bad-pitr",
+            "oserror",
+            "timeout",
+        ],
+    )
+    def test_unreadable_live_config_fails_before_writing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        capsys: pytest.CaptureFixture[str],
+        read: dict[str, Any],
+        exit_code: int,
+        message: str,
+    ) -> None:
+        """Exit non-zero, saying why, before writing or applying anything."""
+        monkeypatch.setenv("NOMAD_TASK_DIR", str(tmp_path))
+        captured: list[list[str]] = []
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda cmd, *a, **kw: FakePopen(cmd, *a, captured=captured, **kw),
+        )
+        monkeypatch.setattr(subprocess, "run", fake_pbm_config_read(**read))
+
+        with pytest.raises(SystemExit) as exc:
+            pbm_creds_common._apply_pbm_config(
+                {"storage": {"type": "s3"}, "pitr": {"enabled": False}}
+            )
+
+        assert exc.value.code == exit_code
+        assert message in capsys.readouterr().err
+        assert captured == []
+        assert not (tmp_path / "script_config").exists()
+
+    @_PARAMETRIZE_BACKUP
+    def test_backup_run_keeps_cluster_pitr_on(
+        self, payload: str, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        """A legacy task storing ``pitr.enabled: false`` no longer turns PITR off."""
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            fake_pbm_config_read({"pitr": _LIVE_PITR}),
+        )
+        config = {
+            **_S3_CONFIG,
+            "pitr": {"enabled": False, "compression": "gzip"},
+        }
+
+        cmds = _exec_payload_capture_cmds(payload, config, monkeypatch, tmp_path)
+
+        assert cmds[0][:3] == ["pbm", "config", "--file"]
+        assert cmds[1][:2] == ["pbm", "backup"]
+        written = yaml.safe_load((tmp_path / "script_config").read_text())
+        assert written["pitr"] == _LIVE_PITR
 
 
 class TestRegionExtraction:
