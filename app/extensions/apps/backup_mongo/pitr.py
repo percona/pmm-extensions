@@ -108,7 +108,7 @@ _SCOPE_DIGEST_LENGTH = 16
 #: The Tasks API copies ``data.meta`` into each run's ``execution_request.meta``,
 #: so a recovered run can be matched to the save that dispatched it. The leading
 #: underscore keeps it out of the executor's dispatch meta.
-_REVISION_META_KEY = "_pitr_revision"
+REVISION_META_KEY = "_pitr_revision"
 
 
 class PitrApplyStatus(StrEnum):
@@ -295,7 +295,7 @@ def build_pitr_apply_task(
         service_name=service_name,
         extra_data={"backup_type": PITR_APPLY_TASK_TYPE},
     )
-    task.data["meta"][_REVISION_META_KEY] = setting.revision
+    task.data["meta"][REVISION_META_KEY] = setting.revision
     return task
 
 
@@ -394,7 +394,7 @@ def _revision_tag(run: Mapping[str, Any]) -> Any:
     """Return the ``_pitr_revision`` tag of an apply run, or ``None`` if untagged."""
     request = run.get("execution_request")
     meta = request.get("meta") if isinstance(request, dict) else None
-    return meta.get(_REVISION_META_KEY) if isinstance(meta, dict) else None
+    return meta.get(REVISION_META_KEY) if isinstance(meta, dict) else None
 
 
 def _is_revision(tag: Any, revision: int) -> bool:

@@ -54,6 +54,7 @@ from app.extensions.apps.backup_mongo.pitr import (
     PITR_APPLY_TASK_TYPE,
     PitrApplyStatus,
     PitrSettingWrite,
+    REVISION_META_KEY,
     save_service_pitr_setting,
     scope_for_service,
 )
@@ -197,7 +198,9 @@ class TestScope:
         task = build_pitr_apply_task(setting, "rs0-a")
 
         assert task.data["meta"]["target"] == "rs0-a-node"
-        assert task.data["meta"]["_pitr_revision"] == 3  # noqa: PLR2004
+        # The leading underscore keeps the tag out of the executor's dispatch meta.
+        assert REVISION_META_KEY.startswith("_")
+        assert task.data["meta"][REVISION_META_KEY] == 3  # noqa: PLR2004
         assert task.data["backup_type"] == PITR_APPLY_TASK_TYPE
         assert task.data["payload"].endswith("/pbm_pitr_payload")
         assert yaml.safe_load(task.data["meta"]["config"]) == {
@@ -649,7 +652,7 @@ class TestUnconfirmedApplies:
                 "id": 9,
                 "status": "success",
                 "created_at": utc_now().isoformat(),
-                "execution_request": {"meta": {"_pitr_revision": 1}},
+                "execution_request": {"meta": {REVISION_META_KEY: 1}},
             }
         ]
 
@@ -679,7 +682,7 @@ class TestUnconfirmedApplies:
 
         assert retry.setting is not None
         retry_task = tasks_api.post.call_args_list[2].kwargs["json"]
-        assert retry_task["data"]["meta"]["_pitr_revision"] == 2  # noqa: PLR2004
+        assert retry_task["data"]["meta"][REVISION_META_KEY] == 2  # noqa: PLR2004
         # The newest run is still the first save's failed one, recorded in the
         # very second the retry was saved.
         runs[task_path(name, "/history/")] = [
@@ -687,7 +690,7 @@ class TestUnconfirmedApplies:
                 "id": 5,
                 "status": "failed",
                 "created_at": retry.setting.saved_at.isoformat(),
-                "execution_request": {"meta": {"_pitr_revision": 1}},
+                "execution_request": {"meta": {REVISION_META_KEY: 1}},
             }
         ]
 
