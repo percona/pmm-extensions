@@ -79,8 +79,18 @@ def test_http_gone_exception_structured_detail():
     assert exc.headers == {"X-Error-Code": "E1"}
 
 
-@pytest.mark.parametrize("path", ["/int", "/enum"], ids=["int-parsing", "enum-lookup"])
-def test_request_validation_exception_handler_withholds_the_failing_value(path: str):
+@pytest.mark.parametrize(
+    ("path", "canary"),
+    [
+        ("/int", "canary-not-an-int"),
+        ("/enum", "canary-not-a-value"),
+        ("/enum", 987654321),
+    ],
+    ids=["int-parsing", "enum-name-lookup", "enum-non-string"],
+)
+def test_request_validation_exception_handler_withholds_the_failing_value(
+    path: str, canary: str | int
+):
     """Assert a 422 keeps each error's location and message but not its value."""
     app = FastAPI()
     app.exception_handler(RequestValidationError)(request_validation_exception_handler)
@@ -93,7 +103,6 @@ def test_request_validation_exception_handler_withholds_the_failing_value(path: 
     async def _validate_enum(payload: dict[str, LogLevel]) -> None:
         """Reject a body through a project Enum field's own validator."""
 
-    canary = "canary-not-a-value"
     response = TestClient(app).post(path, json={"n": canary})
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
@@ -101,4 +110,4 @@ def test_request_validation_exception_handler_withholds_the_failing_value(path: 
     assert detail, "the malformed body should have failed validation"
     assert all({"loc", "msg"} <= error.keys() for error in detail)
     assert not any("input" in error for error in detail)
-    assert canary not in response.text
+    assert str(canary) not in response.text

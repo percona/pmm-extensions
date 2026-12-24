@@ -655,6 +655,14 @@ class TestWithholdDownloadReference:
         assert published["target"] == "node-1"
         assert published["tracking"] == document["tracking"]
 
+    def test_takes_a_compressed_token_as_the_token(self):
+        """Assert a token whose payload the serializer compressed is still withheld."""
+        token = crypto_timestamp_serializer.dumps({"filename": "a" * 200}, salt="test")
+        source = f"https://u/artifacts/download/{token}"
+
+        assert token.startswith("."), "the payload should have been compressed"
+        assert withheld_download_values({"snippet_source": source}) == (source, token)
+
     def test_replaces_a_quote_in_a_mapping_key(self):
         """Assert a reference used as a key in nested ``meta`` is withheld too."""
         document = self._document()
