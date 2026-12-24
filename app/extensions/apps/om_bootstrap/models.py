@@ -190,6 +190,9 @@ class BootstrapRun(BaseUUIDSQLModel, table=True):
     # decides nothing from it; it only ever records the request and best-effort
     # stops whatever is currently dispatching (see api_routes.py's cancel_run).
     cancel_requested: bool = SQLField(default=False)
+    # Whether the administrator the run creates is the customer's own; without it
+    # the run step creates a temporary one and drops it once the set is formed.
+    create_admin_user: bool = SQLField(default=False)
 
     # JSON, not postgresql.JSONB directly: PostgreSQL is the dialect that gets a
     # variant carved out of it here, same reasoning as ProbeRun.nodes.

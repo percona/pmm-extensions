@@ -42,6 +42,14 @@ BASE = "/api/apps/om_bootstrap"
 #: What coreutils ``timeout`` exits with when it had to stop a step's script.
 TIMED_OUT_EXIT = 124
 
+#: The credentials ``initiate_replica_set`` needs, with stand-in passwords.
+INITIATE_PARAMS: dict[str, str] = {
+    "admin_username": "dba",
+    "admin_password": "admin-secret",
+    "monitoring_username": "pmm",
+    "monitoring_password": "monitoring-secret",
+}
+
 
 def api_client(
     user: CasdoorUser,
