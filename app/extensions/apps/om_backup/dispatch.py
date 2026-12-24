@@ -18,9 +18,12 @@
 Each step runs as root through the shared exec-artifact runner, served from this
 app's own scratch directory (:data:`SCRATCH`). :func:`plan_step` builds the step's
 contract, its script body and the non-secret parameters a repeated dispatch key must
-match, and hands the install step's connection string to the runner on its own, so
-it reaches the script file only and never the argv, the parameters or the dispatch
-record.
+match, and hands a step's secret, the install step's connection string or the
+configure step's document, to the runner on its own, so it reaches the script file
+only and never the argv, the parameters or the dispatch record. A configure step's
+parameters carry the configuration's version, and a shared-directory check step's the
+storage directory, the check's id, its token and the members' numbers, so a repeated
+dispatch key carrying another value is refused.
 """
 
 from collections.abc import Mapping
@@ -33,11 +36,15 @@ from app.extensions.apps.om_backup.models import (
     BackupStepKind,
     HostStepWrite,
     PbmAgentsStepWrite,
+    PbmConfigApplyStepWrite,
+    PbmFsCheckStepWrite,
     PbmInstallStepWrite,
     PbmUninstallStepWrite,
 )
 from app.extensions.apps.om_backup.scripts import (
     build_agents_script,
+    build_config_apply_script,
+    build_fs_check_script,
     build_install_script,
     build_uninstall_script,
     connection_uri,
@@ -52,6 +59,7 @@ from app.extensions.apps.shared.om.step_contract import (
 
 __all__ = [
     "ARTIFACT_TYPE",
+    "FS_CHECK_PROOF_TIMEOUT_S",
     "SCRATCH",
     "STEP_CONTRACTS",
     "STEP_SCRIPTS_DIR_NAME",
@@ -68,8 +76,10 @@ STEP_SCRIPTS_DIR_NAME = "extensions-om-backup-steps"
 SCRATCH = ScriptScratch(artifact_type=ARTIFACT_TYPE, dir_name=STEP_SCRIPTS_DIR_NAME)
 
 #: Each step's declared contract. Every step runs as root on one member and
-#: converges when repeated. None hands a secret to ``pbm``: the agents step reads
-#: with ``mongosh``, not the ``pbm`` CLI.
+#: converges when repeated. Only the configure step runs ``pbm``, each of which
+#: reads the agent's connection string from its own environment alone. The
+#: shared-directory check's steps need root to read pbm-agent's unit and drop to its
+#: ids, and read no secret.
 STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
     BackupStepKind.PBM_INSTALL_MEMBER: StepContract(
         privilege=StepPrivilege.ROOT,
@@ -86,16 +96,46 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
         target_kind=StepTargetKind.MEMBER,
         idempotent=True,
     ),
+    BackupStepKind.PBM_CONFIG_APPLY: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+        pbm_cli_secret_exception=True,
+    ),
+    BackupStepKind.PBM_FS_CHECK_WRITE: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
+    BackupStepKind.PBM_FS_CHECK_READ: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
+    BackupStepKind.PBM_FS_CHECK_CLEANUP: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
 }
 
 #: How long each step's script may run before it is killed, in seconds: the
 #: install and uninstall run the package manager, the agents step one ``mongosh``
-#: query.
+#: query and the configure step one ``pbm config``, one ``mongosh`` query and at
+#: most one more ``pbm config``. A check reader looks for the marker for at least 64
+#: seconds; the check's writer and clean-up touch one file each.
 STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_INSTALL_MEMBER: 900,
     BackupStepKind.PBM_UNINSTALL_MEMBER: 600,
     BackupStepKind.PBM_AGENTS: 120,
+    BackupStepKind.PBM_CONFIG_APPLY: 120,
+    BackupStepKind.PBM_FS_CHECK_WRITE: 60,
+    BackupStepKind.PBM_FS_CHECK_READ: 120,
+    BackupStepKind.PBM_FS_CHECK_CLEANUP: 60,
 }
+#: How long a check's clean-up may run when it also proves other members' directories,
+#: which it may have to wait for as a read waits for the marker.
+FS_CHECK_PROOF_TIMEOUT_S = 120
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,8 +144,9 @@ class StepPlan:
 
     :param request: The step's contract, argv and non-secret parameters.
     :param timeout_s: How long the step's script may run.
-    :param secret: The connection string the install step's script reads, or
-        ``None`` for a step that reads no secret from the request.
+    :param secret: What the step's script reads from the runner: the install step's
+        connection string, the configure step's document, or ``None`` for a step
+        that reads no secret from the request.
     """
 
     request: HostStepRequest
@@ -125,6 +166,7 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
         "os": body.params.os.value,
     }
     secret: SecretStr | None = None
+    timeout_s = STEP_TIMEOUTS_S[body.step_kind]
     match body:
         case PbmInstallStepWrite():
             script = build_install_script(
@@ -139,6 +181,30 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
             script = build_uninstall_script(nonce=nonce, os_=body.params.os)
         case PbmAgentsStepWrite():
             script = build_agents_script(nonce=nonce)
+        case PbmConfigApplyStepWrite():
+            script = build_config_apply_script(nonce=nonce)
+            params["config_version"] = body.params.config_version
+            secret = body.secret
+        case PbmFsCheckStepWrite():
+            if body.params.peers:
+                timeout_s = FS_CHECK_PROOF_TIMEOUT_S
+            script = build_fs_check_script(
+                nonce=nonce,
+                step_kind=body.step_kind,
+                storage_path=body.params.storage_path,
+                check_id=body.params.check_id,
+                token=body.params.token,
+                member_no=body.params.member_no,
+                peers=body.params.peers,
+                timeout_s=timeout_s,
+            )
+            params |= {
+                "storage_path": body.params.storage_path,
+                "check_id": body.params.check_id,
+                "token": body.params.token,
+                "member_no": body.params.member_no,
+                "peers": ",".join(map(str, body.params.peers)),
+            }
         case _:
             assert_never(body)
     return StepPlan(
@@ -147,6 +213,6 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
             argv=["bash", "-c", script],
             params=params,
         ),
-        timeout_s=STEP_TIMEOUTS_S[body.step_kind],
+        timeout_s=timeout_s,
         secret=secret,
     )

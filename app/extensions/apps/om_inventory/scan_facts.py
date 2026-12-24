@@ -43,6 +43,7 @@ from app.extensions.apps.shared.om.pbm import (
     PbmError,
     PbmErrorKind,
     read_pbm_json,
+    storage_not_initialized,
 )
 
 __all__ = [
@@ -235,10 +236,13 @@ def pbm_cluster_facts(
     """Return a cluster's ``pbm.cluster.*`` facts and classes from the reader's record.
 
     Every attempt records ``attempted_at``, ``reader``, ``state`` and ``reason``; a
-    successful read adds the storage, agents, running operation, PITR, backups and the
-    reduced config. The storage location and the reduced config name internal
-    infrastructure and are admin-only; every other fact is public, and no credential
-    reaches this layer.
+    successful read adds the storage, agents, running operation, PITR, backups, the
+    reduced config and ``storage_not_initialized``, whether PBM's newest resync failed to
+    write its init file to the storage, which no agent reports as an error. That flag is
+    ``None`` when the resync log was not read, never ``False``, so an unread log does not
+    pass for an initialized storage. The storage location and the reduced config name
+    internal infrastructure and are admin-only; every other fact is public, and no
+    credential reaches this layer.
 
     :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
     :param attempted_at: When the read was attempted, recorded on every attempt.
@@ -289,6 +293,9 @@ def pbm_cluster_facts(
             "pbm.cluster.backup_count": status.backup_count,
             "pbm.cluster.backups_truncated": bool(backups.get("truncated")),
             "pbm.cluster.config": config,
+            "pbm.cluster.storage_not_initialized": storage_not_initialized(
+                pbm_cluster.get("resync_log")
+            ),
         }
     )
     classes = dict.fromkeys(facts, FactClass.PUBLIC)

@@ -116,7 +116,12 @@ class TestRequestScan:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "profile", [ScanProfile.PBM_INSTALL_CHECK, ScanProfile.PBM_UNINSTALL_CHECK]
+        "profile",
+        [
+            ScanProfile.PBM_INSTALL_CHECK,
+            ScanProfile.PBM_UNINSTALL_CHECK,
+            ScanProfile.PBM_CONFIGURE_CHECK,
+        ],
     )
     async def test_queues_a_pbm_check_by_its_dotted_name(
         self, api: AsyncClient, session: AsyncSession, profile: ScanProfile

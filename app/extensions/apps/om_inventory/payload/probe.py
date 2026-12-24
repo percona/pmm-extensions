@@ -70,6 +70,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess  # nosec B404 - the payload's whole job is asking the host
 import sys
 import time
@@ -139,6 +140,16 @@ PBM_AGENT_OBJECT = "/org/freedesktop/systemd1/unit/pbm_2dagent_2eservice"
 PBM_CREDENTIALS_DIR = "/run/credentials/pbm-agent.service/"
 #: The environment variable PBM reads the connection string from.
 PBM_URI_ENV = "PBM_MONGODB_URI"
+#: The environment file an admin may keep PBM's storage keys in, which PMM's pbm-agent
+#: drop-in loads when it exists. Only its status is read, never its contents.
+PBM_STORAGE_KEY_FILE = "/etc/pbm-agent/storage.env"
+#: The states the storage key file is reported in: absent when ``/etc/pbm-agent`` is
+#: missing, or when it is a directory root owns that no group or other user can write
+#: and holds no file; ok when that directory holds a regular file root owns with no group
+#: or other permission bit; too_open for anything else.
+PBM_KEY_FILE_ABSENT = "absent"
+PBM_KEY_FILE_OK = "ok"
+PBM_KEY_FILE_TOO_OPEN = "too_open"
 #: Bound on captured PBM output. A cluster status with many backups is far larger than the
 #: line or two the other probes emit, so it has its own cap (256 KiB) rather than
 #: MAX_COMMAND_OUTPUT.
@@ -150,6 +161,14 @@ PBM_BUDGET_SEC = 60
 #: The status sections read one per call, because ``pbm status`` stops at the first section
 #: that fails and the ``pitr`` section reads the config.
 PBM_STATUS_SECTIONS = ("cluster", "running", "pitr", "backups")
+#: The ``pbm logs`` read of the storage resyncs at info level and above. A resync logs its
+#: outcome last, so the newest 100 entries hold the newest resync's outcome once it has one.
+PBM_RESYNC_LOG_ARGS = ("logs", "-e", "resync", "-s", "I", "-t", "100", "-o", "json")
+#: The ``pbm logs`` messages a scan keeps, each when a message is the text or starts with
+#: it and ``:``. Every other message is dropped on the host, since PBM's error text can
+#: quote the storage endpoint and bucket; the server's parser
+#: (``app.extensions.apps.shared.om.pbm.parse.storage_not_initialized``) reads these.
+PBM_LOG_MESSAGES = ("succeed", "resync: init storage")
 #: Non-secret ``pbm config`` field paths kept per storage type, dotted under
 #: ``storage.<type>``. Everything not listed is dropped, so a field PBM adds later is
 #: omitted until it is added here rather than shipped unreviewed.
@@ -1581,6 +1600,43 @@ def _connection_file_facts(path, pid):
     return owner, oct(info.st_mode & 0o777)[2:]
 
 
+def _storage_key_file_state():
+    """Return whether the storage key file is absent, safe from all but root, or too open.
+
+    Reads the status of the file's directory and then of the file only, never the file's
+    contents, which can hold storage keys. Neither is followed through a symbolic link,
+    so a link reads as too open, and a directory others can write is too open even with
+    no file in it, as anyone who can write it can place one.
+
+    :return: :data:`PBM_KEY_FILE_ABSENT` when ``/etc/pbm-agent`` is missing, or when it
+        is a directory root owns that no group or other user can write and holds no
+        file; :data:`PBM_KEY_FILE_OK` when that directory holds a regular file root owns
+        with no group or other permission bit; :data:`PBM_KEY_FILE_TOO_OPEN` for anything
+        else; ``None`` when a status cannot be read.
+    """
+    try:
+        directory = os.lstat(os.path.dirname(PBM_STORAGE_KEY_FILE))
+    except FileNotFoundError:
+        return PBM_KEY_FILE_ABSENT
+    except OSError:
+        return None
+    if not (
+        stat.S_ISDIR(directory.st_mode)
+        and directory.st_uid == 0
+        and not directory.st_mode & 0o022
+    ):
+        return PBM_KEY_FILE_TOO_OPEN
+    try:
+        info = os.lstat(PBM_STORAGE_KEY_FILE)
+    except FileNotFoundError:
+        return PBM_KEY_FILE_ABSENT
+    except OSError:
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077:
+        return PBM_KEY_FILE_OK
+    return PBM_KEY_FILE_TOO_OPEN
+
+
 def _resolve_pbm_connection(unit):
     """Resolve the connection string the running PBM agent uses, without recording it.
 
@@ -1727,10 +1783,10 @@ def _unit_credential_names(prop):
 def collect_pbm_host_facts():
     """Return the host's PBM facts and the agent's connection string.
 
-    Credential-free in the record: the package and CLI versions, the unit state, and the
-    connection source as a form, path, owner and mode -- never the string's value. The
-    resolved string is returned separately for the cluster read (E2c) and is kept out of
-    the record, logs and arguments.
+    Credential-free in the record: the package and CLI versions, the unit state, the
+    connection source as a form, path, owner and mode, never the string's value, and the
+    state of the storage key file, never its contents. The resolved string is returned
+    separately for the cluster read and is kept out of the record, logs and arguments.
 
     :return: A ``(facts, uri)`` pair. ``facts`` is the ``pbm_host`` record; ``uri`` is the
         resolved connection string, or ``None`` when none was resolved.
@@ -1753,6 +1809,7 @@ def collect_pbm_host_facts():
         else None,
         "unit_dropins": unit.get("DropInPaths") or None,
         "env_file_sets_uri": _env_file_sets_uri(env_files),
+        "storage_key_file": _storage_key_file_state(),
     }
     facts.update(connection)
     return facts, uri
@@ -1914,18 +1971,81 @@ def reduce_pbm_config(config):
     return reduced
 
 
+def _kept_log_message(message):
+    """Return the kept text a ``pbm logs`` message is or starts with, or ``None``.
+
+    :param message: An entry's ``msg``.
+    :return: The :data:`PBM_LOG_MESSAGES` text the message equals or starts with followed
+        by ``:``, or ``None`` for any other message.
+    """
+    if isinstance(message, str):
+        for kept in PBM_LOG_MESSAGES:
+            if message == kept or message.startswith(kept + ":"):
+                return kept
+    return None
+
+
+def reduce_pbm_log(entries):
+    """Reduce ``pbm logs -o json`` entries to the fields a scan keeps.
+
+    Each entry keeps its timestamp, event and operation ID. Its message is cut to the
+    :data:`PBM_LOG_MESSAGES` text it is or starts with, and is ``None`` otherwise, so no
+    error text PBM logged leaves the host.
+
+    :param entries: The parsed ``pbm logs -o json`` document.
+    :return: The reduced entries in PBM's order, or ``None`` when the input is not a list.
+    """
+    if not isinstance(entries, list):
+        return None
+    reduced: list[dict[str, Any]] = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            reduced.append(
+                {
+                    "ts": entry.get("ts"),
+                    "e": entry.get("e"),
+                    "opid": entry.get("opid"),
+                    "msg": _kept_log_message(entry.get("msg")),
+                }
+            )
+    return reduced
+
+
+def _read_pbm_reduced(args, uri, deadline, reducer):
+    """Run one ``pbm`` call through :func:`run_pbm` and reduce its JSON output on the host.
+
+    :param args: The ``pbm`` arguments after the program name, ending in ``-o json``.
+    :param uri: The connection string, held only for the length of the call.
+    :param deadline: The monotonic time by which all PBM calls on this host must finish.
+    :param reducer: The function that keeps only the non-secret part of the document.
+    :return: The call's redacted result and the reduced document, the latter ``None``
+        when the call failed or its output was not JSON.
+    """
+    read = run_pbm(args, uri, deadline)
+    if read["exit"] == 0 and read["stdout"]:
+        try:
+            return read, reducer(json.loads(read["stdout"]))
+        except ValueError:
+            pass
+    return read, None
+
+
 def collect_pbm_cluster(uri):
     """Return the cluster's PBM state, read with the connection string in the environment.
 
-    Reads the status one section per call and the config, within a time budget, and
-    reduces the config on the host. The record carries no connection string: every stream
-    is redacted before it returns.
+    Reads the resync log, then the status one section per call and the config, within a
+    time budget, and reduces the log and the config on the host. The log goes first so
+    the status calls cannot spend the budget it needs. The record carries no connection
+    string: every stream is redacted before it returns.
 
     :param uri: The resolved connection string for this cluster's reader.
-    :return: A ``pbm_cluster`` mapping of the CLI version, each section's result and the
-        reduced config.
+    :return: A ``pbm_cluster`` mapping of the CLI version, each section's result, the
+        reduced config and the reduced resync log, ``None`` when it did not read.
     """
     deadline = time.monotonic() + PBM_BUDGET_SEC
+    _, resync_log = _read_pbm_reduced(
+        list(PBM_RESYNC_LOG_ARGS), uri, deadline, reduce_pbm_log
+    )
     # A loop, not a comprehension: the minifier hoists literals and reuses their names as
     # comprehension iteration variables, which collides on some builds (see
     # :func:`find_unregistered`).
@@ -1934,18 +2054,15 @@ def collect_pbm_cluster(uri):
         sections[section] = run_pbm(
             ["status", "-o", "json", "--sections=" + section], uri, deadline
         )
-    config_read = run_pbm(["config", "-o", "json"], uri, deadline)
-    reduced = None
-    if config_read["exit"] == 0 and config_read["stdout"]:
-        try:
-            reduced = reduce_pbm_config(json.loads(config_read["stdout"]))
-        except ValueError:
-            reduced = None
+    config_read, reduced = _read_pbm_reduced(
+        ["config", "-o", "json"], uri, deadline, reduce_pbm_config
+    )
     return {
         "cli_version": _pbm_cli_version(),
         "sections": sections,
         "config": reduced,
         "config_error": None if reduced is not None else config_read["stderr"] or "bad_output",
+        "resync_log": resync_log,
     }
 
 

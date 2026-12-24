@@ -148,8 +148,11 @@ class StepContract(BaseModel):
     :param cancellable: Whether a long-running step can be cancelled; a step may
         declare it cannot (PBM cannot cancel a restore).
     :param pbm_cli_secret_exception: Whether the step uses the one narrow exception
-        that lets a secret reach a single ``pbm`` process's argv or environment,
-        because that CLI reads its URI only from there. The secret still appears in
+        that lets a secret reach a ``pbm`` process: the environment of each ``pbm``
+        command, set inside the root script for that command alone, and never its
+        argv, as that CLI reads its URI only from one or the other. Besides those
+        ``pbm`` processes the secret reaches at most one ``mongosh`` running a fixed
+        query, in an environment variable set for that process alone, and appears in
         no other sink.
     """
 

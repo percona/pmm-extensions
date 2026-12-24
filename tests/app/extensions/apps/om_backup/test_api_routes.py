@@ -80,9 +80,19 @@ from tests.app.extensions.apps.conftest import api_client, fake_tasks_api
 from tests.app.extensions.apps.om_backup.conftest import (
     AGENTS_ONE_STOPPED,
     BASE,
+    CHECK_ID,
+    CHECK_TOKEN,
+    CONFIG_DOCUMENT,
+    CONFIG_VERSION,
+    configure_body,
+    fs_check_body,
+    FS_CHECK_STEPS,
     install_body,
+    KEY_ID,
     PASSWORD,
     plain_body,
+    SECRET_KEY,
+    STORAGE_PATH,
 )
 from tests.app.factories import CasdoorUserFactory
 
@@ -199,6 +209,90 @@ class TestDispatch:
             runner.call_args.kwargs["timeout_s"]
             == STEP_TIMEOUTS_S[BackupStepKind.PBM_INSTALL_MEMBER]
         )
+
+    def test_an_apply_is_submitted_with_the_document_off_the_record(
+        self, admin_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Hand the document to the runner alone: the request carries its version."""
+        runner = MagicMock()
+        with patch(_DISPATCH, accepted()) as dispatched, patch(_RUNNER, runner):
+            response = _client(admin_user, session, fake_tasks_api()).post(
+                f"{BASE}/host-steps", json=configure_body()
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.json() == {"submission_id": _SUBMISSION, "refusal": None}
+        assert dispatched.await_args is not None
+        host_request = dispatched.await_args.args[2]
+        assert host_request.secret_id is None
+        assert host_request.params == {
+            "step_kind": "pbm_config_apply",
+            "os": "ubuntu",
+            "config_version": CONFIG_VERSION,
+        }
+        recorded = repr(host_request) + repr(dispatched.await_args.kwargs)
+        leaks = (KEY_ID, SECRET_KEY, CONFIG_DOCUMENT)
+        assert not any(leak in recorded for leak in leaks)
+        assert not any(leak in response.text for leak in leaks)
+        secret = runner.call_args.kwargs["secret"]
+        assert secret.get_secret_value() == CONFIG_DOCUMENT
+        assert (
+            runner.call_args.kwargs["timeout_s"]
+            == STEP_TIMEOUTS_S[BackupStepKind.PBM_CONFIG_APPLY]
+        )
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_check_step_is_submitted_with_no_secret(
+        self, admin_user: CasdoorUser, session: AsyncSession, step_kind: BackupStepKind
+    ) -> None:
+        """Submit a check step with its fields as parameters and nothing for the runner."""
+        runner = MagicMock()
+        with patch(_DISPATCH, accepted()) as dispatched, patch(_RUNNER, runner):
+            response = _client(admin_user, session, fake_tasks_api()).post(
+                f"{BASE}/host-steps", json=fs_check_body(step_kind)
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert dispatched.await_args is not None
+        host_request = dispatched.await_args.args[2]
+        assert host_request.secret_id is None
+        assert host_request.params == {
+            "step_kind": step_kind.value,
+            "os": "ubuntu",
+            "storage_path": STORAGE_PATH,
+            "check_id": CHECK_ID,
+            "token": CHECK_TOKEN,
+            "member_no": int(step_kind is BackupStepKind.PBM_FS_CHECK_READ),
+            "peers": "",
+        }
+        assert runner.call_args.kwargs["secret"] is None
+        assert runner.call_args.kwargs["timeout_s"] == STEP_TIMEOUTS_S[step_kind]
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"secret": CONFIG_DOCUMENT.replace(SECRET_KEY, "***")},
+            {"secret": f"storage: {{s3: {{secret-access-key: {SECRET_KEY}}}}}"},
+            {"secret": CONFIG_DOCUMENT.replace('"pitr"', '"profiles"')},
+            {"kind": "pbm.install"},
+            {"params": {"os": "ubuntu", "config_version": "v1:unknown"}},
+        ],
+        ids=["masked", "not-json", "unknown-section", "wrong-kind", "bad-version"],
+    )
+    def test_a_refused_apply_echoes_no_document(
+        self, admin_user: CasdoorUser, session: AsyncSession, change: dict[str, Any]
+    ) -> None:
+        """Refuse a bad configure body with a 422 carrying none of the document."""
+        with patch(_DISPATCH, accepted()) as dispatched:
+            response = _client(admin_user, session, fake_tasks_api()).post(
+                f"{BASE}/host-steps", json=configure_body(**change)
+            )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+        assert not any(leak in response.text for leak in (KEY_ID, SECRET_KEY))
+        assert response.json()["detail"], "the refusal names its errors"
+        assert all("input" not in error for error in response.json()["detail"])
+        dispatched.assert_not_awaited()
 
     @pytest.mark.parametrize(
         "step_kind", [BackupStepKind.PBM_UNINSTALL_MEMBER, BackupStepKind.PBM_AGENTS]
@@ -489,6 +583,44 @@ class TestObserve:
         assert body["status"] == HostStepStatus.BLOCKED.value
         assert body["reason"] == HostStepReason.DOWNGRADE.value
         assert body["detail"] == "a newer PBM is installed; refusing to downgrade it"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("printed", "status_value", "reason"),
+        [
+            ("applied", HostStepStatus.OK.value, None),
+            ("pbm_busy", HostStepStatus.FAILED.value, HostStepReason.PBM_BUSY.value),
+            (
+                "masked_value",
+                HostStepStatus.FAILED.value,
+                HostStepReason.MASKED_VALUE.value,
+            ),
+        ],
+        ids=["applied", "busy", "masked"],
+    )
+    async def test_a_finished_apply_reads_by_its_report(
+        self,
+        admin_user: CasdoorUser,
+        session: AsyncSession,
+        printed: str,
+        status_value: str,
+        reason: str | None,
+    ) -> None:
+        """Report an apply as its script reported it, with no result payload."""
+        await self.recorded(session, BackupStepKind.PBM_CONFIG_APPLY)
+
+        body, cleanup = self.observe(
+            admin_user,
+            session,
+            observing(TaskHistoryStatusEnum.SUCCESS.value),
+            f"Error: {SECRET_KEY}\n{REPORT_PREFIX}:beef:{printed}\n",
+        )
+
+        assert body["status"] == status_value
+        assert body["reason"] == reason
+        assert body["result"] is None
+        assert SECRET_KEY not in str(body)
+        cleanup.assert_awaited_once_with(_SUBMISSION)
 
     @pytest.mark.asyncio
     async def test_a_step_that_reported_nothing_failed(

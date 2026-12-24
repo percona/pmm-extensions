@@ -4152,7 +4152,7 @@
         "type": "string"
       },
       "om_backup__HostStepObservation": {
-        "description": "Report one submitted host step's current status.\n\n:param status: The step's observed status.\n:param detail: A fixed account of a terminal status that is not ``ok``, or\n    ``None``. Never text from the member.\n:param reason: Why a ``failed`` or ``blocked`` step ended without its effect;\n    otherwise ``None``.\n:param task_history_id: The Tasks history id backing the step, or ``None``.\n:param result: For a finished ``pbm_agents`` step, the agents it read; for a\n    finished ``pbm_install_member`` step, where it stored the connection string;\n    otherwise ``None``.",
+        "description": "Report one submitted host step's current status.\n\n:param status: The step's observed status.\n:param detail: A fixed account of a terminal status that is not ``ok``, or\n    ``None``. Never text from the member.\n:param reason: Why a ``failed`` or ``blocked`` step ended without its effect;\n    otherwise ``None``.\n:param task_history_id: The Tasks history id backing the step, or ``None``.\n:param result: For a finished ``pbm_agents`` step, the agents it read; for a\n    finished ``pbm_install_member`` step, where it stored the connection string;\n    for a clean-up that ended with ``storage_owner_mismatch``, the members it\n    names; otherwise ``None``.",
         "properties": {
           "detail": {
             "anyOf": [
@@ -4184,6 +4184,9 @@
                 "$ref": "#/components/schemas/om_backup__PbmInstallResult"
               },
               {
+                "$ref": "#/components/schemas/om_backup__PbmFsCheckResult"
+              },
+              {
                 "type": "null"
               }
             ],
@@ -4213,7 +4216,7 @@
         "type": "object"
       },
       "om_backup__HostStepReason": {
-        "description": "Name why a host step ended without its effect.\n\nPMM maps each value to its own text, so no text from the member reaches it. Every\nvalue but ``no_outcome`` and ``invalid_result`` is also the report the step's\nscript ended with.\n\n:cvar NO_OUTCOME: The script stopped before it reported an outcome.\n:cvar INVALID_RESULT: The script's result did not validate.",
+        "description": "Name why a host step ended without its effect.\n\nPMM maps each value to its own text, so no text from the member reaches it. Every\nvalue but ``no_outcome`` and ``invalid_result`` is also the report the step's\nscript ended with.\n\n:cvar AGENT_NOT_RUNNING: pbm-agent is not running as its unit sets: the unit is\n    not active, its main process is not ``/usr/bin/pbm-agent`` or could not be\n    read, or that process runs with other user or group ids or another umask than\n    the unit sets, or as root without the capabilities that pass file modes.\n    Restarting pbm-agent may fix it.\n:cvar AGENT_CONTEXT_UNSUPPORTED: The shared-directory check cannot reproduce\n    pbm-agent's context: the unit's properties, umask, user or groups could not be\n    read or resolved; the unit sets a dynamic user, its own user namespace, a root\n    directory or image, ambient capabilities, or, for root, fewer capabilities or\n    secure bits; the storage path leads through a link that cannot be read or\n    through more than 40 links; or pbm-agent's service sees another directory, or\n    none, at the storage path.\n:cvar STORAGE_DIR_MISSING: pbm-agent's user does not find the storage directory.\n:cvar STORAGE_DIR_NOT_WRITABLE: pbm-agent's user cannot create and remove a file\n    in the storage directory.\n:cvar STORAGE_MARKER_EXISTS: Something already holds a name the check creates.\n:cvar STORAGE_NOT_SHARED: What another member created never appeared.\n:cvar STORAGE_NOT_READABLE: The marker appeared and pbm-agent's user cannot read\n    it.\n:cvar STORAGE_OWNER_MISMATCH: pbm-agent's user cannot write in a directory another\n    member's pbm-agent created with the mode PBM gives its own.\n:cvar STORAGE_CHECK_TIMED_OUT: The check did not end within its limit, as when the\n    storage directory does not answer.\n:cvar STORAGE_CHECK_FAILED: The check did not run as pbm-agent's user, or the\n    unit's main process changed during the step.\n:cvar NO_OUTCOME: The script stopped before it reported an outcome.\n:cvar INVALID_RESULT: The script's result did not validate.",
         "enum": [
           "version_unavailable",
           "downgrade",
@@ -4223,6 +4226,21 @@
           "no_mongosh",
           "agents_unread",
           "no_credentials",
+          "pbm_busy",
+          "config_refused",
+          "masked_value",
+          "resync_unknown",
+          "resync_refused",
+          "agent_not_running",
+          "agent_context_unsupported",
+          "storage_dir_missing",
+          "storage_dir_not_writable",
+          "storage_marker_exists",
+          "storage_not_shared",
+          "storage_not_readable",
+          "storage_owner_mismatch",
+          "storage_check_timed_out",
+          "storage_check_failed",
           "no_outcome",
           "invalid_result"
         ],
@@ -4361,6 +4379,230 @@
         "title": "PbmAgentsStepWrite",
         "type": "object"
       },
+      "om_backup__PbmConfigApplyParams": {
+        "description": "Carry what a configure step needs beyond the member's OS.\n\n:param config_version: The version of the configuration the step applies, as\n    pmm-managed computed it from the document's non-secret content and the ids of\n    the keys it references: ``v1:`` and a SHA-256 in lower-case hex. A repeated\n    dispatch must carry the same.",
+        "properties": {
+          "config_version": {
+            "pattern": "^v1:[0-9a-f]{64}$",
+            "title": "Config Version",
+            "type": "string"
+          },
+          "os": {
+            "$ref": "#/components/schemas/shared__OperatingSystem"
+          }
+        },
+        "required": [
+          "os",
+          "config_version"
+        ],
+        "title": "PbmConfigApplyParams",
+        "type": "object"
+      },
+      "om_backup__PbmConfigApplyStepWrite": {
+        "description": "Request one ``pbm_config_apply`` step.\n\n:param step_kind: ``pbm_config_apply``.\n:param params: The member's OS and the configuration's version.\n:param secret: The whole configuration PBM is to hold, as JSON: a ``storage``\n    section naming its ``type``, optionally ``pitr`` and ``backup``, with any\n    storage keys PMM holds filled in. Never echoed, logged or stored, and refused\n    when it holds a value ``pbm config`` prints masked.",
+        "properties": {
+          "catalogue_version": {
+            "title": "Catalogue Version",
+            "type": "integer"
+          },
+          "epoch": {
+            "title": "Epoch",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/om_backup__PbmOperationKind"
+          },
+          "measured": {
+            "$ref": "#/components/schemas/shared__AgentElevation"
+          },
+          "node_id": {
+            "minLength": 1,
+            "title": "Node Id",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/components/schemas/om_backup__PbmConfigApplyParams"
+          },
+          "run_id": {
+            "format": "uuid",
+            "title": "Run Id",
+            "type": "string"
+          },
+          "secret": {
+            "format": "password",
+            "maxLength": 16384,
+            "minLength": 2,
+            "title": "Secret",
+            "type": "string",
+            "writeOnly": true
+          },
+          "step_kind": {
+            "const": "pbm_config_apply",
+            "title": "Step Kind",
+            "type": "string"
+          },
+          "target": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "kind",
+          "catalogue_version",
+          "idempotency_key",
+          "epoch",
+          "node_id",
+          "target",
+          "measured",
+          "step_kind",
+          "params",
+          "secret"
+        ],
+        "title": "PbmConfigApplyStepWrite",
+        "type": "object"
+      },
+      "om_backup__PbmFsCheckParams": {
+        "description": "Carry what a shared-directory check step needs beyond the member's OS.\n\n:param storage_path: The directory the backup settings name for the filesystem\n    storage, not the subdirectory under it that PBM's configuration names:\n    absolute, without NUL, CR or LF, and without a ``.`` or ``..`` part, which a\n    path joined as text does not resolve as the kernel does.\n:param check_id: The check attempt's id, fresh for every attempt, which names\n    its files.\n:param token: The check attempt's random content of the marker; not a secret.\n:param member_no: The member's number in the attempt, its own: ``0`` for the member\n    that writes the marker, 1 to 49 for every other one.\n:param peers: For the clean-up on the member that wrote the marker, the numbers of\n    the members whose read passed: the step proves it can write in the directory\n    each of them created. Empty for every other step, and for a clean-up that only\n    removes.",
+        "properties": {
+          "check_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Check Id",
+            "type": "string"
+          },
+          "member_no": {
+            "maximum": 49.0,
+            "minimum": 0.0,
+            "title": "Member No",
+            "type": "integer"
+          },
+          "os": {
+            "$ref": "#/components/schemas/shared__OperatingSystem"
+          },
+          "peers": {
+            "default": [],
+            "items": {
+              "maximum": 49.0,
+              "minimum": 1.0,
+              "type": "integer"
+            },
+            "title": "Peers",
+            "type": "array"
+          },
+          "storage_path": {
+            "maxLength": 4095,
+            "pattern": "^(?:/(?:[^/\\x00\\r\\n]*[^/.\\x00\\r\\n][^/\\x00\\r\\n]*|\\.{3,})?)+$",
+            "title": "Storage Path",
+            "type": "string"
+          },
+          "token": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "os",
+          "storage_path",
+          "check_id",
+          "token",
+          "member_no"
+        ],
+        "title": "PbmFsCheckParams",
+        "type": "object"
+      },
+      "om_backup__PbmFsCheckResult": {
+        "description": "Name the members whose directory a check's clean-up could not write in.\n\n:param members: The members' numbers in the attempt, as the request gave them.",
+        "properties": {
+          "members": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Members",
+            "type": "array"
+          }
+        },
+        "required": [
+          "members"
+        ],
+        "title": "PbmFsCheckResult",
+        "type": "object"
+      },
+      "om_backup__PbmFsCheckStepWrite": {
+        "description": "Request one step of the shared-directory check; it carries no secret.\n\n:param step_kind: ``pbm_fs_check_write``, ``pbm_fs_check_read`` or\n    ``pbm_fs_check_cleanup``.\n:param params: The member's OS, the storage's directory, the attempt's id and token\n    and the members' numbers.\n:param secret: Always ``None``: the step reads no secret.",
+        "properties": {
+          "catalogue_version": {
+            "title": "Catalogue Version",
+            "type": "integer"
+          },
+          "epoch": {
+            "title": "Epoch",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/om_backup__PbmOperationKind"
+          },
+          "measured": {
+            "$ref": "#/components/schemas/shared__AgentElevation"
+          },
+          "node_id": {
+            "minLength": 1,
+            "title": "Node Id",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/components/schemas/om_backup__PbmFsCheckParams"
+          },
+          "run_id": {
+            "format": "uuid",
+            "title": "Run Id",
+            "type": "string"
+          },
+          "secret": {
+            "title": "Secret",
+            "type": "null"
+          },
+          "step_kind": {
+            "enum": [
+              "pbm_fs_check_write",
+              "pbm_fs_check_read",
+              "pbm_fs_check_cleanup"
+            ],
+            "title": "Step Kind",
+            "type": "string"
+          },
+          "target": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "kind",
+          "catalogue_version",
+          "idempotency_key",
+          "epoch",
+          "node_id",
+          "target",
+          "measured",
+          "step_kind",
+          "params"
+        ],
+        "title": "PbmFsCheckStepWrite",
+        "type": "object"
+      },
       "om_backup__PbmInstallParams": {
         "description": "Carry what an install step needs beyond the member's OS.\n\n:param pbm_version: The PBM release to install, such as ``2.17.0``: 2.17.0 or\n    later.\n:param mongod_port: The port the member's mongod listens on; the agent connects\n    to it on ``localhost``.",
         "properties": {
@@ -4478,7 +4720,8 @@
         "description": "Name the pmm-managed operation kinds that dispatch PBM host steps.\n\nThe value is the kind's name in pmm-managed, pinned on the shared run the first\ntime a step of the run is dispatched.",
         "enum": [
           "pbm.install",
-          "pbm.uninstall"
+          "pbm.uninstall",
+          "pbm.configure"
         ],
         "title": "PbmOperationKind",
         "type": "string"
@@ -4689,6 +4932,10 @@
                 "discriminator": {
                   "mapping": {
                     "pbm_agents": "#/components/schemas/om_backup__PbmAgentsStepWrite",
+                    "pbm_config_apply": "#/components/schemas/om_backup__PbmConfigApplyStepWrite",
+                    "pbm_fs_check_cleanup": "#/components/schemas/om_backup__PbmFsCheckStepWrite",
+                    "pbm_fs_check_read": "#/components/schemas/om_backup__PbmFsCheckStepWrite",
+                    "pbm_fs_check_write": "#/components/schemas/om_backup__PbmFsCheckStepWrite",
                     "pbm_install_member": "#/components/schemas/om_backup__PbmInstallStepWrite",
                     "pbm_uninstall_member": "#/components/schemas/om_backup__PbmUninstallStepWrite"
                   },
@@ -4703,6 +4950,12 @@
                   },
                   {
                     "$ref": "#/components/schemas/om_backup__PbmAgentsStepWrite"
+                  },
+                  {
+                    "$ref": "#/components/schemas/om_backup__PbmConfigApplyStepWrite"
+                  },
+                  {
+                    "$ref": "#/components/schemas/om_backup__PbmFsCheckStepWrite"
                   }
                 ],
                 "title": "Body"
@@ -4741,7 +4994,7 @@
     },
     "/api/apps/om_backup/host-steps/{submission_id}": {
       "get": {
-        "description": "Read one dispatched PBM host step's status and, once it ended, its outcome.\n\nA finished step's outcome is what its script reported on stdout; a script that\nreported none failed before it could. A step that ended without its effect\ncarries fixed text and a reason, never what the member or the runner printed,\nwhich stays in the task log. Once the step is terminal, or its history vanished,\nthe step's script is removed. Only an admin or PMM Extensions' service principal\nmay read it: the answer describes a root step on a database host.\n\n:param submission_id: The submission to observe, the Tasks history id the\n    dispatch returned.\n:param session: The database session the step's row is read through.\n:param request: The current request.\n:param tasks_client: The Tasks API client, authenticated here with PMM\n    Extensions' internal token rather than the caller's.\n:raises HTTPNotFoundException: When this app dispatched no step with the\n    submission.\n:raises HTTPBadGatewayException: When the step's task history is not a JSON\n    object, or has no status or a malformed failure reason.\n:raises HTTPException: Propagated from the Tasks API when it answers a history\n    or log read with an error status other than a vanished history.\n:raises aiohttp.ClientError: When the Tasks API cannot be reached.\n:raises TimeoutError: When the Tasks API does not answer in time.\n:raises ValueError: When the Tasks API answers with a body that is not JSON.\n:return: The step's status, a fixed detail and the reason it ended without its\n    effect, its task history id and, for a finished install or agents step, its\n    summary.",
+        "description": "Read one dispatched PBM host step's status and, once it ended, its outcome.\n\nA finished step's outcome is what its script reported on stdout; a script that\nreported none failed before it could. A step that ended without its effect\ncarries fixed text and a reason, never what the member or the runner printed,\nwhich stays in the task log. Once the step is terminal, or its history vanished,\nthe step's script is removed. Only an admin or PMM Extensions' service principal\nmay read it: the answer describes a root step on a database host.\n\n:param submission_id: The submission to observe, the Tasks history id the\n    dispatch returned.\n:param session: The database session the step's row is read through.\n:param request: The current request.\n:param tasks_client: The Tasks API client, authenticated here with PMM\n    Extensions' internal token rather than the caller's.\n:raises HTTPNotFoundException: When this app dispatched no step with the\n    submission.\n:raises HTTPBadGatewayException: When the step's task history is not a JSON\n    object, or has no status or a malformed failure reason.\n:raises HTTPException: Propagated from the Tasks API when it answers a history\n    or log read with an error status other than a vanished history.\n:raises aiohttp.ClientError: When the Tasks API cannot be reached.\n:raises TimeoutError: When the Tasks API does not answer in time.\n:raises ValueError: When the Tasks API answers with a body that is not JSON.\n:return: The step's status, a fixed detail and the reason it ended without its\n    effect, its task history id and, for a finished install or agents step, its\n    summary, or the members a check's clean-up names.",
         "operationId": "om_backup_observe_backup_host_step_api_apps_om_backup_host_steps__submission_id__get",
         "parameters": [
           {

@@ -27,7 +27,8 @@ rather than the caller's.
 
 Request validation errors are reported without the values that failed
 (:class:`~app.extensions.apps.shared.om.secret_route.SecretBodyRoute`), since an
-install body carries a password.
+install body carries a password and a configure body a configuration that may hold
+storage keys.
 """
 
 import secrets
@@ -237,7 +238,7 @@ async def observe_backup_host_step(
     :raises ValueError: When the Tasks API answers with a body that is not JSON.
     :return: The step's status, a fixed detail and the reason it ended without its
         effect, its task history id and, for a finished install or agents step, its
-        summary.
+        summary, or the members a check's clean-up names.
     """
     step = await BackupHostStepManager.get_by_submission_id(session, submission_id)
     runner = ExecArtifactRunner(session, tasks_client, request, SCRATCH)

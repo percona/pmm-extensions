@@ -15,16 +15,19 @@
 
 """Parse ``pbm`` CLI JSON output into non-secret structured data, release by release.
 
-The parser reads ``pbm version``, ``pbm status`` and ``pbm config`` output recorded from
-every PBM release from 2.6.0 to 2.17.0. PBM only ever adds fields to these three outputs,
-so a tolerant read over the documents handles every release without branching on the
-version; the one release difference the parser encodes is the error channel, which moved
-from stdout to stderr at 2.9.0 (:func:`read_pbm_json`). A version is compared parsed, not
-as a string, because it reaches the parser in three spellings (:func:`pbm_version`).
+The parser reads ``pbm version``, ``pbm status``, ``pbm config`` and ``pbm logs`` output
+recorded from every PBM release from 2.6.0 to 2.17.0. PBM only ever adds fields to these
+outputs, so a tolerant read over the documents handles every release without branching on
+the version; the one release difference the parser encodes is the error channel, which
+moved from stdout to stderr at 2.9.0 (:func:`read_pbm_json`). A version is compared
+parsed, not as a string, because it reaches the parser in three spellings
+(:func:`pbm_version`).
 
 Nothing here reads a credential. :class:`PbmConfig` reports whether storage keys are set,
 never their value, and carries the storage location as data for the server to classify as
-admin-only; no field is a credential and none is hashed or logged here.
+admin-only; no field is a credential and none is hashed or logged here. A log message can
+quote the storage location, so it is only compared with fixed PBM texts and never returned
+(:func:`storage_not_initialized`).
 """
 
 import json
@@ -51,6 +54,7 @@ __all__ = [
     "parse_version",
     "pbm_version",
     "read_pbm_json",
+    "storage_not_initialized",
 ]
 
 #: The oldest PBM release the parser is tested against; older output is unsupported.
@@ -61,6 +65,13 @@ _STORAGE_ERROR_PREFIX = "storage:"
 
 #: Prefix PBM puts before an error on stderr from 2.9.0 (``Error: <message>``).
 _STDERR_ERROR_PREFIX = "Error:"
+
+#: The log event of a storage resync, and the message its agent logs when it completes.
+_RESYNC_EVENT = "resync"
+_RESYNC_SUCCEEDED = "succeed"
+#: The error a resync logs, then ``:`` and the cause, when the storage has no init file
+#: and the resync cannot write one; the same text in every release from 2.6.0 to 2.17.0.
+_RESYNC_INIT_FAILED = "resync: init storage"
 #: A ``pbm status`` section's error when its internal config read finds no config:
 #: ``get config:`` wrapping the MongoDB driver's ``mongo: no documents in result``.
 _MISSING_CONFIG = re.compile(
@@ -371,6 +382,48 @@ def parse_config(document: Mapping[str, Any]) -> PbmConfig:
             if isinstance(lifecycle, Mapping)
             else None
         ),
+    )
+
+
+def storage_not_initialized(document: Any) -> bool | None:
+    """Return whether PBM's newest storage resync failed to initialize the storage.
+
+    A resync writes PBM's init file to a storage that has none. When that write fails, as
+    it does for a bucket that does not exist, the resync logs ``resync: init storage:``
+    with the cause and ends, while every agent's own storage check still reports OK, so
+    ``pbm status`` shows no error. The entries are grouped by operation ID and the resync
+    with the latest entry decides: one that succeeded, failed for another reason or has
+    not ended yet reads ``False``, so a resync started by a new configuration hides an
+    older failure from its first entry on. Only the fixed texts PBM logs are compared,
+    and an entry that is not a resync entry with an operation ID and an integer timestamp
+    is skipped. PBM prints ``[]`` for a log with no entries, so a document that is not a
+    list means the log was not read, and reads as unknown rather than as initialized.
+
+    :param document: The parsed ``pbm logs -e resync -o json`` output, either as PBM
+        printed it or with every message other than those fixed texts already dropped,
+        or ``None`` when the log was not read.
+    :return: ``True`` when the newest resync failed to write the init file, ``False`` when
+        it did not or no resync is logged, and ``None`` when ``document`` is not a list.
+    """
+    if not isinstance(document, list):
+        return None
+    messages: dict[str, list[str]] = {}
+    order: list[tuple[int, int, str]] = []
+    for index, value in enumerate(document):
+        entry = _as_mapping(value)
+        opid = _as_optional_str(entry.get("opid"))
+        timestamp = entry.get("ts")
+        if entry.get("e") == _RESYNC_EVENT and opid and isinstance(timestamp, int):
+            messages.setdefault(opid, []).append(
+                _as_optional_str(entry.get("msg")) or ""
+            )
+            order.append((timestamp, index, opid))
+    if not order:
+        return False
+    newest = messages[max(order)[2]]
+    return _RESYNC_SUCCEEDED not in newest and any(
+        message == _RESYNC_INIT_FAILED or message.startswith(f"{_RESYNC_INIT_FAILED}:")
+        for message in newest
     )
 
 

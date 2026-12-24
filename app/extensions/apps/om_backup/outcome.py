@@ -40,9 +40,11 @@ from app.extensions.apps.om_backup.models import (
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
+    MAX_MEMBER_NO,
     PbmAgentHeartbeat,
     PbmAgentsDocument,
     PbmAgentsResult,
+    PbmFsCheckResult,
     PbmInstallResult,
 )
 from app.extensions.apps.om_backup.scripts import REPORT_PREFIX, StepReport
@@ -55,13 +57,14 @@ class StepOutcome(NamedTuple):
     """Carry what a finished step reported back.
 
     :param result: The typed result, whose detail is fixed text.
-    :param summary: For a finished install or agents step, its summary; otherwise
-        ``None``.
+    :param summary: For a finished install or agents step, its summary; for a check's
+        clean-up that could not write in other members' directories, those members;
+        otherwise ``None``.
     :param reason: Why the step ended without its effect, or ``None``.
     """
 
     result: StepResult
-    summary: PbmAgentsResult | PbmInstallResult | None
+    summary: PbmAgentsResult | PbmInstallResult | PbmFsCheckResult | None
     reason: HostStepReason | None
 
 
@@ -103,6 +106,118 @@ _FAILURES: Mapping[StepReport, tuple[StepResultKind, str]] = {
         StepResultKind.FAILED,
         "mongosh could not read the PBM agents on the member",
     ),
+    StepReport.PBM_BUSY: (
+        StepResultKind.FAILED,
+        (
+            "PBM was running another operation and refused the configuration or "
+            "the storage resync after it"
+        ),
+    ),
+    StepReport.CONFIG_REFUSED: (
+        StepResultKind.FAILED,
+        "PBM refused the configuration",
+    ),
+    StepReport.MASKED_VALUE: (
+        StepResultKind.FAILED,
+        "the configuration held a masked value and was not applied",
+    ),
+    StepReport.RESYNC_UNKNOWN: (
+        StepResultKind.FAILED,
+        (
+            "PBM took the configuration, but mongosh could not read whether a "
+            "storage resync started"
+        ),
+    ),
+    StepReport.RESYNC_REFUSED: (
+        StepResultKind.FAILED,
+        "PBM took the configuration but refused the storage resync after it",
+    ),
+    StepReport.AGENT_NOT_RUNNING: (
+        StepResultKind.BLOCKED,
+        (
+            "pbm-agent is not running on the member as its unit sets: the unit is "
+            "not active, its main process is not /usr/bin/pbm-agent or could not be "
+            "read, or that process runs with other user or group ids or another "
+            "umask than the unit sets, or as root without the capabilities that pass "
+            "file modes; restarting pbm-agent may fix it"
+        ),
+    ),
+    StepReport.AGENT_CONTEXT_UNSUPPORTED: (
+        StepResultKind.BLOCKED,
+        (
+            "the storage check cannot reproduce pbm-agent's context: the unit's "
+            "properties, umask, user or groups could not be read or resolved; the "
+            "unit sets a dynamic user, its own user namespace, a root directory or "
+            "image, ambient capabilities, or, for root, fewer capabilities or secure "
+            "bits; the storage path leads through a link that cannot be read or "
+            "through more than 40 links; or pbm-agent's service sees another "
+            "directory, or none, at the storage path"
+        ),
+    ),
+    StepReport.STORAGE_DIR_MISSING: (
+        StepResultKind.BLOCKED,
+        (
+            "pbm-agent's user does not find the storage directory on the member: "
+            "it is missing, is not a directory, or a parent directory bars that user"
+        ),
+    ),
+    StepReport.STORAGE_DIR_NOT_WRITABLE: (
+        StepResultKind.BLOCKED,
+        "pbm-agent's user cannot create and remove a file in the storage directory",
+    ),
+    StepReport.STORAGE_MARKER_EXISTS: (
+        StepResultKind.BLOCKED,
+        (
+            "a file, directory or link already holds a name the storage check "
+            "creates; the check left it in place"
+        ),
+    ),
+    StepReport.STORAGE_NOT_SHARED: (
+        StepResultKind.FAILED,
+        (
+            "the member did not find what another member created in the storage "
+            "directory, so the directory is not storage the members share"
+        ),
+    ),
+    StepReport.STORAGE_NOT_READABLE: (
+        StepResultKind.FAILED,
+        (
+            "the member finds the marker another member wrote, but pbm-agent's user "
+            "cannot read it: the members' pbm-agent users differ in user or group "
+            "id, or pbm-agent's umask bars them"
+        ),
+    ),
+    StepReport.STORAGE_OWNER_MISMATCH: (
+        StepResultKind.FAILED,
+        (
+            "pbm-agent's user on the member cannot write in a directory another "
+            "member's pbm-agent created in the storage directory: the storage sees "
+            "the two as different users, so they cannot share PBM's backup "
+            "directories"
+        ),
+    ),
+    StepReport.STORAGE_CHECK_TIMED_OUT: (
+        StepResultKind.TIMED_OUT,
+        (
+            "the storage check did not end in time, as when the storage directory "
+            "does not answer"
+        ),
+    ),
+    StepReport.STORAGE_CHECK_FAILED: (
+        StepResultKind.FAILED,
+        (
+            "the storage check did not run as pbm-agent's user, or pbm-agent's "
+            "main process changed during the check"
+        ),
+    ),
+}
+#: The report of each step whose effect a single report proves.
+_SUCCESSES: Mapping[BackupStepKind, StepReport] = {
+    BackupStepKind.PBM_UNINSTALL_MEMBER: StepReport.UNINSTALLED,
+    BackupStepKind.PBM_CONFIG_APPLY: StepReport.APPLIED,
+    BackupStepKind.PBM_FS_CHECK_WRITE: StepReport.STORAGE_MARKED,
+    BackupStepKind.PBM_FS_CHECK_READ: StepReport.STORAGE_SHARED,
+    BackupStepKind.PBM_FS_CHECK_CLEANUP: StepReport.STORAGE_CLEANED,
 }
 
 
@@ -203,6 +318,27 @@ def _agents_outcome(stdout: str, nonce: str, reports: list[str]) -> StepOutcome 
     return StepOutcome(StepResult(kind=StepResultKind.OK), summary, None)
 
 
+#: The numbers a check's clean-up can name, as it prints them: every member but the
+#: writer, which is ``0``.
+_MEMBER_NUMBERS = frozenset(str(number) for number in range(1, MAX_MEMBER_NO + 1))
+
+
+def _barred_members(report: str) -> PbmFsCheckResult | None:
+    """Read the members a check's clean-up named as closed to it.
+
+    :param report: One report line, without its prefix and nonce.
+    :return: The members' numbers, or ``None`` when the report names none, or anything
+        but different numbers a member can have.
+    """
+    value = _report_value(report, StepReport.STORAGE_OWNER_MISMATCH)
+    if not value:
+        return None
+    numbers = value.split(",")
+    if len(set(numbers)) != len(numbers) or not _MEMBER_NUMBERS.issuperset(numbers):
+        return None
+    return PbmFsCheckResult(members=[int(number) for number in numbers])
+
+
 def read_outcome(
     step_kind: BackupStepKind, nonce: str, stdout: str
 ) -> StepOutcome | None:
@@ -212,8 +348,9 @@ def read_outcome(
     :param nonce: The dispatch's nonce, which every report carries.
     :param stdout: The script's stdout, whole.
     :return: The typed result, for an install or agents step that finished its
-        summary, and for a step that ended without its effect its reason; ``None``
-        when the step reported no outcome, so it crashed first.
+        summary, and for a step that ended without its effect its reason and the
+        members it names; ``None`` when the step reported no outcome, so it crashed
+        first.
     """
     reports = _reports(stdout, nonce)
     for report in reversed(reports):
@@ -222,12 +359,14 @@ def read_outcome(
             failure = StepReport(head)
             kind, detail = _FAILURES[failure]
             return StepOutcome(
-                StepResult.redacted(kind, detail), None, HostStepReason(failure)
+                StepResult.redacted(kind, detail),
+                _barred_members(report),
+                HostStepReason(failure),
             )
     if step_kind is BackupStepKind.PBM_INSTALL_MEMBER:
         return _install_outcome(reports)
     if step_kind is BackupStepKind.PBM_AGENTS:
         return _agents_outcome(stdout, nonce, reports)
-    if StepReport.UNINSTALLED in reports:
+    if _SUCCESSES[step_kind] in reports:
         return StepOutcome(StepResult(kind=StepResultKind.OK), None, None)
     return None

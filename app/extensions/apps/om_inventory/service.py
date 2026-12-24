@@ -131,10 +131,14 @@ SCAN_SYSTEMD_UNITS: tuple[str, ...] = ("mongod", "pbm-agent")
 """The systemd units a scan reads with ``systemctl show`` on each member's host."""
 
 PBM_CHECK_PROFILES: frozenset[ScanProfile] = frozenset(
-    {ScanProfile.PBM_INSTALL_CHECK, ScanProfile.PBM_UNINSTALL_CHECK}
+    {
+        ScanProfile.PBM_INSTALL_CHECK,
+        ScanProfile.PBM_UNINSTALL_CHECK,
+        ScanProfile.PBM_CONFIGURE_CHECK,
+    }
 )
-"""The readiness checks of PBM's install and removal, which read only host-level facts:
-the agent's elevation and the ``pbm.host.*`` facts."""
+"""The readiness checks of PBM's operations, which read only host-level facts: the
+agent's elevation and the ``pbm.host.*`` facts."""
 
 CAPABILITY_SCAN_PROFILES: frozenset[ScanProfile] = frozenset(
     {

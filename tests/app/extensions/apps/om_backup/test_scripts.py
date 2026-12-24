@@ -17,16 +17,32 @@
 
 The real runs execute the rendered script under ``bash`` with every system command
 it calls replaced by a stub on ``PATH`` that records its argv and environment, with
-``/etc`` moved under a temporary directory and ``mktemp`` handing out a directory
-there too. Nothing touches the host.
+``/etc`` and ``/proc`` moved under a temporary directory and ``mktemp`` handing out a
+directory there too. Each stub has the run's ``STUB_*`` variables written into it,
+so it still reads them in the clean environment the shared-directory check's process
+starts in, and records its open descriptors. Nothing touches the host but the check's
+storage directories, which are temporary directories too: its ``setpriv`` stub runs
+the check's process as the test's user, whose ids a fake agent's status copies, the
+``getent`` and ``id`` stubs answer from account tables the run sets, and the ``dd``
+stub can put another entry in the marker's place just before the check reads it, or
+fail the marker's write after leaving part of it. Where the host lets a user make a
+user namespace, some check runs go as root in one, and one of them also gets a
+read-only bind mount in a mount namespace of its own. A run that outlives the step's
+timeout fails.
 """
 
+import functools
+import json
+import os
+import re
+import shlex
 import shutil
 import stat
 import subprocess
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass
-from pathlib import Path
+import time
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 
 import pytest
@@ -38,24 +54,58 @@ from app.extensions.apps.om_backup.models import (
     ConnectionFileForm,
     HostStepReason,
     PbmAgentsResult,
+    PbmFsCheckResult,
     PbmInstallResult,
 )
-from app.extensions.apps.om_backup.outcome import read_outcome
+from app.extensions.apps.om_backup.outcome import read_outcome, StepOutcome
 from app.extensions.apps.om_backup.scripts import (
+    _AGENT_BINARY,
     _AGENT_ENVIRONMENT_FILES,
+    _FS_CHECK_HEAD,
+    _FS_CHECK_PATH,
+    _FS_CHECK_PREFIX,
+    _FS_CHECK_READ_ATTEMPTS,
+    _FS_CHECK_STALE_MIN,
+    _FS_CHECK_STEPS,
+    _FS_CHECK_SWEEP_LIMIT_S,
+    _FS_CHECK_SWEEP_MAX,
+    _FS_CONTENT_VAR,
+    _FS_DIR_VAR,
+    _FS_FILE_CAPABILITIES,
+    _FS_LINKS_MAX,
+    _FS_MARKER_READ_MAX,
+    _FS_MEMBER_VAR,
+    _FS_NAME_VAR,
+    _FS_PEERS_VAR,
+    _FS_PID_VAR,
+    _FS_UMASK_VAR,
+    _FS_UNIT_PROPERTIES,
+    _RESYNC_QUERY,
     build_agents_script,
+    build_config_apply_script,
+    build_fs_check_script,
     build_install_script,
     build_uninstall_script,
     connection_uri,
     DROP_IN_PATH,
     PBM_USER,
     REPORT_PREFIX,
+    StepReport,
 )
 from app.extensions.apps.om_inventory.payload import probe
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR, render_script
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
 from app.extensions.apps.shared.om.step_contract import StepResultKind
-from tests.app.extensions.apps.om_backup.conftest import AGENTS_UNCONFIGURED
+from tests.app.extensions.apps.om_backup.conftest import (
+    AGENTS_UNCONFIGURED,
+    CHECK_ID,
+    CHECK_TOKEN,
+    CONFIG_DOCUMENT,
+    FS_CHECK_STEPS,
+    KEY_ID,
+    SECRET_KEY,
+    STORAGE_PATH,
+)
 
 _NONCE = "0a1b2c3d4e5f"
 _PASSWORD = "pa:ss@w/rd%25'x"
@@ -80,18 +130,111 @@ _PRIVATE_FILE = 0o600
 #: The commands a step needs from the host when only the stubs stand in for the
 #: rest.
 _HOST_TOOLS = ("bash", "env", "mkdir", "rm")
+#: The programs the check's process runs, and those that start it.
+_FS_CHECK_COMMANDS = frozenset(
+    [
+        "dd",
+        "find",
+        "head",
+        "mktemp",
+        "od",
+        "readlink",
+        "rm",
+        "rmdir",
+        "sleep",
+        "sort",
+        "stat",
+        "timeout",
+        "tr",
+        "xargs",
+    ]
+)
+_FS_CHECK_STARTERS = ("bash", "setpriv", "timeout")
+#: The stubs that run another program, which they find where their caller would.
+_RUNNER_STUBS = frozenset(["find", "setpriv", "timeout", "xargs"])
+#: The account database the ``getent`` and ``id`` stubs answer from: pbm-agent's user
+#: is in its own group and, by the group file, in ``adm``.
+_PASSWD_DB = "root:x:0:0:root:/root:/bin/bash\npbm:x:998:997::/home/pbm:/sbin/nologin\n"
+_GROUP_DB = "root:x:0:\nadm:x:4:syslog,pbm\nbackup:x:34:\nmongod:x:996:\npbm:x:997:\n"
+#: The bounding set the stubbed unit has unless a test narrows it.
+_ALL_CAPS = (
+    "cap_chown cap_dac_override cap_dac_read_search cap_fowner cap_fsetid cap_kill "
+    "cap_setgid cap_setuid"
+)
 
 #: The stand-ins for every system command a step calls. Each records its argv and
 #: environment first; ``STUB_*`` variables steer what it answers.
 _STUBS = {
-    "timeout": 'while [ "${1#-}" != "$1" ]; do shift; done\nshift\nexec "$@"\n',
+    "timeout": (
+        'if [ -n "${STUB_CHECK_LIMIT:-}" ] && [ "$1" = --kill-after=5 ]; then\n'
+        "  shift 2\n"
+        '  exec /usr/bin/timeout --kill-after=1 "$STUB_CHECK_LIMIT" "$@"\n'
+        "fi\n"
+        'while [ "${1#-}" != "$1" ]; do shift; done\nshift\nexec "$@"\n'
+    ),
     "systemctl": (
+        "main_pid() {\n"
+        '  if [ -n "${STUB_MAIN_PID_MOVES_AT:-}" ]; then\n'
+        '    n=$(( $(cat "$STUB_CAPTURE/main-pid-reads" 2>/dev/null || echo 0) + 1 ))\n'
+        '    printf "%s" "$n" > "$STUB_CAPTURE/main-pid-reads"\n'
+        '    [ "$n" -lt "$STUB_MAIN_PID_MOVES_AT" ] || STUB_MAIN_PID=$STUB_MAIN_PID_LATER\n'
+        "  fi\n"
+        '  printf "%s" "${STUB_MAIN_PID-4242}"\n'
+        "}\n"
+        "put() {\n"
+        '  case " ${STUB_UNIT_OMITS-} " in *" $1 "*) ;; *) printf "%s=%s\\n" "$1" "$2" ;; esac\n'
+        "}\n"
         'case "$1" in\n'
         '  --version) printf "systemd %s (%s.1)\\n+PAM\\n" "$STUB_SYSTEMD" '
         '"$STUB_SYSTEMD" ;;\n'
-        '  show) printf "%s\\n" "${STUB_UNIT_GROUP-mongod}" ;;\n'
+        '  show) case "$*" in\n'
+        "    *ActiveState*)\n"
+        '      [ -z "${STUB_UNIT_FAILS:-}" ] || exit 1\n'
+        '      put MainPID "$(main_pid)"\n'
+        '      put UMask "${STUB_UMASK-0022}"\n'
+        '      put RootDirectory "${STUB_ROOT_DIRECTORY-}"\n'
+        '      put RootImage "${STUB_ROOT_IMAGE-}"\n'
+        '      put SecureBits "${STUB_SECURE_BITS-0}"\n'
+        '      put CapabilityBoundingSet "${STUB_BOUNDING-$STUB_ALL_CAPS}"\n'
+        '      put AmbientCapabilities "${STUB_AMBIENT-}"\n'
+        '      put User "${STUB_USER-pbm}"\n'
+        '      put Group "${STUB_GROUP-}"\n'
+        '      put DynamicUser "${STUB_DYNAMIC_USER-no}"\n'
+        '      put SupplementaryGroups "${STUB_SUPPLEMENTARY-}"\n'
+        '      put PrivateUsers "${STUB_PRIVATE_USERS-no}"\n'
+        '      put ActiveState "${STUB_ACTIVE_STATE-active}"\n'
+        '      put SubState "${STUB_SUB_STATE-running}"\n'
+        '      exit "${STUB_UNIT_RC:-0}" ;;\n'
+        '    *MainPID*) printf "%s\\n" "$(main_pid)" ;;\n'
+        '    *) printf "%s\\n" "${STUB_UNIT_GROUP-mongod}" ;;\n'
+        "  esac ;;\n"
         '  is-active) exit "${STUB_ACTIVE_RC:-0}" ;;\n'
         "esac\n"
+    ),
+    "getent": (
+        'case "$1" in passwd) table=$STUB_PASSWD_DB ;; *) table=$STUB_GROUP_DB ;; esac\n'
+        "key=${!#}\n"
+        "while IFS= read -r line; do\n"
+        '  IFS=: read -r name _ number _ <<<"$line"\n'
+        '  if [ "$key" = "$name" ] || [ "$key" = "$number" ]; then\n'
+        "    printf '%s\\n' \"$line\"\n"
+        "    exit 0\n"
+        "  fi\n"
+        'done <<<"$table"\n'
+        "exit 2\n"
+    ),
+    "id": (
+        "user=${!#} own=\n"
+        "while IFS=: read -r name _ _ gid _; do\n"
+        '  if [ "$name" = "$user" ]; then own=$gid; fi\n'
+        'done <<<"$STUB_PASSWD_DB"\n'
+        '[ -n "$own" ] || exit 1\n'
+        "listed=$own\n"
+        "while IFS=: read -r name _ gid members; do\n"
+        '  if [ "$gid" = "$own" ]; then own_name=$name; continue; fi\n'
+        '  case ,$members, in *,"$user",*) listed="$listed $gid" ;; esac\n'
+        'done <<<"$STUB_GROUP_DB"\n'
+        'case "$1" in -gn) printf "%s\\n" "$own_name" ;; *) printf "%s\\n" "$listed" ;; esac\n'
     ),
     "systemd-run": (
         'tries=$(( $(cat "$STUB_CAPTURE/probes" 2>/dev/null || echo 0) + 1 ))\n'
@@ -129,24 +272,145 @@ _STUBS = {
     ),
     "dnf": 'case "$*" in *list*) [ -z "${STUB_NO_CANDIDATE:-}" ] ;; esac\n',
     "mongosh": (
-        'printf "%s" "$OM_AGENTS_URI" > "$STUB_CAPTURE/mongosh-uri"\n'
+        'printf "%s" "$OM_QUERY_URI" > "$STUB_CAPTURE/mongosh-uri"\n'
         'printf "%s" "$HOME" > "$STUB_CAPTURE/mongosh-home"\n'
-        'cp --preserve=mode -- "${!#}" "$STUB_CAPTURE/agents.js"\n'
-        'printf "Connecting to: %s\\n" "$OM_AGENTS_URI"\n'
-        'printf "MongoServerError: bad auth %s\\n" "$OM_AGENTS_URI" >&2\n'
+        "query=${!#}\n"
+        'cp --preserve=mode -- "$query" "$STUB_CAPTURE/${query##*/}"\n'
+        'printf "Connecting to: %s\\n" "$OM_QUERY_URI"\n'
+        'printf "MongoServerError: bad auth %s\\n" "$OM_QUERY_URI" >&2\n'
         'if [ -n "${STUB_MONGOSH_WRITES:-}" ]; then\n'
-        '  printf "%s\\n" "$STUB_MONGOSH_WRITES" > "$OM_AGENTS_OUT"\n'
+        '  printf "%s\\n" "$STUB_MONGOSH_WRITES" > "$OM_QUERY_OUT"\n'
         "fi\n"
         'exit "${STUB_MONGOSH_RC:-0}"\n'
+    ),
+    "pbm": (
+        'if [ "$*" = "config --force-resync" ]; then\n'
+        '  printf "%s\\n" "${STUB_RESYNC_OUTPUT-}"\n'
+        '  exit "${STUB_RESYNC_RC:-0}"\n'
+        "fi\n"
+        'cat > "$STUB_CAPTURE/pbm-stdin"\n'
+        'printf "%s\\n" "${STUB_PBM_OUTPUT-}"\n'
+        'printf "Error: %s\\n" "$(<"$STUB_CAPTURE/pbm-stdin")" >&2\n'
+        'exit "${STUB_PBM_RC:-0}"\n'
     ),
     "apt-get": "",
     "dpkg": "",
     "dnf-noop": "",
     "percona-release": "",
     "curl": "",
-    "sleep": "",
-    "stat": 'printf "%s\\n" "${STUB_FS_TYPE:-tmpfs}"\n',
-    "mktemp": 'mkdir -m 700 -- "$STUB_WORK"\nprintf "%s\\n" "$STUB_WORK"\n',
+    "sleep": (
+        'if [ -n "${STUB_MARKER_ON_SLEEP:-}" ]; then\n'
+        '  slept=$(( $(cat "$STUB_CAPTURE/sleeps" 2>/dev/null || echo 0) + 1 ))\n'
+        '  printf "%s" "$slept" > "$STUB_CAPTURE/sleeps"\n'
+        '  if [ "$slept" = "$STUB_MARKER_ON_SLEEP" ]; then\n'
+        '    cp -r -- "$STUB_MARKER_FROM" "$STUB_MARKER_TO"\n'
+        "  fi\n"
+        "fi\n"
+    ),
+    "stat": (
+        'if [ "$1" = -f ]; then printf "%s\\n" "${STUB_FS_TYPE:-tmpfs}"; exit 0; fi\n'
+        'if [ -n "${STUB_STORAGE_TIME:-}${STUB_STORAGE_OWNER:-}" ] '
+        '&& [ "$2" = %Y:%u ]; then\n'
+        '  printf "%s:%s\\n" "${STUB_STORAGE_TIME:-$(date +%s)}" '
+        '"${STUB_STORAGE_OWNER:-$EUID}"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ -n "${STUB_VIEW_MOVES_AT:-}" ] && [ "$2 $3" = "%d:%i ." ]; then\n'
+        '  n=$(( $(cat "$STUB_CAPTURE/looks" 2>/dev/null || echo 0) + 1 ))\n'
+        '  printf "%s" "$n" > "$STUB_CAPTURE/looks"\n'
+        '  if [ "$n" = "$STUB_VIEW_MOVES_AT" ] && [ -n "${STUB_VIEW_ROOT:-}" ]; then\n'
+        '    ln -sfn -- "$STUB_VIEW_ROOT" "$STUB_VIEW_LINK"\n'
+        "  fi\n"
+        '  if [ "$n" = "$STUB_VIEW_MOVES_AT" ] && [ -n "${STUB_STATUS_FILE:-}" ]; then\n'
+        '    printf "%s" "$STUB_STATUS_LATER" > "$STUB_STATUS_FILE"\n'
+        "  fi\n"
+        "fi\n"
+        'for real in /usr/bin/stat /bin/stat; do [ -x "$real" ] && exec "$real" "$@"; done\n'
+        "exit 127\n"
+    ),
+    "sort": (
+        '[ -z "${STUB_SORT_FAILS:-}" ] || exit 1\n'
+        'for real in /usr/bin/sort /bin/sort; do [ -x "$real" ] && exec "$real" "$@"; done\n'
+        "exit 127\n"
+    ),
+    "dd": (
+        "target=${1#if=}\n"
+        'if [ -n "${STUB_PROBES_FAIL_FROM:-}" ] && [ "$1" = if=/dev/null ]; then\n'
+        '  n=$(( $(cat "$STUB_CAPTURE/probes" 2>/dev/null || echo 0) + 1 ))\n'
+        '  printf "%s" "$n" > "$STUB_CAPTURE/probes"\n'
+        '  if [ "$n" -ge "$STUB_PROBES_FAIL_FROM" ]; then\n'
+        '    if [ -n "${STUB_PROBES_LEFT:-}" ]; then : > "${2#of=}"; fi\n'
+        "    exit 1\n"
+        "  fi\n"
+        "fi\n"
+        'if [ -n "${STUB_STORE_HANGS:-}" ] && [ "$1" = "of=$STUB_STORE_HANGS" ]; then\n'
+        '  : > "$STUB_STORE_HANGS"\n'
+        "  exec /usr/bin/sleep 30\n"
+        "fi\n"
+        'if [ -n "${STUB_TERM_ON_READ:-}" ] && [ "$target" = "$STUB_TERM_ON_READ" ]; then\n'
+        '  kill -TERM "$PPID"\n'
+        "fi\n"
+        'if [ -n "${STUB_READ_SWAP:-}" ] && [ "$target" = "$STUB_READ_SWAP_NAME" ] \\\n'
+        '  && [ ! -e "$STUB_CAPTURE/swapped" ]; then\n'
+        '  : > "$STUB_CAPTURE/swapped"\n'
+        '  rm -f -- "$target"\n'
+        "  case $STUB_READ_SWAP in\n"
+        '    link) ln -s -- "$STUB_READ_SWAP_TARGET" "$target" ;;\n'
+        '    pipe) mkfifo -- "$target" ;;\n'
+        "  esac\n"
+        "fi\n"
+        'if [ -n "${STUB_WRITE_FAILS:-}" ] && [ "$1" = "of=$STUB_WRITE_NAME" ]; then\n'
+        "  case $STUB_WRITE_FAILS in\n"
+        '    empty) : > "${1#of=}" ;;\n'
+        '    start | killed) head -c 9 > "${1#of=}" ;;\n'
+        '    other) printf "someone else\\n" > "${1#of=}" ;;\n'
+        '    link) ln -s -- "$STUB_WRITE_TARGET" "${1#of=}" ;;\n'
+        "  esac\n"
+        '  if [ "$STUB_WRITE_FAILS" = killed ]; then kill -TERM "$PPID"; fi\n'
+        "  exit 1\n"
+        "fi\n"
+        'for real in /usr/bin/dd /bin/dd; do [ -x "$real" ] && exec "$real" "$@"; done\n'
+        "exit 127\n"
+    ),
+    "find": (
+        '[ -z "${STUB_NO_FIND:-}" ] || exit 127\n'
+        'for real in /usr/bin/find /bin/find; do [ -x "$real" ] && exec "$real" "$@"; done\n'
+        "exit 127\n"
+    ),
+    "xargs": (
+        '[ -z "${STUB_NO_FIND:-}" ] || exit 127\n'
+        "for real in /usr/bin/xargs /bin/xargs; do\n"
+        '  [ -x "$real" ] && exec "$real" "$@"\n'
+        "done\n"
+        "exit 127\n"
+    ),
+    "mktemp": (
+        'if [ "$2" = -p ]; then\n'
+        '  mkdir -m 700 -- "$STUB_WORK"\n'
+        '  printf "%s\\n" "$STUB_WORK"\n'
+        "  exit 0\n"
+        "fi\n"
+        "for real in /usr/bin/mktemp /bin/mktemp; do\n"
+        '  if [ -x "$real" ]; then made=$("$real" "$@") || exit 1; break; fi\n'
+        "done\n"
+        'if [ -n "${STUB_NEW_SWAP:-}" ]; then\n'
+        '  mv -- "$made" "$STUB_CAPTURE/swapped-new"\n'
+        "  case $STUB_NEW_SWAP in\n"
+        '    link) ln -s -- "$STUB_NEW_SWAP_TARGET" "$made" ;;\n'
+        '    directory) mv -- "$STUB_NEW_SWAP_TARGET" "$made" ;;\n'
+        "  esac\n"
+        "fi\n"
+        'printf "%s\\n" "$made"\n'
+    ),
+    "setpriv": (
+        '[ -z "${STUB_SETPRIV_FAILS:-}" ] || exit 1\n'
+        '[ -z "${STUB_SETPRIV_FLOODS:-}" ] || exec yes "$STUB_SETPRIV_FLOODS"\n'
+        'if [ -n "${STUB_SETPRIV_SAYS:-}" ]; then\n'
+        '  printf "%s\\n" "$STUB_SETPRIV_SAYS"\n'
+        '  exit "${STUB_SETPRIV_RC:-0}"\n'
+        "fi\n"
+        'while [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n'
+    ),
 }
 
 
@@ -156,8 +420,11 @@ class StepRun:
 
     :param returncode: The script's exit status.
     :param stdout: The script's stdout.
+    :param stderr: The script's stderr.
     :param argv: Every stubbed command's argv, one line each.
     :param environments: Each stubbed command's environment, by command name.
+    :param descriptors: Each stubbed command's open file descriptors and what each
+        leads to, by command name.
     :param capture: Where the ``install``, ``systemd-creds`` and ``mongosh`` stubs put
         what they received.
     :param script: The script's path, which the script removes.
@@ -165,8 +432,10 @@ class StepRun:
 
     returncode: int
     stdout: str
+    stderr: str
     argv: str
     environments: dict[str, str]
+    descriptors: dict[str, dict[str, str]]
     capture: Path
     script: Path
 
@@ -178,35 +447,27 @@ def run_step(
     secret: SecretStr | None = None,
     env: Mapping[str, str] | None = None,
     omit: Collection[str] = (),
+    wrapper: Sequence[str] = (),
     **stub_env: str,
 ) -> StepRun:
     """Run one step's rendered script against the stubs, with ``/etc`` moved.
+
+    ``/proc`` moves too, the ``PATH`` in the check's clean environment holds only
+    :data:`_FS_CHECK_COMMANDS` and :data:`_FS_CHECK_STARTERS`, and the script reads its
+    standard input from an empty pipe. A check that calls any other program fails.
 
     :param tmp_path: The test's temporary directory.
     :param body: The step body.
     :param secret: The secret the runner hands the script, if any.
     :param env: More variables, built by a helper; ``PATH`` replaces the default.
     :param omit: Stubs to leave out.
+    :param wrapper: The command that runs ``bash`` with the script, if any.
     :param stub_env: ``STUB_*`` variables steering the stubs.
     :return: What the run left behind.
     """
     root, stubs, capture, logs = (tmp_path / n for n in ("root", "bin", "cap", "log"))
     for directory in (root / "etc", stubs, capture, logs):
         directory.mkdir(parents=True, exist_ok=True)
-    for name, stub in _STUBS.items():
-        if name in omit:
-            continue
-        path = stubs / name
-        path.write_text(
-            "#!/bin/bash\n"
-            'printf "%s\\n" "${0##*/} $*" >> "$STUB_LOGS/argv"\n'
-            'env > "$STUB_LOGS/env.${0##*/}.$$"\n' + stub,
-            encoding="utf-8",
-        )
-        path.chmod(0o755)
-    script = tmp_path / "step.sh"
-    rendered = render_script(["bash", "-c", body], timeout_s=_TIMEOUT_S, secret=secret)
-    script.write_text(rendered.replace("/etc/", f"{root}/etc/"), encoding="utf-8")
     env = {
         "PATH": f"{stubs}:/usr/bin:/bin",
         "HOME": str(tmp_path),
@@ -215,19 +476,77 @@ def run_step(
         "STUB_CAPTURE": str(capture),
         "STUB_SYSTEMD": "255",
         "STUB_WORK": str(tmp_path / "work"),
+        "STUB_PASSWD_DB": _PASSWD_DB,
+        "STUB_GROUP_DB": _GROUP_DB,
+        "STUB_ALL_CAPS": _ALL_CAPS,
         **(env or {}),
         **stub_env,
     }
-    result = subprocess.run(
-        ["bash", str(script)], env=env, capture_output=True, text=True, check=False
+    steering = "".join(
+        f"{name}={shlex.quote(value)}\n"
+        for name, value in env.items()
+        if name.startswith("STUB_")
     )
+    for name, stub in _STUBS.items():
+        if name in omit:
+            continue
+        path = stubs / name
+        path.write_text(
+            f"#!/bin/bash\n{steering}"
+            'printf "%s\\n" "${0##*/} $*" >> "$STUB_LOGS/argv"\n'
+            '/usr/bin/env > "$STUB_LOGS/env.${0##*/}.$$"\n'
+            'for fd in "/proc/$$/fd/"*; do\n'
+            '  printf "%s %s\\n" "${fd##*/}" "$(/usr/bin/readlink "$fd")"\n'
+            'done > "$STUB_LOGS/fds.${0##*/}.$$"\n'
+            f"{'' if name in _RUNNER_STUBS else 'PATH=/usr/bin:/bin'}\n{stub}",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+    check_bin = tmp_path / "check-bin"
+    check_bin.mkdir()
+    for name in _FS_CHECK_COMMANDS.union(_FS_CHECK_STARTERS):
+        stub, real = stubs / name, shutil.which(name)
+        if stub.exists() or real:
+            (check_bin / name).symlink_to(stub if stub.exists() else str(real))
+    unlisted = logs / "unlisted"
+    script = tmp_path / "step.sh"
+    rendered = render_script(["bash", "-c", body], timeout_s=_TIMEOUT_S, secret=secret)
+    moved = (
+        rendered.replace("/etc/", f"{root}/etc/")
+        .replace("/proc/", f"{root}/proc/")
+        .replace(_FS_CHECK_PATH, str(check_bin))
+        .replace(
+            "<<'OM_FS_CHECK' || true\nset -euo pipefail\n",
+            "<<'OM_FS_CHECK' || true\nset -euo pipefail\ncommand_not_found_handle() "
+            f"{{ printf '%s\\n' \"$1\" >>'{unlisted}'; return 127; }}\n",
+        )
+    )
+    script.write_text(moved, encoding="utf-8")
+    result = subprocess.run(
+        [*wrapper, "bash", str(script)],
+        env=env,
+        input="",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=_TIMEOUT_S,
+    )
+    assert not unlisted.exists(), unlisted.read_text(encoding="utf-8")
     argv_log = logs / "argv"
     return StepRun(
         returncode=result.returncode,
         stdout=result.stdout,
+        stderr=result.stderr,
         argv=argv_log.read_text(encoding="utf-8") if argv_log.exists() else "",
         environments={
             path.name: path.read_text(encoding="utf-8") for path in logs.glob("env.*")
+        },
+        descriptors={
+            path.name: dict(
+                line.split(" ", 1)
+                for line in path.read_text(encoding="utf-8").splitlines()
+            )
+            for path in logs.glob("fds.*")
         },
         capture=capture,
         script=script,
@@ -235,21 +554,25 @@ def run_step(
 
 
 def secret_forms() -> list[str]:
-    """Return every spelling of the secret a leak could take.
+    """Return every spelling of a secret a leak could take.
 
-    :return: The password as sent, percent-encoded, and the whole connection string.
+    :return: The password as sent, percent-encoded, the whole connection string, the
+        configuration's storage keys and the whole configuration.
     """
-    return [_PASSWORD, _ENCODED, _URI]
+    return [_PASSWORD, _ENCODED, _URI, KEY_ID, SECRET_KEY, CONFIG_DOCUMENT]
 
 
 def step_secret(body: str) -> SecretStr | None:
-    """Return the secret the runner hands a body: the string, when the body reads it.
+    """Return the secret the runner hands a body, when the body reads one.
 
     :param body: The step body.
-    :return: The connection string for the install step, else ``None``.
+    :return: The configuration for the configure step, the connection string for
+        the install step, else ``None``.
     """
     if CREDENTIAL_VAR not in body:
         return None
+    if body == apply_body():
+        return SecretStr(CONFIG_DOCUMENT)
     return connection_uri(SecretStr(_PASSWORD), _PORT)
 
 
@@ -262,6 +585,77 @@ def install_body(os_: OperatingSystem = OperatingSystem.UBUNTU) -> str:
     return build_install_script(nonce=_NONCE, os_=os_, pbm_version=_RELEASE)
 
 
+def apply_body() -> str:
+    """Render the configure step's body.
+
+    :return: The body.
+    """
+    return build_config_apply_script(nonce=_NONCE)
+
+
+def check_body(
+    step_kind: BackupStepKind,
+    directory: Path | str,
+    check_id: str = CHECK_ID,
+    *,
+    member_no: int | None = None,
+    peers: Sequence[int] = (),
+) -> str:
+    """Render one shared-directory check step's body for an attempt.
+
+    :param step_kind: The check step.
+    :param directory: The storage directory.
+    :param check_id: The attempt's id; the test attempt's unless given.
+    :param member_no: The member's number; ``1`` for a read and ``0`` for another step
+        unless given.
+    :param peers: The members whose directories a clean-up proves.
+    :return: The body, with the test attempt's token.
+    """
+    return build_fs_check_script(
+        nonce=_NONCE,
+        step_kind=step_kind,
+        storage_path=str(directory),
+        check_id=check_id,
+        token=CHECK_TOKEN,
+        member_no=(
+            int(step_kind is BackupStepKind.PBM_FS_CHECK_READ)
+            if member_no is None
+            else member_no
+        ),
+        peers=peers,
+        timeout_s=_TIMEOUT_S,
+    )
+
+
+def store_connection(
+    tmp_path: Path, form: ConnectionFileForm, text: str | None = None
+) -> None:
+    """Store the connection string where the install puts it in one form.
+
+    :param tmp_path: The test's temporary directory.
+    :param form: The form; the stubbed ``systemd-creds`` stores it unencrypted.
+    :param text: The file's text, when not the string as the install writes it.
+    """
+    path = tmp_path / "root" / CONNECTION_FILE_PATHS[form].lstrip("/")
+    path.parent.mkdir(parents=True)
+    path.write_text(text or f"mongodb-uri: '{_URI}'\n", encoding="utf-8")
+
+
+def without_mongosh(tmp_path: Path) -> dict[str, str]:
+    """Return a ``PATH`` holding the stubs and the host tools a step needs, no more.
+
+    :param tmp_path: The test's temporary directory.
+    :return: The ``PATH`` variable, for a run that leaves the ``mongosh`` stub out.
+    """
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in _HOST_TOOLS:
+        found = shutil.which(name)
+        assert found is not None, name
+        (tools / name).symlink_to(found)
+    return {"PATH": f"{tmp_path / 'bin'}:{tools}"}
+
+
 def every_body() -> list[str]:
     """Render every step's body, on every OS.
 
@@ -271,6 +665,8 @@ def every_body() -> list[str]:
         *(install_body(os_) for os_ in OperatingSystem),
         *(build_uninstall_script(nonce=_NONCE, os_=os_) for os_ in OperatingSystem),
         build_agents_script(nonce=_NONCE),
+        apply_body(),
+        *(check_body(step_kind, Path(STORAGE_PATH)) for step_kind in FS_CHECK_STEPS),
     ]
 
 
@@ -332,8 +728,13 @@ class TestEveryStep:
                 build_uninstall_script(nonce=_NONCE, os_=OperatingSystem.UBUNTU),
             ),
             (BackupStepKind.PBM_AGENTS, build_agents_script(nonce=_NONCE)),
+            (BackupStepKind.PBM_CONFIG_APPLY, apply_body()),
+            *(
+                (step_kind, check_body(step_kind, Path(STORAGE_PATH)))
+                for step_kind in FS_CHECK_STEPS
+            ),
         ],
-        ids=["install", "uninstall", "agents"],
+        ids=["install", "uninstall", "agents", "apply", *FS_CHECK_STEPS],
     )
     def test_temporary_files_live_on_the_run_tmpfs_and_go(
         self, tmp_path: Path, step_kind: BackupStepKind, body: str
@@ -833,26 +1234,12 @@ class TestUninstallRun:
 class TestAgentsRun:
     """Run the agents step for real against a stubbed ``mongosh``."""
 
-    @staticmethod
-    def store(
-        tmp_path: Path, form: ConnectionFileForm, text: str | None = None
-    ) -> None:
-        """Store the connection string where the install puts it in one form.
-
-        :param tmp_path: The test's temporary directory.
-        :param form: The form; the stubbed ``systemd-creds`` stores it unencrypted.
-        :param text: The file's text, when not the string as the install writes it.
-        """
-        path = tmp_path / "root" / CONNECTION_FILE_PATHS[form].lstrip("/")
-        path.parent.mkdir(parents=True)
-        path.write_text(text or f"mongodb-uri: '{_URI}'\n", encoding="utf-8")
-
     @pytest.mark.parametrize("form", list(ConnectionFileForm))
     def test_mongosh_reads_with_the_agent_string(
         self, tmp_path: Path, form: ConnectionFileForm
     ) -> None:
         """Hand ``mongosh`` the stored string and print the line its query wrote."""
-        self.store(tmp_path, form)
+        store_connection(tmp_path, form)
 
         run = run_step(
             tmp_path,
@@ -876,7 +1263,7 @@ class TestAgentsRun:
         self, tmp_path: Path
     ) -> None:
         """Pass the string to ``mongosh`` alone, through its environment, never argv."""
-        self.store(tmp_path, ConnectionFileForm.ENCRYPTED)
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
 
         run = run_step(
             tmp_path,
@@ -886,6 +1273,7 @@ class TestAgentsRun:
 
         assert "mongosh " in run.argv
         assert not any(leak in run.argv for leak in secret_forms())
+        assert not any(leak in run.stderr for leak in secret_forms())
         holding = {name for name, text in run.environments.items() if _URI in text}
         assert len(holding) == 1
         assert holding.pop().startswith("env.mongosh.")
@@ -894,7 +1282,7 @@ class TestAgentsRun:
         self, tmp_path: Path
     ) -> None:
         """Write the query ``0600`` in the private directory, with no secret in it."""
-        self.store(tmp_path, ConnectionFileForm.GROUP_FILE)
+        store_connection(tmp_path, ConnectionFileForm.GROUP_FILE)
 
         run = run_step(
             tmp_path,
@@ -917,7 +1305,7 @@ class TestAgentsRun:
 
     def test_what_mongosh_prints_is_discarded(self, tmp_path: Path) -> None:
         """Print only the reports and the query's line, never ``mongosh``'s output."""
-        self.store(tmp_path, ConnectionFileForm.LOAD_CREDENTIAL)
+        store_connection(tmp_path, ConnectionFileForm.LOAD_CREDENTIAL)
 
         run = run_step(
             tmp_path,
@@ -930,6 +1318,7 @@ class TestAgentsRun:
             AGENTS_UNCONFIGURED,
             f"{REPORT_PREFIX}:{_NONCE}:agents_end",
         ]
+        assert not any(leak in run.stderr for leak in secret_forms())
 
     @pytest.mark.parametrize(
         "stub_env",
@@ -940,11 +1329,12 @@ class TestAgentsRun:
         self, tmp_path: Path, stub_env: dict[str, str]
     ) -> None:
         """Report a failed or empty read without anything ``mongosh`` printed."""
-        self.store(tmp_path, ConnectionFileForm.ENCRYPTED)
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
 
         run = run_step(tmp_path, build_agents_script(nonce=_NONCE), env=stub_env)
 
         assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:agents_unread"]
+        assert not any(leak in run.stderr for leak in secret_forms())
         outcome = read_outcome(BackupStepKind.PBM_AGENTS, _NONCE, run.stdout)
         assert outcome is not None
         assert outcome.result.kind is StepResultKind.FAILED
@@ -969,7 +1359,7 @@ class TestAgentsRun:
         self, tmp_path: Path, text: str | None, stub_env: dict[str, str]
     ) -> None:
         """Report a stored string it cannot decrypt or parse, running no ``mongosh``."""
-        self.store(tmp_path, ConnectionFileForm.ENCRYPTED, text)
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED, text)
 
         run = run_step(tmp_path, build_agents_script(nonce=_NONCE), env=stub_env)
 
@@ -978,18 +1368,12 @@ class TestAgentsRun:
 
     def test_a_member_without_mongosh_is_blocked(self, tmp_path: Path) -> None:
         """Report a member with no ``mongosh`` before reading the string."""
-        self.store(tmp_path, ConnectionFileForm.ENCRYPTED)
-        tools = tmp_path / "tools"
-        tools.mkdir()
-        for name in _HOST_TOOLS:
-            found = shutil.which(name)
-            assert found is not None, name
-            (tools / name).symlink_to(found)
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
 
         run = run_step(
             tmp_path,
             build_agents_script(nonce=_NONCE),
-            env={"PATH": f"{tmp_path / 'bin'}:{tools}"},
+            env=without_mongosh(tmp_path),
             omit={"mongosh"},
         )
 
@@ -998,3 +1382,2667 @@ class TestAgentsRun:
         outcome = read_outcome(BackupStepKind.PBM_AGENTS, _NONCE, run.stdout)
         assert outcome is not None
         assert outcome.result.kind is StepResultKind.BLOCKED
+
+
+class TestConfigApplyScript:
+    """Assert what the configure step's body says, before it runs."""
+
+    def test_the_document_only_feeds_a_printf_builtin(self) -> None:
+        """Expand the document only to match the mask and as the ``printf`` argument."""
+        lines = [line for line in apply_body().splitlines() if CREDENTIAL_VAR in line]
+
+        assert lines == [
+            f"case ${CREDENTIAL_VAR} in *'\"***\"'*) report masked_value; exit 1;; esac",
+            (
+                f"if ! printf '%s' \"${CREDENTIAL_VAR}\" | PBM_MONGODB_URI=$uri "
+                'pbm config --file - >"$work/apply.out" 2>&1; then'
+            ),
+        ]
+
+    def test_each_pbm_alone_gets_the_string(self) -> None:
+        """Set the connection string for each ``pbm`` process alone, never exported."""
+        body = apply_body()
+
+        assert body.count("PBM_MONGODB_URI=") == body.count(
+            "PBM_MONGODB_URI=$uri pbm config "
+        )
+        assert body.count("PBM_MONGODB_URI=") == len(("--file", "--force-resync"))
+        assert "export" not in body
+
+    @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+    @pytest.mark.parametrize(
+        ("uri", "connected"),
+        [
+            (
+                _URI,
+                f"{_URI}&directConnection=false&readPreference=primary",
+            ),
+            (
+                "mongodb://localhost:27018/",
+                (
+                    "mongodb://localhost:27018/?directConnection=false"
+                    "&readPreference=primary"
+                ),
+            ),
+        ],
+        ids=["stored", "no-options"],
+    )
+    def test_the_resync_count_reads_the_primary(
+        self, tmp_path: Path, uri: str, connected: str
+    ) -> None:
+        """Connect the resync query to the replica set's primary, not the member alone.
+
+        ``node`` runs the query against a stand-in ``Mongo`` that records its string.
+        """
+        query = tmp_path / "resync.js"
+        query.write_text(_RESYNC_QUERY, encoding="utf-8")
+        stand_in = (
+            "globalThis.Mongo = function (uri) {"
+            ' require("fs").writeFileSync(process.env.OM_TEST_SEEN, uri);'
+            " this.getDB = () => ({getCollection: () => ({countDocuments: () => 0})});"
+            "};"
+            f" require({json.dumps(str(query))});"
+        )
+        seen = tmp_path / "seen"
+
+        subprocess.run(
+            ["node", "-e", stand_in],
+            env={
+                "PATH": os.environ["PATH"],
+                "OM_QUERY_URI": uri,
+                "OM_QUERY_SINCE": "0",
+                "OM_QUERY_OUT": str(tmp_path / "count"),
+                "OM_TEST_SEEN": str(seen),
+            },
+            check=True,
+        )
+
+        assert seen.read_text(encoding="utf-8") == connected
+        assert (tmp_path / "count").read_text(encoding="utf-8") == "0\n"
+
+
+def _pbm_commands(run: StepRun) -> list[str]:
+    """Return the ``pbm`` commands a run ran, in order.
+
+    :param run: The run.
+    :return: Each ``pbm`` command's argv line.
+    """
+    return [line for line in run.argv.splitlines() if line.startswith("pbm ")]
+
+
+class TestConfigApplyRun:
+    """Run the configure step for real against a stubbed ``pbm`` and ``mongosh``.
+
+    The stubbed ``mongosh`` writes what ``STUB_MONGOSH_WRITES`` holds as the count
+    of resyncs sent since the step started.
+    """
+
+    @pytest.mark.parametrize("form", list(ConnectionFileForm))
+    def test_pbm_takes_the_document_on_its_stdin(
+        self, tmp_path: Path, form: ConnectionFileForm
+    ) -> None:
+        """Pipe the document whole into ``pbm config --file -`` and report it applied."""
+        store_connection(tmp_path, form)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="1",
+        )
+
+        assert run.returncode == 0
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:applied"]
+        stdin = (run.capture / "pbm-stdin").read_text(encoding="utf-8")
+        assert stdin == CONFIG_DOCUMENT
+        assert _pbm_commands(run) == ["pbm config --file -"]
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.OK
+        assert outcome.reason is None
+
+    @pytest.mark.parametrize(
+        ("sent", "commands"),
+        [
+            ("0", ["pbm config --file -", "pbm config --force-resync"]),
+            ("1", ["pbm config --file -"]),
+            ("2", ["pbm config --file -"]),
+        ],
+        ids=["storage-unchanged", "storage-changed", "two-sent"],
+    )
+    def test_a_resync_is_forced_only_when_pbm_sent_none(
+        self, tmp_path: Path, sent: str, commands: list[str]
+    ) -> None:
+        """Force a resync after a document that left the storage as it was, only then."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES=sent,
+        )
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == commands
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:applied"]
+
+    def test_the_resync_count_runs_after_pbm_from_the_step_start(
+        self, tmp_path: Path
+    ) -> None:
+        """Count after ``pbm`` ran, from the step's start time in seconds."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+        before = int(time.time())
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="1",
+        )
+
+        mongosh_env = next(
+            text for name, text in run.environments.items() if "mongosh" in name
+        )
+        since = dict(
+            line.split("=", 1) for line in mongosh_env.splitlines() if "=" in line
+        )["OM_QUERY_SINCE"]
+        assert before <= int(since) <= int(time.time())
+        argv = run.argv.splitlines()
+        assert argv.index("pbm config --file -") < next(
+            index for index, line in enumerate(argv) if line.startswith("mongosh ")
+        )
+
+    def test_no_process_sees_the_document_and_only_pbm_and_mongosh_the_string(
+        self, tmp_path: Path
+    ) -> None:
+        """Keep the document off every argv and environment, the string off all but three."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="0",
+        )
+
+        assert "pbm config --force-resync" in run.argv
+        texts = [run.argv, run.stdout, *run.environments.values()]
+        document_forms = (KEY_ID, SECRET_KEY, CONFIG_DOCUMENT)
+        assert not any(leak in text for text in texts for leak in document_forms)
+        assert not any(leak in run.argv for leak in secret_forms())
+        assert not any(leak in run.stderr for leak in secret_forms())
+        holding = sorted(
+            name.split(".")[1]
+            for name, text in run.environments.items()
+            if _URI in text
+        )
+        assert holding == ["mongosh", "pbm", "pbm"]
+        assert not run.script.exists()
+
+    def test_the_resync_query_file_is_private_and_holds_no_secret(
+        self, tmp_path: Path
+    ) -> None:
+        """Write the query ``0600`` in the private directory, with no secret in it."""
+        store_connection(tmp_path, ConnectionFileForm.GROUP_FILE)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="1",
+        )
+
+        query = run.capture / "resync.js"
+        assert stat.S_IMODE(query.stat().st_mode) == _PRIVATE_FILE
+        text = query.read_text(encoding="utf-8")
+        assert not any(leak in text for leak in secret_forms())
+        work = tmp_path / "work"
+        assert f"mongosh --nodb --quiet --norc --file {work}/resync.js" in (
+            run.argv.splitlines()
+        )
+        assert (run.capture / "mongosh-home").read_text(encoding="utf-8") == str(work)
+        assert not work.exists()
+
+    @pytest.mark.parametrize("returncode", ["0", "1"])
+    def test_what_pbm_and_mongosh_print_is_discarded(
+        self, tmp_path: Path, returncode: str
+    ) -> None:
+        """Print only the report, never what ``pbm`` printed, which may quote a key."""
+        store_connection(tmp_path, ConnectionFileForm.LOAD_CREDENTIAL)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_PBM_OUTPUT=f"secret-access-key: {SECRET_KEY}",
+            STUB_MONGOSH_WRITES="0",
+            STUB_RESYNC_RC=returncode,
+            STUB_RESYNC_OUTPUT=f"Error: check read access: {SECRET_KEY}",
+        )
+
+        assert "pbm config --force-resync" in run.argv
+        assert len(run.stdout.splitlines()) == 1
+        assert not any(leak in run.stdout for leak in secret_forms())
+        assert not any(leak in run.stderr for leak in secret_forms())
+        assert not (tmp_path / "work").exists()
+
+    @pytest.mark.parametrize(
+        ("printed", "report", "reason", "detail"),
+        [
+            (
+                (
+                    "Error: another operation in progress, Snapshot backup/6789abcd "
+                    "[rs0/node01:27017]"
+                ),
+                "pbm_busy",
+                HostStepReason.PBM_BUSY,
+                (
+                    "PBM was running another operation and refused the configuration "
+                    "or the storage resync after it"
+                ),
+            ),
+            (
+                (
+                    "Error: parse config: yaml: unmarshal errors: field secret-key "
+                    f"{SECRET_KEY} not found"
+                ),
+                "config_refused",
+                HostStepReason.CONFIG_REFUSED,
+                "PBM refused the configuration",
+            ),
+            (
+                "",
+                "config_refused",
+                HostStepReason.CONFIG_REFUSED,
+                "PBM refused the configuration",
+            ),
+        ],
+        ids=["busy", "parse-error", "silent"],
+    )
+    def test_a_refusal_is_reported_by_its_reason(
+        self,
+        tmp_path: Path,
+        printed: str,
+        report: str,
+        reason: HostStepReason,
+        detail: str,
+    ) -> None:
+        """Tell a lock held by another PBM operation from any other refusal."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_PBM_RC="1",
+            STUB_PBM_OUTPUT=printed,
+        )
+
+        assert run.returncode == 1
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:{report}"]
+        assert "mongosh " not in run.argv
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is reason
+        assert outcome.result.detail == detail
+
+    @pytest.mark.parametrize(
+        ("printed", "report", "reason"),
+        [
+            (
+                (
+                    "Error: another operation in progress, Snapshot backup/6789abcd "
+                    "[rs0/node01:27017]"
+                ),
+                "pbm_busy",
+                HostStepReason.PBM_BUSY,
+            ),
+            (
+                "Error: resync: send command: connection refused",
+                "resync_refused",
+                HostStepReason.RESYNC_REFUSED,
+            ),
+        ],
+        ids=["busy", "refused"],
+    )
+    def test_a_refused_resync_is_reported_by_its_reason(
+        self, tmp_path: Path, printed: str, report: str, reason: HostStepReason
+    ) -> None:
+        """Fail a step whose configuration PBM took when PBM refused the resync."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            STUB_MONGOSH_WRITES="0",
+            STUB_RESYNC_RC="1",
+            STUB_RESYNC_OUTPUT=printed,
+        )
+
+        assert run.returncode == 1
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:{report}"]
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is reason
+
+    @pytest.mark.parametrize(
+        "stub_env",
+        [
+            {"STUB_MONGOSH_RC": "1", "STUB_MONGOSH_WRITES": "0"},
+            {},
+            {"STUB_MONGOSH_WRITES": "MongoServerError"},
+        ],
+        ids=["mongosh-failed", "nothing-written", "not-a-count"],
+    )
+    def test_an_unread_resync_count_forces_no_resync(
+        self, tmp_path: Path, stub_env: dict[str, str]
+    ) -> None:
+        """Fail the step, and run no second ``pbm``, when the count did not read."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path, apply_body(), secret=SecretStr(CONFIG_DOCUMENT), env=stub_env
+        )
+
+        assert run.returncode == 1
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:resync_unknown"]
+        assert _pbm_commands(run) == ["pbm config --file -"]
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is HostStepReason.RESYNC_UNKNOWN
+
+    def test_a_member_without_mongosh_is_blocked_before_pbm(
+        self, tmp_path: Path
+    ) -> None:
+        """Report a member with no ``mongosh`` before ``pbm`` changes anything."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            apply_body(),
+            secret=SecretStr(CONFIG_DOCUMENT),
+            env=without_mongosh(tmp_path),
+            omit={"mongosh"},
+        )
+
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:no_mongosh"]
+        assert "pbm " not in run.argv
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.BLOCKED
+
+    def test_a_masked_document_never_reaches_pbm(self, tmp_path: Path) -> None:
+        """Refuse a document holding ``"***"`` before ``pbm`` runs."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+        masked = CONFIG_DOCUMENT.replace(SECRET_KEY, "***")
+
+        run = run_step(tmp_path, apply_body(), secret=SecretStr(masked))
+
+        assert run.returncode != 0
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:masked_value"]
+        assert "pbm " not in run.argv
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, run.stdout)
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.MASKED_VALUE
+        assert outcome.result.detail == (
+            "the configuration held a masked value and was not applied"
+        )
+
+    def test_a_member_without_the_string_is_reported(self, tmp_path: Path) -> None:
+        """Report a member PMM stored no connection string on, running no ``pbm``."""
+        run = run_step(tmp_path, apply_body(), secret=SecretStr(CONFIG_DOCUMENT))
+
+        assert run.stdout.splitlines() == [f"{REPORT_PREFIX}:{_NONCE}:no_connection"]
+        assert "pbm " not in run.argv
+
+    def test_the_leak_checks_see_what_pbm_prints_on_stderr(
+        self, tmp_path: Path
+    ) -> None:
+        """Show the stderr the leak checks read holds what an unredirected ``pbm`` prints.
+
+        The stubbed ``pbm`` echoes its stdin to stderr, so the checks above that find
+        no secret there would fail on a body that let its output through.
+        """
+        body = f"printf '%s' \"${CREDENTIAL_VAR}\" | pbm config --file -\n"
+
+        run = run_step(tmp_path, body, secret=SecretStr(CONFIG_DOCUMENT))
+
+        assert SECRET_KEY in run.stderr
+
+
+#: The main process the stubbed ``systemctl`` reports for pbm-agent.
+_AGENT_PID = "4242"
+#: The mode ``dd`` creates a file with before the umask, the stubbed unit's umask and
+#: one narrower.
+_CREATE_MODE = 0o666
+_UNIT_UMASK = "0022"
+_NARROW_UMASK = "0027"
+#: The ids the stubbed unit and account database give the agent, as ``setpriv``
+#: takes them.
+_AGENT_IDS = "--reuid=998 --regid=997 --groups=997,4"
+#: The variables the check's process may see, and those ``bash`` adds by itself.
+_CHECK_ENVIRONMENT = {
+    "PATH",
+    "LC_ALL",
+    _FS_DIR_VAR,
+    _FS_NAME_VAR,
+    _FS_CONTENT_VAR,
+    _FS_UMASK_VAR,
+    _FS_PID_VAR,
+    _FS_MEMBER_VAR,
+    _FS_PEERS_VAR,
+}
+_SHELL_ADDED = {"PWD", "SHLVL", "_"}
+#: The lines of a process's status a fake agent copies; its umask is the stubbed
+#: unit's, which the check's process takes.
+_STATUS_KEYS = ("Uid", "Gid", "Groups", "CapEff")
+#: The name of the test attempt's marker.
+_MARKER = f"{_FS_CHECK_PREFIX}{CHECK_ID}"
+#: What stands for the random end of a member directory's name.
+_RANDOM = "aZ09aZ09xY"
+#: The names of the directories the test attempt's writer and first reader make.
+_WRITER_DIR, _READER_DIR = f"{_MARKER}.d0.{_RANDOM}", f"{_MARKER}.d1.{_RANDOM}"
+#: The mode of a directory the check makes.
+_OWN_MODE = 0o700
+#: What a passing write leaves for the readers.
+_WRITTEN = [_MARKER, _WRITER_DIR]
+#: The limit a check's process gets in a step that may run :data:`_TIMEOUT_S`, as
+#: ``timeout`` takes it.
+_PROCESS_TIMEOUT = f"timeout --kill-after=5 {_TIMEOUT_S - 15}"
+#: Whether the tests run as root, which no file mode keeps out.
+_AS_ROOT = os.geteuid() == 0
+
+
+def status_lines(status: str) -> str:
+    """Return what a fake agent shows for a process's status.
+
+    :param status: The process's status.
+    :return: Its :data:`_STATUS_KEYS` lines, which the stubbed ``setpriv`` keeps for
+        the check's process, and the stubbed unit's umask.
+    """
+    kept = [
+        line for line in status.splitlines() if line.partition(":")[0] in _STATUS_KEYS
+    ]
+    return "".join(f"{line}\n" for line in [*kept, f"Umask:\t{_UNIT_UMASK}"])
+
+
+@functools.cache
+def own_status() -> str:
+    """Return what a fake agent shows unless a test gives another status.
+
+    :return: :func:`status_lines` of this process's status.
+    """
+    return status_lines(Path("/proc/self/status").read_text(encoding="utf-8"))
+
+
+def own_groups() -> list[str]:
+    """Return this process's supplementary groups.
+
+    :return: The groups, as its status lists them.
+    """
+    return next(
+        line.partition(":")[2].split()
+        for line in own_status().splitlines()
+        if line.startswith("Groups:")
+    )
+
+
+def spare_id() -> str:
+    """Return an id that is none of this process's ids.
+
+    :return: The id.
+    """
+    ids = own_status().partition("CapEff:")[0]
+    return str(1 + max(int(n) for n in ids.split() if n.isdigit()))
+
+
+@functools.cache
+def namespace_status() -> str | None:
+    """Return what a fake agent shows to a check run as root in its own user namespace.
+
+    :return: :func:`status_lines` of a status read as ``unshare -Ur`` maps this
+        process's user to root, or ``None`` where the host lets no user do that.
+    """
+    try:
+        read = subprocess.run(
+            ["unshare", "-Ur", "cat", "/proc/self/status"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_TIMEOUT_S,
+        )
+    except FileNotFoundError:
+        return None
+    return status_lines(read.stdout) if read.returncode == 0 else None
+
+
+@pytest.fixture
+def root_status() -> str:
+    """Return what a fake agent shows to a check run as root in a user namespace.
+
+    :return: :func:`namespace_status`; the test is skipped where it is ``None``.
+    """
+    status = namespace_status()
+    if status is None:
+        pytest.skip("the host lets no user make a user namespace")
+    return status
+
+
+@dataclass(frozen=True, slots=True)
+class AgentView:
+    """Describe what the fake ``/proc/<pid>`` of the unit's main process shows.
+
+    :param exe: The binary it runs, or ``None`` for a link that does not read.
+    :param root: The root directory its service sees the file system from.
+    :param status: Its status, or ``None`` for one that does not read.
+    :param own: The check's own status, if not the one its process has.
+    """
+
+    exe: str | None = _AGENT_BINARY
+    root: str = "/"
+    status: str | None = field(default_factory=own_status)
+    own: str | None = None
+
+
+def fake_agent(run_dir: Path, view: AgentView | None = None) -> Path:
+    """Lay out the fake ``/proc/<pid>`` of the unit's main process.
+
+    :param run_dir: The run's directory.
+    :param view: What it shows; the agent running ``pbm-agent`` in the step's view of
+        the file system unless given.
+    :return: The fake ``/proc/<pid>`` directory, beside a ``/proc/self`` leading to the
+        real one unless the view gives the check's own status.
+    """
+    view = view or AgentView()
+    agent = run_dir / "root" / "proc" / _AGENT_PID
+    agent.mkdir(parents=True)
+    if view.own is None:
+        (agent.parent / "self").symlink_to("/proc/self")
+    else:
+        (agent.parent / "self").mkdir()
+        (agent.parent / "self" / "status").write_text(view.own, encoding="utf-8")
+    if view.exe is not None:
+        (agent / "exe").symlink_to(view.exe)
+    (agent / "root").symlink_to(view.root)
+    if view.status is not None:
+        (agent / "status").write_text(view.status, encoding="utf-8")
+    return agent
+
+
+def separate_root(tmp_path: Path, directory: Path) -> Path:
+    """Make a root directory holding its own directory at ``directory``'s path.
+
+    :param tmp_path: The test's temporary directory.
+    :param directory: The storage directory as the step sees it.
+    :return: The root, under which the path leads to another, empty directory.
+    """
+    root = tmp_path / "agent root"
+    root.joinpath(*directory.parts[1:]).mkdir(parents=True)
+    return root
+
+
+def agent_ids(*, drop: str = "", base: str | None = None, **values: str) -> str:
+    """Return a fake agent's status with some lines changed or one left out.
+
+    :param drop: The key of a line to leave out.
+    :param base: The status to change; :func:`own_status` unless given.
+    :param values: New values by key, such as ``Groups="4 1000"``.
+    :return: The lines, as a fake agent's status.
+    """
+    return "".join(
+        f"{key}:\t{values.get(key, value.strip())}\n"
+        for key, _, value in (
+            line.partition(":") for line in (base or own_status()).splitlines()
+        )
+        if key != drop
+    )
+
+
+def link_chain(directory: Path, target: Path, count: int) -> Path:
+    """Make ``count`` links in ``directory``, each leading to the next, the last to ``target``.
+
+    :param directory: Where the links go.
+    :param target: Where the last one leads, by an absolute path.
+    :return: The first link.
+    """
+    for n in range(count, 0, -1):
+        (directory / f"hop{n}").symlink_to(target if n == count else f"hop{n + 1}")
+    return directory / "hop1"
+
+
+def run_check(
+    tmp_path: Path,
+    step_kind: BackupStepKind,
+    directory: Path | str,
+    *,
+    view: AgentView | None = None,
+    wrapper: Sequence[str] = (),
+    member_no: int | None = None,
+    peers: Sequence[int] = (),
+    **stub_env: str,
+) -> StepRun:
+    """Run one check step for real against ``directory``, in its own run directory.
+
+    :param tmp_path: The test's temporary directory; the run takes a directory named
+        after the step under it.
+    :param step_kind: The check step.
+    :param directory: The storage directory.
+    :param view: What the unit's main process shows, if not the default.
+    :param wrapper: The command that runs ``bash`` with the script, if any.
+    :param member_no: The member's number, if not :func:`check_body`'s.
+    :param peers: The members whose directories a clean-up proves.
+    :param stub_env: ``STUB_*`` variables steering the stubs.
+    :return: What the run left behind.
+    """
+    run_dir = tmp_path / "runs" / f"{step_kind.value}-{time.monotonic_ns()}"
+    fake_agent(run_dir, view)
+    body = check_body(step_kind, directory, member_no=member_no, peers=peers)
+    return run_step(run_dir, body, wrapper=wrapper, **stub_env)
+
+
+def check_environments(run: StepRun, command: str) -> list[dict[str, str]]:
+    """Read the environments a stubbed command ran with in one run.
+
+    :param run: The run.
+    :param command: The stubbed command's name.
+    :return: One mapping per call, without what ``bash`` adds to a stub by itself.
+    """
+    calls = [
+        text for name, text in run.environments.items() if name.split(".")[1] == command
+    ]
+    return [
+        {
+            key: value
+            for key, _, value in (line.partition("=") for line in text.splitlines())
+            if key not in _SHELL_ADDED
+        }
+        for text in calls
+    ]
+
+
+def check_outcome(run: StepRun, step_kind: BackupStepKind) -> StepOutcome:
+    """Read a check run's outcome, which every run reports.
+
+    :param run: The run.
+    :param step_kind: The step that ran.
+    :return: The outcome.
+    """
+    outcome = read_outcome(step_kind, _NONCE, run.stdout)
+    assert outcome is not None, run.stdout
+    return outcome
+
+
+def root_part(body: str) -> str:
+    """Return the part of a check body root runs, without the check's own process.
+
+    :param body: The body.
+    :return: The body with the text between the check's here-document markers cut.
+    """
+    head, _, rest = body.partition("<<'OM_FS_CHECK'")
+    _, _, tail = rest.partition("\nOM_FS_CHECK\n")
+    return f"{head}{tail}"
+
+
+@pytest.fixture
+def storage(tmp_path: Path) -> Path:
+    """Make the test's storage directory, named as :data:`STORAGE_PATH` is.
+
+    :param tmp_path: The test's temporary directory.
+    :return: The directory, empty, its name holding a space, quotes and ``$(...)``.
+    """
+    directory = tmp_path.joinpath("storage", *PurePosixPath(STORAGE_PATH).parts[1:])
+    directory.mkdir(parents=True)
+    return directory
+
+
+#: The words of the shell the check's process uses where a command can stand.
+_SHELL_WORDS = frozenset(
+    [
+        "break",
+        "case",
+        "cd",
+        "continue",
+        "do",
+        "done",
+        "elif",
+        "else",
+        "esac",
+        "exit",
+        "fi",
+        "for",
+        "if",
+        "in",
+        "local",
+        "printf",
+        "read",
+        "return",
+        "set",
+        "shopt",
+        "then",
+        "trap",
+        "true",
+        "umask",
+        "until",
+        "while",
+    ]
+)
+
+
+def entries(directory: Path) -> list[str]:
+    """List a storage directory, each member directory's random end as ``_RANDOM``.
+
+    :param directory: The storage directory.
+    :return: The names, sorted.
+    """
+    return sorted(
+        re.sub(r"(\.d[0-9]{1,2}\.)[A-Za-z0-9]{10}$", rf"\g<1>{_RANDOM}", entry.name)
+        for entry in directory.iterdir()
+    )
+
+
+def member_dir(directory: Path, number: int) -> Path:
+    """Find the one directory a member made in the attempt.
+
+    :param directory: The storage directory.
+    :param number: The member's number.
+    :return: The directory.
+    """
+    [found] = directory.glob(f"{_MARKER}.d{number}.*")
+    return found
+
+
+def _aged(path: Path) -> Path:
+    """Date ``path`` back past the age a later check removes a check's file at.
+
+    :param path: The file, link or directory.
+    :return: ``path``.
+    """
+    then = time.time() - (_FS_CHECK_STALE_MIN + 5) * 60
+    os.utime(path, (then, then), follow_symlinks=False)
+    return path
+
+
+class TestFsCheckScript:
+    """Assert what the shared-directory check's scripts say, before they run."""
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_no_file_is_written_through_or_over_an_entry(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Write a file only in the open that creates it, with ``O_EXCL``."""
+        script = f"{_FS_CHECK_HEAD}{_FS_CHECK_STEPS[step_kind].body}"
+        writing = [
+            line for line in script.splitlines() if "dd " in line and " of=" in line
+        ]
+
+        assert all("conv=excl" in line for line in writing)
+        assert writing
+        assert script.count(" of=") == len(writing)
+        assert script.count('of="$marker"') == (
+            step_kind is BackupStepKind.PBM_FS_CHECK_WRITE
+        )
+        assert all("fsync" in line and "oflag=nofollow" in line for line in writing)
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_the_check_process_makes_no_here_document(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Keep ``<<`` out of the check's process, whose environment has no ``TMPDIR``."""
+        assert "<<" not in f"{_FS_CHECK_HEAD}{_FS_CHECK_STEPS[step_kind].body}"
+
+    def test_the_check_process_runs_only_the_commands_it_needs(self) -> None:
+        """Run no command that names, moves, copies or changes the mode of an entry.
+
+        ``mv`` copies and sets modes by name when a rename fails, for example. Every
+        run of a check also fails on such a program (:func:`run_step`); this reads the
+        lines no test runs, and the paths, which need no ``PATH``.
+        """
+        script = "".join(
+            [_FS_CHECK_HEAD, *(step.body for step in _FS_CHECK_STEPS.values())]
+        )
+        code = "\n".join(
+            line for line in script.splitlines() if not line.lstrip().startswith("#")
+        )
+        functions = set(
+            re.findall(r"^([a-z_]+)\(\) [({]$|^([a-z_]+)\(\) \{ ", code, re.MULTILINE)
+        )
+        names = {name for pair in functions for name in pair if name}
+        starts = r"^|[;|&!]|\{ |(?<!\()\((?!\()|-r |--foreground [0-9]+ |\) |\b(?:then|do|else|if|while|until)\b"
+        called = set(
+            re.findall(
+                rf"(?:{starts})\s*(?:\w+=[^\s;|&]* +)*([a-z][a-z_]*)\b(?![=+)])",
+                code,
+                re.MULTILINE,
+            )
+        )
+        paths = set(re.findall(r"(?<![\w$}/.])/[a-z][\w./-]*", code))
+
+        assert called - names - _SHELL_WORDS == _FS_CHECK_COMMANDS
+        assert paths == {
+            "/dev/null",
+            "/dev/urandom",
+            "/proc/",
+            "/proc/self/status",
+            _AGENT_BINARY,
+        }
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_the_check_process_makes_one_directory_in_one_call(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Create a directory only with ``mktemp -d``, under its final name."""
+        script = f"{_FS_CHECK_HEAD}{_FS_CHECK_STEPS[step_kind].body}"
+
+        assert re.findall(r"mktemp .*?\"", script) == (
+            []
+            if step_kind is BackupStepKind.PBM_FS_CHECK_CLEANUP
+            else ['mktemp -d -- "']
+        )
+        assert script.count('mktemp -d -- "$marker.d$member.XXXXXXXXXX"') == (
+            step_kind is not BackupStepKind.PBM_FS_CHECK_CLEANUP
+        )
+
+    def test_a_search_stays_in_the_signalled_process_group(self) -> None:
+        """Let a signal to the check reach the search it waits for."""
+        assert re.findall(r"timeout .*(?= find )", _FS_CHECK_HEAD) == [
+            f"timeout --foreground {_FS_CHECK_SWEEP_LIMIT_S}"
+        ]
+
+    @pytest.mark.skipif(
+        shutil.which("shellcheck") is None, reason="shellcheck is not installed"
+    )
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_the_check_process_passes_shellcheck(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Pass ``shellcheck`` with the process a check runs as pbm-agent's user."""
+        process = f"#!/bin/bash\n{_FS_CHECK_HEAD}{_FS_CHECK_STEPS[step_kind].body}"
+
+        subprocess.run(
+            ["shellcheck", "-s", "bash", "-"], input=process, text=True, check=True
+        )
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_root_reads_the_unit_and_never_the_agents_process(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Read the agent's unit as root, and nothing under ``/proc`` or its view."""
+        body = check_body(step_kind, Path(STORAGE_PATH))
+        process = f"{_FS_CHECK_HEAD}{_FS_CHECK_STEPS[step_kind].body}"
+
+        assert "systemctl show -p ActiveState" in root_part(body)
+        assert "/proc/" in process
+        assert "/proc/" not in root_part(body)
+        assert "nsenter" not in body
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_every_here_document_is_made_in_the_private_directory(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Point ``TMPDIR`` at the private directory before the first ``<<``."""
+        lines = check_body(step_kind, Path(STORAGE_PATH)).splitlines()
+        first = next(n for n, line in enumerate(lines) if "<<" in line)
+
+        assert lines.index("TMPDIR=$work") < first
+        assert lines.index("TMPDIR=$work") > lines.index(
+            "trap 'rm -rf -- \"$work\"' EXIT"
+        )
+
+
+class TestFsCheckUnit:
+    """Run the check against stubbed units: the ids it takes and what it refuses."""
+
+    @pytest.mark.parametrize(
+        ("unit", "ids"),
+        [
+            ({}, _AGENT_IDS),
+            ({"STUB_USER": "998"}, _AGENT_IDS),
+            ({"STUB_BOUNDING": "cap_chown"}, _AGENT_IDS),
+            ({"STUB_GROUP": "mongod"}, "--reuid=998 --regid=996 --groups=996,4"),
+            (
+                {
+                    "STUB_GROUP": "mongod",
+                    "STUB_GROUP_DB": _GROUP_DB.replace("pbm:x:997:", "pbm:x:997:pbm"),
+                },
+                "--reuid=998 --regid=996 --groups=996,4,997",
+            ),
+            (
+                {"STUB_SUPPLEMENTARY": "backup 996 adm"},
+                "--reuid=998 --regid=997 --groups=997,4,34,996",
+            ),
+            ({"STUB_GROUP": "root"}, "--reuid=998 --regid=0 --clear-groups"),
+            ({"STUB_USER": ""}, "--reuid=0 --regid=0 --clear-groups"),
+            (
+                {"STUB_USER": "", "STUB_GROUP": "adm"},
+                "--reuid=0 --regid=4 --clear-groups",
+            ),
+            (
+                {"STUB_USER": "root", "STUB_SUPPLEMENTARY": "adm"},
+                "--reuid=0 --regid=0 --groups=4",
+            ),
+        ],
+        ids=[
+            "user",
+            "numeric-user",
+            "narrowed-user",
+            "group",
+            "group-and-own-group-member",
+            "supplementary-groups",
+            "root-group",
+            "no-user",
+            "no-user-with-group",
+            "root-with-supplementary-group",
+        ],
+    )
+    def test_the_ids_are_the_ones_systemd_gives_the_unit(
+        self, tmp_path: Path, storage: Path, unit: dict[str, str], ids: str
+    ) -> None:
+        """Resolve the unit's user, group and groups through the account database."""
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage, **unit)
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert f"setpriv --no-new-privs {ids} -- {_PROCESS_TIMEOUT} bash" in run.argv
+
+    @pytest.mark.parametrize(
+        "unit",
+        [
+            {"STUB_UNIT_FAILS": "1"},
+            {"STUB_UNIT_RC": "1"},
+            {"STUB_DYNAMIC_USER": "yes"},
+            {"STUB_PRIVATE_USERS": "yes"},
+            {"STUB_PRIVATE_USERS": "self"},
+            {"STUB_ROOT_DIRECTORY": "/srv/jail"},
+            {"STUB_ROOT_IMAGE": "/srv/agent.raw"},
+            {"STUB_AMBIENT": "cap_dac_override"},
+            {"STUB_USER": "ghost"},
+            {"STUB_GROUP": "ghost"},
+            {"STUB_SUPPLEMENTARY": "adm ghost"},
+            {"STUB_UMASK": ""},
+            {"STUB_USER": "", "STUB_BOUNDING": "cap_chown cap_dac_override cap_fowner"},
+            {"STUB_USER": "", "STUB_SECURE_BITS": "1"},
+            {"STUB_USER": "", "STUB_UNIT_OMITS": "SecureBits"},
+        ],
+        ids=[
+            "systemctl-fails",
+            "systemctl-fails-after-printing",
+            "dynamic-user",
+            "private-users",
+            "private-users-self",
+            "root-directory",
+            "root-image",
+            "ambient-capabilities",
+            "unknown-user",
+            "unknown-group",
+            "unknown-supplementary-group",
+            "no-umask",
+            "narrowed-root",
+            "root-with-secure-bits",
+            "root-without-secure-bits-line",
+        ],
+    )
+    def test_a_unit_the_check_cannot_reproduce_blocks(
+        self, tmp_path: Path, storage: Path, unit: dict[str, str]
+    ) -> None:
+        """Block on a unit the check cannot run as, starting no check process."""
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage, **unit)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.AGENT_CONTEXT_UNSUPPORTED
+        assert outcome.result.kind is StepResultKind.BLOCKED
+        assert "systemctl show -p ActiveState" in run.argv
+        assert "setpriv" not in run.argv
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize("name", _FS_UNIT_PROPERTIES)
+    def test_a_reply_without_a_property_blocks(
+        self, tmp_path: Path, storage: Path, name: str
+    ) -> None:
+        """Block on a ``systemctl`` reply that has no line for a property it was asked."""
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage, STUB_UNIT_OMITS=name
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.AGENT_CONTEXT_UNSUPPORTED
+        assert f"-p {name} " in run.argv
+        assert "setpriv" not in run.argv
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "unit",
+        [
+            {"STUB_ACTIVE_STATE": "activating", "STUB_SUB_STATE": "start"},
+            {"STUB_ACTIVE_STATE": "deactivating", "STUB_SUB_STATE": "stop-sigterm"},
+            {"STUB_ACTIVE_STATE": "inactive", "STUB_SUB_STATE": "dead"},
+            {"STUB_MAIN_PID": "0"},
+            {"STUB_MAIN_PID": ""},
+            {"STUB_MAIN_PID": "12x"},
+        ],
+        ids=["starting", "stopping", "stopped", "no-pid", "empty-pid", "bad-pid"],
+    )
+    def test_a_unit_that_is_not_running_blocks(
+        self, tmp_path: Path, storage: Path, unit: dict[str, str]
+    ) -> None:
+        """Block on a unit not active and running with a main process."""
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage, **unit)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ)
+        assert outcome.reason is HostStepReason.AGENT_NOT_RUNNING
+        assert outcome.result.kind is StepResultKind.BLOCKED
+        assert "show -p ActiveState -p SubState -p MainPID" in run.argv
+        assert "setpriv" not in run.argv
+
+    def test_the_unit_umask_shapes_the_marker(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Create the marker under the unit's umask, as PBM creates its files."""
+        run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            view=AgentView(status=agent_ids(Umask=_NARROW_UMASK)),
+            STUB_UMASK=_NARROW_UMASK,
+        )
+
+        mode = stat.S_IMODE((storage / _MARKER).stat().st_mode)
+        assert mode == _CREATE_MODE & ~int(_NARROW_UMASK, 8)
+
+    def test_a_main_process_that_changes_fails_the_check(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Fail a check during which the unit's main process became another one."""
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            STUB_MAIN_PID_MOVES_AT="2",
+            STUB_MAIN_PID_LATER="4343",
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.STORAGE_CHECK_FAILED
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert "setpriv --no-new-privs" in run.argv
+        assert (run.capture / "main-pid-reads").read_text(encoding="utf-8") == "2"
+        assert (storage / _MARKER).is_file()
+
+    def test_no_word_from_the_check_process_fails_the_step(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Fail a check whose process printed no word it knows."""
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage, STUB_SETPRIV_FAILS="1"
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.STORAGE_CHECK_FAILED
+        assert "setpriv --no-new-privs" in run.argv
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("process", "reason"),
+        [
+            ({"STUB_SETPRIV_SAYS": "storage_marked"}, None),
+            (
+                {"STUB_SETPRIV_SAYS": "storage_marked", "STUB_SETPRIV_RC": "1"},
+                HostStepReason.STORAGE_CHECK_FAILED,
+            ),
+            (
+                {"STUB_SETPRIV_FLOODS": "storage_marked"},
+                HostStepReason.STORAGE_CHECK_FAILED,
+            ),
+        ],
+        ids=["one-word", "word-then-error", "endless-output"],
+    )
+    def test_only_one_word_from_a_process_that_succeeded_counts(
+        self,
+        tmp_path: Path,
+        storage: Path,
+        process: dict[str, str],
+        reason: HostStepReason | None,
+    ) -> None:
+        """Take the word only from a process that succeeded, reading a bounded part."""
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage, **process)
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is reason
+        assert "setpriv --no-new-privs" in run.argv
+
+
+class TestFsCheckProcess:
+    """Assert how the check's process starts: ids, environment and descriptors."""
+
+    def test_the_check_runs_with_the_units_ids_in_the_steps_namespace(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Start one ``setpriv`` with the unit's ids, entering no other namespace."""
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+
+        dropping = [
+            line for line in run.argv.splitlines() if line.startswith("setpriv")
+        ]
+        assert dropping == [
+            (
+                f"setpriv --no-new-privs {_AGENT_IDS} -- {_PROCESS_TIMEOUT} "
+                "bash -c set -euo pipefail"
+            )
+        ]
+        assert "nsenter" not in run.argv
+        assert check_environments(run, "setpriv") == [
+            {
+                "PATH": str(run.script.parent / "check-bin"),
+                "LC_ALL": "C",
+                _FS_DIR_VAR: str(storage),
+                _FS_NAME_VAR: _MARKER,
+                _FS_CONTENT_VAR: CHECK_TOKEN,
+                _FS_UMASK_VAR: _UNIT_UMASK,
+                _FS_PID_VAR: _AGENT_PID,
+                _FS_MEMBER_VAR: "0",
+                _FS_PEERS_VAR: "",
+            }
+        ]
+        naming = [line for line in run.argv.splitlines() if str(storage) in line]
+        assert naming
+        assert all(line.startswith("stat -c %d:%i -- ") for line in naming)
+
+    def test_the_check_process_starts_from_an_empty_environment(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Keep every variable of the step's own environment from the check's process."""
+        run_dir = tmp_path / "run"
+        fake_agent(run_dir)
+        empty = tmp_path / "bash_env"
+        empty.touch()
+
+        run = run_step(
+            run_dir,
+            check_body(BackupStepKind.PBM_FS_CHECK_WRITE, storage),
+            env={"OM_CANARY": "leak", "BASH_ENV": str(empty)},
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        unit_reads = check_environments(run, "systemctl")
+        assert unit_reads
+        assert all(
+            "OM_CANARY" in environment and "BASH_ENV" in environment
+            for environment in unit_reads
+        )
+        dropping = check_environments(run, "setpriv")
+        assert len(dropping) == 1
+        assert set(dropping[0]) == _CHECK_ENVIRONMENT
+
+    def test_the_check_process_reads_and_prints_nothing_else(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Give the check's process ``/dev/null`` for stdin and stderr."""
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+
+        by_command = {name.split(".")[1]: fds for name, fds in run.descriptors.items()}
+        assert by_command["setpriv"]["0"] == os.devnull
+        assert by_command["setpriv"]["2"] == os.devnull
+        assert by_command["systemctl"]["2"] == os.devnull
+        assert by_command["systemctl"]["0"] != os.devnull
+
+
+class TestFsCheckRun:
+    """Run the shared-directory check for real against temporary storage directories."""
+
+    def test_a_shared_directory_passes_and_is_left_empty(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Write, find and prove each other's files in one directory, leaving nothing."""
+        write = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        marker = storage / _MARKER
+        written = marker.read_text(encoding="utf-8")
+        mode = stat.S_IMODE(marker.stat().st_mode)
+        after_write = entries(storage)
+        read = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+        after_read = entries(storage)
+        cleanup = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage, peers=[1]
+        )
+
+        assert check_outcome(write, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert written == f"{CHECK_TOKEN}\n"
+        assert mode == _CREATE_MODE & ~int(_UNIT_UMASK, 8)
+        assert after_write == _WRITTEN
+        assert check_outcome(read, BackupStepKind.PBM_FS_CHECK_READ).reason is None
+        assert after_read == [*_WRITTEN, _READER_DIR]
+        assert (
+            check_outcome(cleanup, BackupStepKind.PBM_FS_CHECK_CLEANUP).reason is None
+        )
+        assert [run.returncode for run in (write, read, cleanup)] == [0, 0, 0]
+        assert list(storage.iterdir()) == []
+        assert not list(tmp_path.rglob("pwned"))
+        assert not (Path.cwd() / "pwned").exists()
+
+    def test_a_separate_directory_is_not_shared(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report a directory that never shows the marker, after every look."""
+        separate = tmp_path / "other member"
+        separate.mkdir()
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+
+        read = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, separate)
+
+        outcome = check_outcome(read, BackupStepKind.PBM_FS_CHECK_READ)
+        assert outcome.reason is HostStepReason.STORAGE_NOT_SHARED
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert read.returncode == 1
+        sleeps = [name for name in read.environments if name.startswith("env.sleep.")]
+        assert len(sleeps) == _FS_CHECK_READ_ATTEMPTS - 1
+        assert list(separate.iterdir()) == []
+        assert (storage / _MARKER).is_file()
+
+    @pytest.mark.parametrize(
+        ("step_kind", "reason"),
+        [
+            (BackupStepKind.PBM_FS_CHECK_WRITE, HostStepReason.STORAGE_DIR_MISSING),
+            (BackupStepKind.PBM_FS_CHECK_READ, HostStepReason.STORAGE_DIR_MISSING),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, None),
+        ],
+        ids=lambda value: getattr(value, "value", None),
+    )
+    def test_a_missing_directory_is_never_created(
+        self, tmp_path: Path, step_kind: BackupStepKind, reason: HostStepReason | None
+    ) -> None:
+        """Report a missing directory, or nothing left to clean, and never make one."""
+        missing = tmp_path / "missing" / "pbm"
+
+        run = run_check(tmp_path, step_kind, missing)
+
+        assert check_outcome(run, step_kind).reason is reason
+        assert not missing.parent.exists()
+
+    def test_a_file_at_the_directory_path_is_missing(self, tmp_path: Path) -> None:
+        """Report a file where the directory should be, leaving the file as it was."""
+        file = tmp_path / "pbm"
+        file.write_text("data\n", encoding="utf-8")
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, file)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_MISSING
+        assert file.read_text(encoding="utf-8") == "data\n"
+
+    @pytest.mark.skipif(_AS_ROOT, reason="root writes through any mode")
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_read_only_directory_is_not_writable(
+        self, tmp_path: Path, storage: Path, step_kind: BackupStepKind
+    ) -> None:
+        """Report a directory pbm-agent's user cannot create a file in, at every step."""
+        storage.chmod(0o555)
+
+        run = run_check(tmp_path, step_kind, storage)
+
+        storage.chmod(0o755)
+        assert check_outcome(run, step_kind).reason is (
+            HostStepReason.STORAGE_DIR_NOT_WRITABLE
+        )
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.skipif(_AS_ROOT, reason="root writes through any mode")
+    def test_a_repeat_in_a_directory_turned_read_only_is_not_writable(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report the directory not writable even to a repeat finding its own marker."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        storage.chmod(0o555)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+
+        storage.chmod(0o755)
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_NOT_WRITABLE
+        assert (storage / _MARKER).read_text(encoding="utf-8") == f"{CHECK_TOKEN}\n"
+
+    @pytest.mark.skipif(_AS_ROOT, reason="root writes through any mode")
+    def test_a_marker_the_cleanup_cannot_remove_is_reported(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report the marker left behind when the directory turned read-only."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        storage.chmod(0o555)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage)
+
+        storage.chmod(0o755)
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_NOT_WRITABLE
+        assert (storage / _MARKER).read_text(encoding="utf-8") == f"{CHECK_TOKEN}\n"
+
+    @pytest.mark.skipif(_AS_ROOT, reason="root reads through any mode")
+    def test_a_marker_the_reader_cannot_read_is_not_readable(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report a marker pbm-agent's user sees and cannot read."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        (storage / _MARKER).chmod(0)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ)
+        assert outcome.reason is HostStepReason.STORAGE_NOT_READABLE
+        assert entries(storage) == _WRITTEN
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "foreign-file",
+            "empty-file",
+            "start-of-token",
+            "link",
+            "dangling-link",
+            "dir",
+            "fifo",
+        ],
+    )
+    def test_an_entry_at_the_marker_name_is_left_alone(
+        self, tmp_path: Path, storage: Path, entry: str
+    ) -> None:
+        """Refuse to write over, or through, anything already at the marker's name."""
+        outside = tmp_path / "outside"
+        outside.write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+        marker = storage / _MARKER
+        match entry:
+            case "foreign-file":
+                marker.write_text("someone else\n", encoding="utf-8")
+            case "empty-file":
+                marker.touch()
+            case "start-of-token":
+                marker.write_text(CHECK_TOKEN[:9], encoding="utf-8")
+            case "link":
+                marker.symlink_to(outside)
+            case "dangling-link":
+                marker.symlink_to(tmp_path / "nowhere")
+            case "dir":
+                marker.mkdir()
+            case "fifo":
+                os.mkfifo(marker)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.STORAGE_MARKER_EXISTS
+        assert outcome.result.kind is StepResultKind.BLOCKED
+        assert outside.read_text(encoding="utf-8") == f"{CHECK_TOKEN}\n"
+        assert not (tmp_path / "nowhere").exists()
+        assert marker.is_symlink() is entry.endswith("link")
+        assert entries(storage) == [_MARKER]
+
+    def test_a_repeated_write_finds_its_own_marker(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report a repeat that finds the marker holding its token as written."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        marker = storage / _MARKER
+        first = marker.stat()
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert (marker.stat().st_ino, marker.stat().st_mtime_ns) == (
+            first.st_ino,
+            first.st_mtime_ns,
+        )
+
+    @pytest.mark.parametrize("entry", ["foreign-file", "link"])
+    def test_the_cleanup_leaves_what_it_did_not_write(
+        self, tmp_path: Path, storage: Path, entry: str
+    ) -> None:
+        """Remove only a regular file holding the token, never a link or other text."""
+        outside = tmp_path / "outside"
+        outside.write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+        marker = storage / _MARKER
+        if entry == "link":
+            marker.symlink_to(outside)
+        else:
+            marker.write_text("someone else\n", encoding="utf-8")
+        before = marker.lstat()
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage)
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP).reason is None
+        assert (marker.lstat().st_ino, marker.lstat().st_mode) == (
+            before.st_ino,
+            before.st_mode,
+        )
+        assert outside.read_text(encoding="utf-8") == f"{CHECK_TOKEN}\n"
+
+    @pytest.mark.parametrize("entry", ["other-token", "link", "fifo", "padded"])
+    def test_a_reader_trusts_only_a_regular_file_holding_the_token(
+        self, tmp_path: Path, storage: Path, entry: str
+    ) -> None:
+        """Read a link, a pipe, another token or more than the token as no marker."""
+        (storage / _WRITER_DIR).mkdir(_OWN_MODE)
+        outside = tmp_path / "outside"
+        outside.write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+        marker = storage / _MARKER
+        match entry:
+            case "link":
+                marker.symlink_to(outside)
+            case "fifo":
+                os.mkfifo(marker)
+            case "padded":
+                marker.write_text(
+                    f"{CHECK_TOKEN}\n" + "\n" * _FS_MARKER_READ_MAX, encoding="utf-8"
+                )
+            case "other-token":
+                marker.write_text(f"{'0' * 32}\n", encoding="utf-8")
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ)
+        assert outcome.reason is HostStepReason.STORAGE_NOT_SHARED
+
+    @pytest.mark.parametrize(
+        ("swap", "reason"),
+        [
+            ("", None),
+            ("link", HostStepReason.STORAGE_NOT_SHARED),
+            ("pipe", HostStepReason.STORAGE_NOT_SHARED),
+        ],
+        ids=["unchanged", "link", "pipe"],
+    )
+    def test_a_marker_replaced_before_its_read_is_read_as_no_marker_at_once(
+        self, tmp_path: Path, storage: Path, swap: str, reason: HostStepReason | None
+    ) -> None:
+        """Read a marker that turns into a link or a pipe as no marker, at once.
+
+        The read follows no link and waits on no writer, so the step ends within its
+        timeout.
+        """
+        outside = tmp_path / "outside"
+        outside.write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+        (storage / _MARKER).write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+        (storage / _WRITER_DIR).mkdir(_OWN_MODE)
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_READ,
+            storage,
+            STUB_READ_SWAP=swap,
+            STUB_READ_SWAP_NAME=_MARKER,
+            STUB_READ_SWAP_TARGET=str(outside),
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ).reason is reason
+        assert (run.capture / "swapped").exists() is bool(swap)
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_only_old_files_of_the_check_are_swept(
+        self, tmp_path: Path, storage: Path, step_kind: BackupStepKind
+    ) -> None:
+        """Remove the check's own files past the age limit, and nothing else."""
+        if step_kind is BackupStepKind.PBM_FS_CHECK_READ:
+            run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        width = len(CHECK_ID)
+        swept = [
+            f"{_FS_CHECK_PREFIX}{'a' * width}",
+            f"{_FS_CHECK_PREFIX}{'b' * width}.{'c' * 16}",
+        ]
+        kept = [
+            f"{_FS_CHECK_PREFIX}{'E' * width}",
+            f"{_FS_CHECK_PREFIX}{'f' * (width - 1)}",
+            f"{_FS_CHECK_PREFIX}{'a' * width}.json",
+            ".pbm.init",
+        ]
+        fresh = f"{_FS_CHECK_PREFIX}{'d' * width}"
+        link = f"{_FS_CHECK_PREFIX}{'1' * width}"
+        folder = f"{_FS_CHECK_PREFIX}{'2' * width}"
+        member = f"{_FS_CHECK_PREFIX}{'3' * width}.d12.{_RANDOM}"
+        in_use = f"{_FS_CHECK_PREFIX}{'4' * width}.d1.{_RANDOM}"
+        filled = f"{_FS_CHECK_PREFIX}{'5' * width}.d1.{_RANDOM}"
+        numbered = f"{_FS_CHECK_PREFIX}{'6' * width}.d123.{_RANDOM}"
+        longer = f"{_FS_CHECK_PREFIX}{'8' * width}.d1.{_RANDOM}0"
+        linked = f"{_FS_CHECK_PREFIX}{'7' * width}.d1.{_RANDOM}"
+        outside = tmp_path / "outside"
+        for name in (*swept, *kept, fresh):
+            (storage / name).write_text("x\n", encoding="utf-8")
+        (storage / link).symlink_to(tmp_path / "nowhere")
+        for name in (folder, member, longer, in_use, filled, numbered):
+            (storage / name).mkdir()
+        probe = f"{_FS_CHECK_PREFIX}{'3' * width}.{'c' * 16}"
+        (storage / member / probe).touch()
+        (storage / filled / "someone else").touch()
+        outside.mkdir()
+        (outside / probe).touch()
+        (storage / linked).symlink_to(outside)
+        for entry in storage.iterdir():
+            if not entry.name.startswith((fresh, in_use, _MARKER)):
+                _aged(entry)
+
+        run = run_check(tmp_path, step_kind, storage)
+
+        assert check_outcome(run, step_kind).reason is None
+        left = set(entries(storage)) - {*_WRITTEN, _READER_DIR}
+        stay = {fresh, link, folder, in_use, filled, numbered, longer, linked}
+        assert left == {*kept, *stay}
+        assert (outside / probe).exists()
+
+    def test_a_step_never_sweeps_its_own_attempts_names(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Keep what the running attempt created, whatever its age."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        others = f"{_MARKER}.d2.{_RANDOM}"
+        (storage / others).mkdir()
+        for entry in storage.iterdir():
+            _aged(entry)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ).reason is None
+        assert entries(storage) == [*_WRITTEN, _READER_DIR, others]
+
+    def test_the_storages_clock_tells_the_age(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Sweep by the time the storage gives a new file, not by this host's clock."""
+        fresh = storage / f"{_FS_CHECK_PREFIX}{'d' * len(CHECK_ID)}"
+        fresh.touch()
+        ahead = int(time.time()) + 2 * _FS_CHECK_STALE_MIN * 60
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            STUB_STORAGE_TIME=str(ahead),
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert not fresh.exists()
+
+    def test_a_sweep_removes_a_limited_number(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Leave the rest of many leftovers to later checks, after the step's proof."""
+        extra = 5
+        for number in range(_FS_CHECK_SWEEP_MAX + extra):
+            leftover = storage / f"{_FS_CHECK_PREFIX}{number:0{len(CHECK_ID)}x}"
+            leftover.touch()
+            _aged(leftover)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        left = set(entries(storage)) - set(_WRITTEN)
+        assert len(left) == extra
+
+    def test_a_sweep_passes_over_other_users_entries(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Remove only what the storage shows as owned like the step's own file."""
+        leftover = storage / f"{_FS_CHECK_PREFIX}{'d' * len(CHECK_ID)}"
+        leftover.touch()
+        _aged(leftover)
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            STUB_STORAGE_OWNER=spare_id(),
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert leftover.exists()
+
+    def test_a_lost_checks_marker_goes_with_a_later_check(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Sweep what a check that never cleaned up left, once it is old."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        for entry in storage.iterdir():
+            _aged(entry)
+        later = "9" * len(CHECK_ID)
+        run_dir = tmp_path / "later"
+        fake_agent(run_dir)
+
+        run = run_step(
+            run_dir, check_body(BackupStepKind.PBM_FS_CHECK_WRITE, storage, later)
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert entries(storage) == [
+            f"{_FS_CHECK_PREFIX}{later}",
+            f"{_FS_CHECK_PREFIX}{later}.d0.{_RANDOM}",
+        ]
+
+    def test_a_sweep_that_takes_long_stops_and_the_step_passes(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Start no removal once the sweep's time is over."""
+        leftover = storage / f"{_FS_CHECK_PREFIX}{'d' * len(CHECK_ID)}"
+        leftover.touch()
+        _aged(leftover)
+        run_dir = tmp_path / "slow"
+        fake_agent(run_dir)
+        body = check_body(BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        limit = f"until=$((SECONDS + {_FS_CHECK_SWEEP_LIMIT_S}))"
+        assert limit in body
+
+        run = run_step(run_dir, body.replace(limit, "until=$((SECONDS - 1))"))
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert leftover.exists()
+
+    def test_a_second_signal_does_not_stop_the_clean_up(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Remove the marker and the directory when a signal comes amid the clean-up."""
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            STUB_WRITE_FAILS="killed",
+            STUB_WRITE_NAME=_MARKER,
+            STUB_TERM_ON_READ=_MARKER,
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.STORAGE_CHECK_FAILED
+        assert f"dd if={_MARKER} " in run.argv
+        assert list(storage.iterdir()) == []
+
+    def test_a_marker_that_appears_on_a_later_look_is_shared(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Find the marker on the look after the second pause, as a slow mount shows it."""
+        (storage / _WRITER_DIR).mkdir(_OWN_MODE)
+        source = tmp_path / "marker"
+        source.write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_READ,
+            storage,
+            STUB_MARKER_ON_SLEEP="2",
+            STUB_MARKER_FROM=str(source),
+            STUB_MARKER_TO=str(storage / _MARKER),
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ).reason is None
+        assert (run.capture / "sleeps").read_text(encoding="utf-8") == "2"
+
+    @pytest.mark.parametrize(
+        ("written", "reason", "left"),
+        [
+            ("empty", HostStepReason.STORAGE_DIR_NOT_WRITABLE, []),
+            ("start", HostStepReason.STORAGE_DIR_NOT_WRITABLE, []),
+            ("killed", HostStepReason.STORAGE_CHECK_FAILED, []),
+            ("other", HostStepReason.STORAGE_MARKER_EXISTS, [_MARKER]),
+            ("link", HostStepReason.STORAGE_MARKER_EXISTS, [_MARKER]),
+        ],
+        ids=["empty", "start-of-token", "ended-while-writing", "other-text", "link"],
+    )
+    def test_a_marker_not_written_whole_is_removed_only_while_it_is_ours(
+        self,
+        tmp_path: Path,
+        storage: Path,
+        written: str,
+        reason: HostStepReason,
+        left: list[str],
+    ) -> None:
+        """Remove what a failed write left only while it is empty or the token's start."""
+        outside = tmp_path / "outside"
+        outside.write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            STUB_WRITE_FAILS=written,
+            STUB_WRITE_NAME=_MARKER,
+            STUB_WRITE_TARGET=str(outside),
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is reason
+        assert "setpriv --no-new-privs" in run.argv
+        assert [p.name for p in storage.iterdir()] == left
+        assert outside.read_text(encoding="utf-8") == f"{CHECK_TOKEN}\n"
+
+
+class TestFsCheckDirectories:
+    """Run the check against the directories PBM's agents make for each other."""
+
+    @pytest.mark.parametrize("umask", ["0022", "0002", "0077"])
+    def test_a_member_directory_is_open_to_its_user_alone(
+        self, tmp_path: Path, storage: Path, umask: str
+    ) -> None:
+        """Make the directory so that only the user that made it writes in it."""
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            view=AgentView(status=agent_ids(Umask=umask)),
+            STUB_UMASK=umask,
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert stat.S_IMODE(member_dir(storage, 0).stat().st_mode) == _OWN_MODE
+        assert entries(storage) == _WRITTEN
+
+    @pytest.mark.parametrize("swap", ["link", "directory"])
+    @pytest.mark.parametrize(
+        "step_kind",
+        [BackupStepKind.PBM_FS_CHECK_WRITE, BackupStepKind.PBM_FS_CHECK_READ],
+        ids=["writer", "reader"],
+    )
+    def test_a_directory_replaced_once_made_keeps_its_mode_and_files(
+        self, tmp_path: Path, storage: Path, step_kind: BackupStepKind, swap: str
+    ) -> None:
+        """Change nothing of what takes the new directory's name once it is made."""
+        if step_kind is BackupStepKind.PBM_FS_CHECK_READ:
+            run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        other = tmp_path / "other"
+        other.mkdir(0o750)
+        (other / "kept").write_text("kept\n", encoding="utf-8")
+        before = other.stat()
+
+        run = run_check(
+            tmp_path,
+            step_kind,
+            storage,
+            STUB_NEW_SWAP=swap,
+            STUB_NEW_SWAP_TARGET=str(other),
+        )
+
+        assert (run.capture / "swapped-new").is_dir()
+        assert check_outcome(run, step_kind).reason is (
+            HostStepReason.STORAGE_DIR_NOT_WRITABLE if swap == "link" else None
+        )
+        number = int(step_kind is BackupStepKind.PBM_FS_CHECK_READ)
+        after = other if swap == "link" else member_dir(storage, number)
+        assert (after.stat().st_ino, after.stat().st_mode) == (
+            before.st_ino,
+            before.st_mode,
+        )
+        assert [p.name for p in after.iterdir()] == ["kept"]
+
+    @pytest.mark.parametrize("bits", [0o020, 0o002], ids=["group", "others"])
+    def test_a_writers_directory_opened_to_others_proves_nothing(
+        self, tmp_path: Path, storage: Path, bits: int
+    ) -> None:
+        """Refuse a writer's directory that a group or others may write."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        member_dir(storage, 0).chmod(_OWN_MODE | bits)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ)
+        assert outcome.reason is HostStepReason.STORAGE_OWNER_MISMATCH
+
+    @pytest.mark.parametrize("bits", [0o020, 0o002], ids=["group", "others"])
+    def test_a_readers_directory_opened_to_others_proves_nothing(
+        self, tmp_path: Path, storage: Path, bits: int
+    ) -> None:
+        """Refuse a reader's directory that a group or others may write."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        (storage / _READER_DIR).mkdir()
+        (storage / _READER_DIR).chmod(_OWN_MODE | bits)
+
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage, peers=[1]
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        assert outcome.summary == PbmFsCheckResult(members=[1])
+
+    def test_a_mount_that_shows_every_directory_open_passes(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Accept write bits the member's own directory shows too, as some mounts set."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        (storage / _READER_DIR).mkdir(_OWN_MODE)
+        for number in (0, 1):
+            member_dir(storage, number).chmod(0o777)
+
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage, peers=[1]
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP).reason is None
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.skipif(_AS_ROOT, reason="root writes through any mode")
+    def test_a_reader_closed_out_of_the_writers_directory_is_a_mismatch(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report a reader that writes in its own directory and not in the writer's."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        member_dir(storage, 0).chmod(0o555)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ)
+        assert outcome.reason is HostStepReason.STORAGE_OWNER_MISMATCH
+        assert entries(storage) == _WRITTEN
+
+    @pytest.mark.skipif(_AS_ROOT, reason="root writes through any mode")
+    def test_a_writer_closed_out_of_a_readers_directory_names_the_reader(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report every reader whose directory the writer cannot write in."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        for number, mode in ((1, 0o555), (2, 0o755), (12, 0o555)):
+            (storage / f"{_MARKER}.d{number}.{_RANDOM}").mkdir(mode)
+
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage, peers=[1, 2, 12]
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        assert outcome.reason is HostStepReason.STORAGE_OWNER_MISMATCH
+        assert outcome.summary == PbmFsCheckResult(members=[1, 12])
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize("entry", ["nothing", "link", "file"])
+    def test_a_peer_directory_that_never_appears_is_not_shared(
+        self, tmp_path: Path, storage: Path, entry: str
+    ) -> None:
+        """Look for a peer's directory as often as for the marker, following no link."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        if entry == "link":
+            (storage / _READER_DIR).symlink_to(outside)
+        elif entry == "file":
+            (storage / _READER_DIR).touch()
+
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage, peers=[1]
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        assert outcome.reason is HostStepReason.STORAGE_NOT_SHARED
+        sleeps = [name for name in run.environments if name.startswith("env.sleep.")]
+        assert len(sleeps) == _FS_CHECK_READ_ATTEMPTS - 1
+        assert not (storage / _MARKER).exists()
+        assert outside.exists()
+
+    def test_a_peer_directory_that_appears_on_a_later_look_is_proved(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Find a peer's directory after the second pause, as a slow mount shows it."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        source = tmp_path / "late"
+        source.mkdir(_OWN_MODE)
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_CLEANUP,
+            storage,
+            peers=[1],
+            STUB_MARKER_ON_SLEEP="2",
+            STUB_MARKER_FROM=str(source),
+            STUB_MARKER_TO=str(storage / _READER_DIR),
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP).reason is None
+        assert (run.capture / "sleeps").read_text(encoding="utf-8") == "2"
+        assert list(storage.iterdir()) == []
+
+    def test_a_storage_that_fills_before_the_writers_directory_is_no_mismatch(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report a reader that can no longer write in its own directory either."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_READ,
+            storage,
+            STUB_PROBES_FAIL_FROM="3",
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_NOT_WRITABLE
+        assert (run.capture / "probes").read_text(encoding="utf-8") == "4"
+
+    def test_a_probe_not_stored_whole_is_removed(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Remove the file of a probe that fails after its creation, in the sweep too."""
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            STUB_PROBES_FAIL_FROM="2",
+            STUB_PROBES_LEFT="1",
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert (run.capture / "probes").read_text(encoding="utf-8") == "2"
+        assert entries(storage) == _WRITTEN
+
+    def test_a_storage_that_fills_before_the_cleanup_names_no_member(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Name no member when the writer cannot write in its own directory either."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        (storage / _READER_DIR).mkdir(_OWN_MODE)
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_CLEANUP,
+            storage,
+            peers=[1],
+            STUB_PROBES_FAIL_FROM="1",
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_NOT_WRITABLE
+        assert outcome.summary is None
+        assert list(storage.iterdir()) == []
+
+    def test_a_cleanup_with_peers_needs_the_storage_directory(
+        self, tmp_path: Path
+    ) -> None:
+        """Report a directory that vanished before the writer proved its peers."""
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_CLEANUP,
+            tmp_path / "missing",
+            peers=[1],
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_MISSING
+
+    def test_a_reader_removes_its_own_directory(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Remove a reader's directory and the files a member left in it."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+        (member_dir(storage, 1) / f"{_MARKER}.{'c' * 16}").touch()
+
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage, member_no=1
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP).reason is None
+        assert list(storage.iterdir()) == []
+
+    def test_a_directory_holding_another_file_is_left(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Remove no file the check did not name, and say that something is left."""
+        kept = storage / _READER_DIR / "someone else"
+        kept.parent.mkdir()
+        kept.touch()
+
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage, member_no=1
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_NOT_WRITABLE
+        assert kept.exists()
+
+    @pytest.mark.parametrize(
+        ("step_kind", "name"),
+        [
+            (BackupStepKind.PBM_FS_CHECK_WRITE, _WRITER_DIR),
+            (BackupStepKind.PBM_FS_CHECK_READ, _READER_DIR),
+        ],
+        ids=["writer", "reader"],
+    )
+    def test_an_entry_at_a_member_directorys_name_is_left_alone(
+        self, tmp_path: Path, storage: Path, step_kind: BackupStepKind, name: str
+    ) -> None:
+        """Refuse a link at the name, and touch nothing where it leads."""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / f"{_MARKER}.{'c' * 16}").touch()
+        (storage / name).symlink_to(outside)
+
+        run = run_check(tmp_path, step_kind, storage)
+
+        outcome = check_outcome(run, step_kind)
+        assert outcome.reason is HostStepReason.STORAGE_MARKER_EXISTS
+        assert [p.name for p in storage.iterdir()] == [name]
+        assert len(list(outside.iterdir())) == 1
+
+    @pytest.mark.parametrize(
+        "step_kind",
+        [BackupStepKind.PBM_FS_CHECK_WRITE, BackupStepKind.PBM_FS_CHECK_READ],
+        ids=["writer", "reader"],
+    )
+    def test_a_repeat_replaces_the_directory_of_its_first_run(
+        self, tmp_path: Path, storage: Path, step_kind: BackupStepKind
+    ) -> None:
+        """Leave one directory when a run ended before it could remove its own."""
+        number = int(step_kind is BackupStepKind.PBM_FS_CHECK_READ)
+        if number:
+            run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        first = storage / (_READER_DIR if number else _WRITER_DIR)
+        first.mkdir(_OWN_MODE)
+        (first / f"{_MARKER}.{'c' * 16}").touch()
+
+        run = run_check(tmp_path, step_kind, storage)
+
+        assert check_outcome(run, step_kind).reason is None
+        assert entries(storage) == [*_WRITTEN, *([_READER_DIR] if number else [])]
+        assert not first.exists()
+
+    @pytest.mark.skipif(_AS_ROOT, reason="root reads through any mode")
+    def test_a_directory_that_cannot_be_listed_is_left_empty(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Remove the step's own directory by its name when no listing shows it."""
+        storage.chmod(0o333)
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            STUB_WRITE_FAILS="empty",
+            STUB_WRITE_NAME=_MARKER,
+        )
+
+        storage.chmod(0o755)
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_NOT_WRITABLE
+        assert list(storage.iterdir()) == []
+
+    def test_a_run_that_ends_late_leaves_the_directory_of_its_repeat(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Remove only its own directory when a repeat made another meanwhile."""
+        repeat = tmp_path / "repeat"
+        repeat.mkdir()
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_READ,
+            storage,
+            STUB_MARKER_ON_SLEEP="2",
+            STUB_MARKER_FROM=str(repeat),
+            STUB_MARKER_TO=str(storage / _READER_DIR),
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_READ)
+        assert outcome.reason is HostStepReason.STORAGE_NOT_SHARED
+        assert "mktemp -d" in run.argv
+        assert [entry.name for entry in storage.iterdir()] == [_READER_DIR]
+
+    def test_a_repeated_read_leaves_one_directory(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Prove a read again after one that succeeded, as the clean-up does after."""
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        for _ in range(2):
+            read = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+            assert check_outcome(read, BackupStepKind.PBM_FS_CHECK_READ).reason is None
+            assert entries(storage) == [*_WRITTEN, _READER_DIR]
+
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_CLEANUP, storage, peers=[1]
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP).reason is None
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "step_kind",
+        [BackupStepKind.PBM_FS_CHECK_READ, BackupStepKind.PBM_FS_CHECK_CLEANUP],
+        ids=["writers", "readers"],
+    )
+    def test_two_directories_of_one_member_prove_nothing(
+        self, tmp_path: Path, storage: Path, step_kind: BackupStepKind
+    ) -> None:
+        """Read two entries at a member's name as none, whichever is the member's."""
+        reads = step_kind is BackupStepKind.PBM_FS_CHECK_READ
+        run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage)
+        if not reads:
+            run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_READ, storage)
+        (storage / f"{_MARKER}.d{int(not reads)}.{'0' * 10}").mkdir(_OWN_MODE)
+
+        run = run_check(tmp_path, step_kind, storage, peers=[] if reads else [1])
+
+        outcome = check_outcome(run, step_kind)
+        assert outcome.reason is HostStepReason.STORAGE_NOT_SHARED
+
+    def test_a_host_without_find_and_xargs_checks_and_sweeps_nothing(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Pass each step without the two programs, leaving old files."""
+        leftover = f"{_FS_CHECK_PREFIX}{'d' * len(CHECK_ID)}"
+        (storage / leftover).touch()
+        _aged(storage / leftover)
+
+        for step_kind in FS_CHECK_STEPS:
+            peers = [1] if step_kind is BackupStepKind.PBM_FS_CHECK_CLEANUP else []
+            run = run_check(tmp_path, step_kind, storage, peers=peers, STUB_NO_FIND="1")
+            assert check_outcome(run, step_kind).reason is None
+
+        assert entries(storage) == [leftover]
+
+    @pytest.mark.parametrize(
+        "said", ["1,2", "x", "1;reboot", "9" * 60, "100", "0", "01", "1,,2", "1,", ""]
+    )
+    def test_root_passes_on_only_numbers(
+        self, tmp_path: Path, storage: Path, said: str
+    ) -> None:
+        """Report members the check's process names only when they are numbers."""
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_CLEANUP,
+            storage,
+            peers=[1, 2],
+            STUB_SETPRIV_SAYS=f"{StepReport.STORAGE_OWNER_MISMATCH}:{said}",
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        assert outcome.reason is (
+            HostStepReason.STORAGE_OWNER_MISMATCH
+            if said == "1,2"
+            else HostStepReason.STORAGE_CHECK_FAILED
+        )
+        assert (
+            said == "1,2" or f"{StepReport.STORAGE_OWNER_MISMATCH}:" not in run.stdout
+        )
+
+    def test_every_member_number_fits_what_root_reads(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Read the longest report, naming every other member, whole."""
+        peers = list(range(1, 50))
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_CLEANUP,
+            storage,
+            peers=peers,
+            STUB_SETPRIV_SAYS=(
+                f"{StepReport.STORAGE_OWNER_MISMATCH}:{','.join(map(str, peers))}"
+            ),
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        assert outcome.summary == PbmFsCheckResult(members=peers)
+
+    def test_a_storage_that_does_not_answer_times_out(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report a check stopped at its limit, which removes what it made."""
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            STUB_CHECK_LIMIT="2",
+            STUB_STORE_HANGS=_MARKER,
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.STORAGE_CHECK_TIMED_OUT
+        assert outcome.result.kind is StepResultKind.TIMED_OUT
+        assert list(storage.iterdir()) == []
+
+
+def _without_groups() -> str:
+    """Return a fake agent's status without this process's supplementary groups.
+
+    :return: The status; the test is skipped when this process has none to leave out.
+    """
+    if not own_groups():
+        pytest.skip("this process has no supplementary groups to leave out")
+    return agent_ids(Groups="")
+
+
+class TestFsCheckAgentView:
+    """Run the check against fake agents: the same directory, or a refusal."""
+
+    @pytest.mark.parametrize(
+        ("exe", "reason"),
+        [
+            ("/usr/lib/systemd/systemd", HostStepReason.AGENT_NOT_RUNNING),
+            ("/usr/local/bin/pbm-agent", HostStepReason.AGENT_NOT_RUNNING),
+            (None, HostStepReason.AGENT_NOT_RUNNING),
+            (f"{_AGENT_BINARY} (deleted)", None),
+        ],
+        ids=["forked-unit", "other-binary", "unreadable", "replaced-binary"],
+    )
+    def test_the_main_process_must_run_pbm_agent(
+        self, tmp_path: Path, storage: Path, exe: str | None, reason: HostStepReason
+    ) -> None:
+        """Run only against a main process running the package's ``pbm-agent``."""
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            view=AgentView(exe=exe),
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is reason
+        assert "setpriv --no-new-privs" in run.argv
+        assert (storage / _MARKER).exists() is (reason is None)
+
+    @pytest.mark.parametrize(
+        ("status", "reason"),
+        [
+            (own_status, None),
+            (lambda: agent_ids(Groups=" ".join(reversed(own_groups()))), None),
+            (
+                lambda: agent_ids(Groups=" ".join([*own_groups(), spare_id()])),
+                HostStepReason.AGENT_NOT_RUNNING,
+            ),
+            (_without_groups, HostStepReason.AGENT_NOT_RUNNING),
+            (
+                lambda: agent_ids(Gid="\t".join([spare_id()] * 4)),
+                HostStepReason.AGENT_NOT_RUNNING,
+            ),
+            (
+                lambda: agent_ids(Uid="\t".join([spare_id()] * 4)),
+                HostStepReason.AGENT_NOT_RUNNING,
+            ),
+            (
+                lambda: agent_ids(
+                    Uid="\t".join([str(os.getuid())] * 2 + [spare_id()] * 2)
+                ),
+                HostStepReason.AGENT_NOT_RUNNING,
+            ),
+            (
+                lambda: agent_ids(Umask=_NARROW_UMASK),
+                HostStepReason.AGENT_NOT_RUNNING,
+            ),
+            (lambda: agent_ids(drop="Uid"), HostStepReason.AGENT_NOT_RUNNING),
+            (lambda: agent_ids(drop="Gid"), HostStepReason.AGENT_NOT_RUNNING),
+            (lambda: agent_ids(drop="Groups"), HostStepReason.AGENT_NOT_RUNNING),
+            (lambda: agent_ids(drop="Umask"), HostStepReason.AGENT_NOT_RUNNING),
+            (lambda: agent_ids(drop="CapEff"), HostStepReason.AGENT_NOT_RUNNING),
+            (lambda: None, HostStepReason.AGENT_NOT_RUNNING),
+        ],
+        ids=[
+            "same-ids",
+            "groups-in-another-order",
+            "another-group",
+            "no-groups",
+            "another-gid",
+            "another-uid",
+            "another-saved-uid",
+            "another-umask",
+            "no-uid-line",
+            "no-gid-line",
+            "no-groups-line",
+            "no-umask-line",
+            "no-capabilities-line",
+            "unreadable",
+        ],
+    )
+    def test_the_main_process_must_run_with_the_checks_ids(
+        self,
+        tmp_path: Path,
+        storage: Path,
+        status: Callable[[], str | None],
+        reason: HostStepReason | None,
+    ) -> None:
+        """Run only against a main process with the ids, groups and umask of the check."""
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            view=AgentView(status=status()),
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is reason
+        assert "setpriv --no-new-privs" in run.argv
+        assert (storage / _MARKER).exists() is (reason is None)
+
+    @pytest.mark.parametrize(
+        ("step_kind", "left"),
+        [
+            (BackupStepKind.PBM_FS_CHECK_WRITE, []),
+            (BackupStepKind.PBM_FS_CHECK_READ, _WRITTEN),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, []),
+        ],
+        ids=lambda value: getattr(value, "value", None),
+    )
+    def test_ids_that_change_before_success_are_not_running(
+        self, tmp_path: Path, storage: Path, step_kind: BackupStepKind, left: list[str]
+    ) -> None:
+        """Compare the ids again after the file work, removing a marker just made."""
+        if step_kind is not BackupStepKind.PBM_FS_CHECK_WRITE:
+            (storage / _MARKER).write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+            (storage / _WRITER_DIR).mkdir(_OWN_MODE)
+        run_dir = tmp_path / "run"
+        agent = fake_agent(run_dir)
+
+        run = run_step(
+            run_dir,
+            check_body(step_kind, storage),
+            STUB_VIEW_MOVES_AT="1",
+            STUB_STATUS_FILE=str(agent / "status"),
+            STUB_STATUS_LATER=agent_ids(Groups=" ".join([*own_groups(), spare_id()])),
+        )
+
+        outcome = check_outcome(run, step_kind)
+        assert outcome.reason is HostStepReason.AGENT_NOT_RUNNING
+        assert (run.capture / "looks").read_text(encoding="utf-8") == "1"
+        assert entries(storage) == left
+
+    @pytest.mark.parametrize("key", ["Uid", "Gid", "Groups", "Umask", "CapEff"])
+    def test_a_status_line_both_processes_lack_is_not_running(
+        self, tmp_path: Path, storage: Path, key: str
+    ) -> None:
+        """Refuse when neither process's status has a line the check compares."""
+        status = agent_ids(drop=key)
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            view=AgentView(status=status, own=status),
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.AGENT_NOT_RUNNING
+        assert list(storage.iterdir()) == []
+
+    def test_groups_that_cannot_be_compared_are_not_running(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Refuse when the groups of the two processes cannot be put in order."""
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage, STUB_SORT_FAILS="1"
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.AGENT_NOT_RUNNING
+        assert "sort -nu" in run.argv
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("held", "reason"),
+        [
+            (lambda caps: caps, None),
+            *(
+                (
+                    lambda caps, bit=bit: caps & ~(1 << bit),
+                    HostStepReason.AGENT_NOT_RUNNING,
+                )
+                for bit in _FS_FILE_CAPABILITIES.values()
+            ),
+            (lambda _: 0, HostStepReason.AGENT_NOT_RUNNING),
+            (lambda caps: caps & ~1, None),
+            (None, HostStepReason.AGENT_NOT_RUNNING),
+        ],
+        ids=["all", *_FS_FILE_CAPABILITIES, "none", "without-cap-chown", "unreadable"],
+    )
+    def test_a_root_agent_must_hold_the_file_capabilities(
+        self,
+        tmp_path: Path,
+        storage: Path,
+        root_status: str,
+        held: Callable[[int], int] | None,
+        reason: HostStepReason | None,
+    ) -> None:
+        """Run as root only against a main process holding the file capabilities."""
+        full = int(root_status.partition("CapEff:")[2].split()[0], 16)
+        capabilities = "not-hex" if held is None else f"{held(full):016x}"
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            view=AgentView(status=agent_ids(base=root_status, CapEff=capabilities)),
+            wrapper=["unshare", "-Ur"],
+        )
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is reason
+        assert (storage / _MARKER).exists() is (reason is None)
+
+    def test_a_main_process_that_is_gone_is_not_running(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Report a main process the check's process finds nothing of."""
+        run = run_check(
+            tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, storage, STUB_MAIN_PID="4343"
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.AGENT_NOT_RUNNING
+        assert "setpriv --no-new-privs" in run.argv
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_service_that_sees_another_directory_is_unsupported(
+        self, tmp_path: Path, storage: Path, step_kind: BackupStepKind
+    ) -> None:
+        """Refuse when the agent's service sees another directory at the path."""
+        (storage / _MARKER).write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+        root = separate_root(tmp_path, storage)
+
+        run = run_check(tmp_path, step_kind, storage, view=AgentView(root=str(root)))
+
+        outcome = check_outcome(run, step_kind)
+        assert outcome.reason is HostStepReason.AGENT_CONTEXT_UNSUPPORTED
+        assert outcome.result.kind is StepResultKind.BLOCKED
+        assert [p.name for p in storage.iterdir()] == [_MARKER]
+        assert list(root.joinpath(*storage.parts[1:]).iterdir()) == []
+
+    @pytest.mark.parametrize("side", ["step", "agent"])
+    def test_a_directory_only_one_side_finds_is_unsupported(
+        self, tmp_path: Path, side: str
+    ) -> None:
+        """Refuse when only the step's view, or only the agent's, has the directory."""
+        directory = tmp_path / "only" / "pbm"
+        root = tmp_path / "agent root"
+        if side == "agent":
+            root.joinpath(*directory.parts[1:]).mkdir(parents=True)
+        else:
+            directory.mkdir(parents=True)
+            root.mkdir()
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            directory,
+            view=AgentView(root=str(root)),
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.AGENT_CONTEXT_UNSUPPORTED
+        assert directory.exists() is (side == "step")
+        assert not directory.exists() or list(directory.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "links",
+        [
+            "absolute",
+            "relative",
+            "chained",
+            "on-a-parent",
+            "up-and-back",
+            "above-the-root",
+            "forty",
+        ],
+    )
+    def test_a_link_both_sides_resolve_alike_passes(
+        self, tmp_path: Path, storage: Path, links: str
+    ) -> None:
+        """Follow the links on the storage path as the kernel does, inside the agent's root."""
+        hops = tmp_path / "hops"
+        hops.mkdir()
+        directory = hops / "link"
+        match links:
+            case "absolute":
+                directory.symlink_to(storage)
+            case "relative":
+                directory = storage.parent / "link"
+                directory.symlink_to(storage.name)
+            case "chained":
+                directory = link_chain(hops, storage, 3)
+            case "on-a-parent":
+                (hops / "parent").symlink_to(storage.parent)
+                directory = hops / "parent" / storage.name
+            case "up-and-back":
+                directory.symlink_to(os.path.relpath(storage, hops))
+            case "above-the-root":
+                directory.symlink_to(f"/../..{storage}")
+            case "forty":
+                directory = link_chain(hops, storage, _FS_LINKS_MAX)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, directory)
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert entries(storage) == _WRITTEN
+
+    def test_an_absolute_link_resolves_at_the_agents_root(
+        self, tmp_path: Path, storage: Path
+    ) -> None:
+        """Refuse an absolute link that leads elsewhere inside the agent's root."""
+        root = tmp_path / "agent root"
+        hops = tmp_path / "hops"
+        hops.mkdir()
+        (hops / "shared").symlink_to(storage)
+        elsewhere = root.joinpath(*hops.parts[1:], "shared")
+        elsewhere.mkdir(parents=True)
+        link = root.joinpath(*storage.parts[1:])
+        link.parent.mkdir(parents=True)
+        link.symlink_to(hops / "shared")
+
+        run = run_check(
+            tmp_path,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            storage,
+            view=AgentView(root=str(root)),
+        )
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.AGENT_CONTEXT_UNSUPPORTED
+        assert list(storage.iterdir()) == []
+        assert list(elsewhere.iterdir()) == []
+
+    @pytest.mark.parametrize("links", ["self", "pair", "forty-one"])
+    def test_links_that_loop_or_nest_too_deep_are_unsupported(
+        self, tmp_path: Path, storage: Path, links: str
+    ) -> None:
+        """Refuse a path that leads through more than forty links."""
+        hops = tmp_path / "hops"
+        hops.mkdir()
+        directory = hops / "a"
+        match links:
+            case "self":
+                directory.symlink_to("a")
+            case "pair":
+                directory.symlink_to("b")
+                (hops / "b").symlink_to("a")
+            case "forty-one":
+                directory = link_chain(hops, storage, _FS_LINKS_MAX + 1)
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, directory)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.AGENT_CONTEXT_UNSUPPORTED
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "form",
+        ["{d}/.", "{d}/../{name}", "{d}/./../{name}", "{d}//", "./{name}", "/../..{d}"],
+    )
+    def test_dot_and_empty_parts_of_a_link_resolve_as_the_kernel_does(
+        self, tmp_path: Path, storage: Path, form: str
+    ) -> None:
+        """Skip ``.`` and empty parts of a link's target, and step back on ``..``."""
+        link = storage.parent / "link"
+        link.symlink_to(form.format(d=storage, name=storage.name))
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, link)
+
+        assert check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE).reason is None
+        assert entries(storage) == _WRITTEN
+
+    @pytest.mark.parametrize("part", ["missing", "file"])
+    def test_a_step_back_from_what_is_not_a_directory_finds_nothing(
+        self, tmp_path: Path, storage: Path, part: str
+    ) -> None:
+        """Find no directory where a link steps back from a part that is not one."""
+        (storage.parent / "file").touch()
+        link = tmp_path / "link"
+        link.symlink_to(f"{storage.parent}/{part}/../{storage.name}")
+
+        run = run_check(tmp_path, BackupStepKind.PBM_FS_CHECK_WRITE, link)
+
+        outcome = check_outcome(run, BackupStepKind.PBM_FS_CHECK_WRITE)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_MISSING
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_read_only_mount_in_the_agents_view_is_not_writable(
+        self,
+        tmp_path: Path,
+        storage: Path,
+        root_status: str,
+        step_kind: BackupStepKind,
+    ) -> None:
+        """Report a directory the agent's view mounts read-only, writing nothing."""
+        root = separate_root(tmp_path, storage)
+        remount = [
+            "unshare",
+            "-Urm",
+            "sh",
+            "-c",
+            (
+                'mount --bind "$1" "$2" && mount -o remount,bind,ro "$2" '
+                '&& shift 2 && exec "$@"'
+            ),
+            "sh",
+            str(storage),
+            str(root.joinpath(*storage.parts[1:])),
+        ]
+        mounted = subprocess.run(
+            [*remount, "true"], capture_output=True, check=False, timeout=_TIMEOUT_S
+        )
+        if mounted.returncode != 0:
+            pytest.skip("the host lets no user remount a directory read-only")
+
+        run = run_check(
+            tmp_path,
+            step_kind,
+            storage,
+            view=AgentView(root=str(root), status=root_status),
+            wrapper=remount,
+        )
+
+        outcome = check_outcome(run, step_kind)
+        assert outcome.reason is HostStepReason.STORAGE_DIR_NOT_WRITABLE
+        assert list(storage.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("step_kind", "left"),
+        [
+            (BackupStepKind.PBM_FS_CHECK_WRITE, []),
+            (BackupStepKind.PBM_FS_CHECK_READ, _WRITTEN),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, []),
+        ],
+        ids=lambda value: getattr(value, "value", None),
+    )
+    def test_a_view_that_changes_before_success_is_unsupported(
+        self, tmp_path: Path, storage: Path, step_kind: BackupStepKind, left: list[str]
+    ) -> None:
+        """Look again after the file work, removing a marker the writer just made."""
+        if step_kind is not BackupStepKind.PBM_FS_CHECK_WRITE:
+            (storage / _MARKER).write_text(f"{CHECK_TOKEN}\n", encoding="utf-8")
+            (storage / _WRITER_DIR).mkdir(_OWN_MODE)
+        root = separate_root(tmp_path, storage)
+        run_dir = tmp_path / "run"
+        agent = fake_agent(run_dir)
+
+        run = run_step(
+            run_dir,
+            check_body(step_kind, storage),
+            STUB_VIEW_MOVES_AT="2",
+            STUB_VIEW_ROOT=str(root),
+            STUB_VIEW_LINK=str(agent / "root"),
+        )
+
+        outcome = check_outcome(run, step_kind)
+        assert outcome.reason is HostStepReason.AGENT_CONTEXT_UNSUPPORTED
+        assert (run.capture / "looks").read_text(encoding="utf-8") == "2"
+        assert entries(storage) == left

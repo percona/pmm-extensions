@@ -212,6 +212,7 @@ class ScanProfile(StrEnum):
     UNINSTALL_CHECK = "uninstall_check"
     PBM_INSTALL_CHECK = "pbm.install_check"
     PBM_UNINSTALL_CHECK = "pbm.uninstall_check"
+    PBM_CONFIGURE_CHECK = "pbm.configure_check"
 
     @classmethod
     def observation_profiles(cls) -> frozenset[ScanProfile]:

@@ -27,6 +27,7 @@ from app.extensions.apps.om_backup.models import (
     HostStepReason,
     PbmAgentHeartbeat,
     PbmAgentsResult,
+    PbmFsCheckResult,
     PbmInstallResult,
 )
 from app.extensions.apps.om_backup.outcome import read_outcome
@@ -36,6 +37,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     AGENTS_CONFIGURED,
     AGENTS_ONE_STOPPED,
     AGENTS_UNCONFIGURED,
+    FS_CHECK_STEPS,
 )
 
 _NONCE = "feedc0de"
@@ -109,6 +111,32 @@ class TestReadOutcome:
         """Read a step that reported nothing as no outcome."""
         assert read_outcome(step_kind, _NONCE, "Error: something broke\n") is None
 
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            reason
+            for reason in HostStepReason
+            if reason not in {HostStepReason.NO_OUTCOME, HostStepReason.INVALID_RESULT}
+        ],
+        ids=lambda reason: reason.value,
+    )
+    def test_every_reported_reason_reads_with_a_fixed_detail(
+        self, reason: HostStepReason
+    ) -> None:
+        """Read every reason a script reports as itself, with a detail of its own."""
+        outcome = read_outcome(
+            BackupStepKind.PBM_UNINSTALL_MEMBER, _NONCE, report(reason.value)
+        )
+
+        assert outcome is not None
+        assert outcome.reason is reason
+        assert outcome.result.kind in {
+            StepResultKind.BLOCKED,
+            StepResultKind.FAILED,
+            StepResultKind.TIMED_OUT,
+        }
+        assert outcome.result.detail
+
     @pytest.mark.parametrize("installed", ["2.18.0", "$(id)"])
     def test_a_downgrade_is_blocked_quoting_nothing(self, installed: str) -> None:
         """Read a refused downgrade as blocked, naming none of what the host printed."""
@@ -132,6 +160,66 @@ class TestReadOutcome:
         assert outcome.result.kind is StepResultKind.OK
         assert outcome.summary is None
         assert outcome.reason is None
+
+    def test_an_apply_reports_success(self) -> None:
+        """Read an apply PBM took as ok, with no summary."""
+        stdout = f"pbm noise\n{report(StepReport.APPLIED)}\n"
+
+        outcome = read_outcome(BackupStepKind.PBM_CONFIG_APPLY, _NONCE, stdout)
+
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.OK
+        assert outcome.summary is None
+        assert outcome.reason is None
+
+    @pytest.mark.parametrize(
+        ("step_kind", "success"),
+        [
+            (BackupStepKind.PBM_FS_CHECK_WRITE, StepReport.STORAGE_MARKED),
+            (BackupStepKind.PBM_FS_CHECK_READ, StepReport.STORAGE_SHARED),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, StepReport.STORAGE_CLEANED),
+        ],
+        ids=lambda value: getattr(value, "value", None),
+    )
+    def test_a_check_step_reports_success(
+        self, step_kind: BackupStepKind, success: StepReport
+    ) -> None:
+        """Read each check step's own success as ok, with no summary."""
+        outcome = read_outcome(step_kind, _NONCE, f"noise\n{report(success)}\n")
+
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.OK
+        assert outcome.summary is None
+        assert outcome.reason is None
+
+    @pytest.mark.parametrize(
+        ("step_kind", "stdout"),
+        [
+            (BackupStepKind.PBM_CONFIG_APPLY, report(StepReport.UNINSTALLED)),
+            (BackupStepKind.PBM_UNINSTALL_MEMBER, report(StepReport.APPLIED)),
+            (BackupStepKind.PBM_CONFIG_APPLY, report(StepReport.APPLIED, "0ther")),
+            (BackupStepKind.PBM_FS_CHECK_READ, report(StepReport.STORAGE_MARKED)),
+            (BackupStepKind.PBM_FS_CHECK_WRITE, report(StepReport.STORAGE_SHARED)),
+            (BackupStepKind.PBM_FS_CHECK_WRITE, report(StepReport.STORAGE_CLEANED)),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, report(StepReport.STORAGE_MARKED)),
+            (BackupStepKind.PBM_CONFIG_APPLY, report(StepReport.STORAGE_SHARED)),
+        ],
+        ids=[
+            "uninstalled-on-apply",
+            "applied-on-uninstall",
+            "other-nonce",
+            "marked-on-read",
+            "shared-on-write",
+            "cleaned-on-write",
+            "marked-on-cleanup",
+            "shared-on-apply",
+        ],
+    )
+    def test_another_steps_success_is_no_outcome(
+        self, step_kind: BackupStepKind, stdout: str
+    ) -> None:
+        """Read success only from the report of the step that ran, with its nonce."""
+        assert read_outcome(step_kind, _NONCE, stdout) is None
 
     @pytest.mark.parametrize(
         ("step_kind", "failure", "kind", "reason"),
@@ -178,6 +266,71 @@ class TestReadOutcome:
                 StepResultKind.FAILED,
                 HostStepReason.AGENTS_UNREAD,
             ),
+            (
+                BackupStepKind.PBM_CONFIG_APPLY,
+                StepReport.PBM_BUSY,
+                StepResultKind.FAILED,
+                HostStepReason.PBM_BUSY,
+            ),
+            (
+                BackupStepKind.PBM_CONFIG_APPLY,
+                StepReport.CONFIG_REFUSED,
+                StepResultKind.FAILED,
+                HostStepReason.CONFIG_REFUSED,
+            ),
+            (
+                BackupStepKind.PBM_CONFIG_APPLY,
+                StepReport.MASKED_VALUE,
+                StepResultKind.FAILED,
+                HostStepReason.MASKED_VALUE,
+            ),
+            (
+                BackupStepKind.PBM_CONFIG_APPLY,
+                StepReport.NO_CONNECTION,
+                StepResultKind.FAILED,
+                HostStepReason.NO_CONNECTION,
+            ),
+            *(
+                (step_kind, failure, kind, HostStepReason(failure.value))
+                for step_kind in FS_CHECK_STEPS
+                for failure, kind in (
+                    (StepReport.AGENT_NOT_RUNNING, StepResultKind.BLOCKED),
+                    (StepReport.AGENT_CONTEXT_UNSUPPORTED, StepResultKind.BLOCKED),
+                    (StepReport.STORAGE_DIR_NOT_WRITABLE, StepResultKind.BLOCKED),
+                    (StepReport.STORAGE_CHECK_FAILED, StepResultKind.FAILED),
+                    (StepReport.STORAGE_CHECK_TIMED_OUT, StepResultKind.TIMED_OUT),
+                )
+            ),
+            (
+                BackupStepKind.PBM_FS_CHECK_WRITE,
+                StepReport.STORAGE_DIR_MISSING,
+                StepResultKind.BLOCKED,
+                HostStepReason.STORAGE_DIR_MISSING,
+            ),
+            (
+                BackupStepKind.PBM_FS_CHECK_WRITE,
+                StepReport.STORAGE_MARKER_EXISTS,
+                StepResultKind.BLOCKED,
+                HostStepReason.STORAGE_MARKER_EXISTS,
+            ),
+            (
+                BackupStepKind.PBM_FS_CHECK_READ,
+                StepReport.STORAGE_NOT_SHARED,
+                StepResultKind.FAILED,
+                HostStepReason.STORAGE_NOT_SHARED,
+            ),
+            (
+                BackupStepKind.PBM_FS_CHECK_READ,
+                StepReport.STORAGE_NOT_READABLE,
+                StepResultKind.FAILED,
+                HostStepReason.STORAGE_NOT_READABLE,
+            ),
+            (
+                BackupStepKind.PBM_FS_CHECK_READ,
+                StepReport.STORAGE_OWNER_MISMATCH,
+                StepResultKind.FAILED,
+                HostStepReason.STORAGE_OWNER_MISMATCH,
+            ),
         ],
         ids=lambda value: getattr(value, "value", None),
     )
@@ -197,7 +350,53 @@ class TestReadOutcome:
         assert outcome.result.kind is kind
         assert outcome.result.detail
         assert printed not in outcome.result.detail
+        assert outcome.summary is None
         assert outcome.reason is reason
+
+    @pytest.mark.parametrize(
+        ("value", "members"),
+        [
+            (":2", [2]),
+            (":1,12,49", [1, 12, 49]),
+            ("", None),
+            (":", None),
+            (":1,,2", None),
+            (":1,x", None),
+            (":0", None),
+            (":50", None),
+            (":01", None),
+            (":1,2,1", None),
+            (f":{'9' * 5000}", None),
+        ],
+        ids=[
+            "one",
+            "several",
+            "bare",
+            "empty",
+            "gap",
+            "not-a-number",
+            "the-writer",
+            "past-the-last",
+            "padded",
+            "repeated",
+            "long",
+        ],
+    )
+    def test_a_cleanup_names_the_members_closed_to_it(
+        self, value: str, members: list[int] | None
+    ) -> None:
+        """Read the members' numbers after an owner mismatch, and nothing else."""
+        outcome = read_outcome(
+            BackupStepKind.PBM_FS_CHECK_CLEANUP,
+            _NONCE,
+            report(f"{StepReport.STORAGE_OWNER_MISMATCH}{value}"),
+        )
+
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.STORAGE_OWNER_MISMATCH
+        assert outcome.summary == (
+            None if members is None else PbmFsCheckResult(members=members)
+        )
 
 
 class TestAgentsOutcome:
