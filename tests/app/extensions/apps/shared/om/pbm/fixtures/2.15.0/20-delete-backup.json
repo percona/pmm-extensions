@@ -1,0 +1,4 @@
+Snapshots:
+ - "2026-12-09T13:45:28Z" [size: 80.45KB type: <logical>, restore time: 2026-12-09T13:45:32Z]
+Waiting for delete to be done .[done]
+{"snapshots":null,"pitr":{"on":false,"ranges":[]}}
