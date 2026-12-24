@@ -15,6 +15,7 @@
 
 """Test how a PBM host step request becomes what the shared dispatch submits."""
 
+import base64
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -22,19 +23,29 @@ from typing import Any
 import pytest
 from pydantic import TypeAdapter
 
-from app.extensions.apps.om_backup.dispatch import plan_step, STEP_CONTRACTS
+from app.extensions.apps.om_backup.dispatch import (
+    FS_CHECK_PROOF_TIMEOUT_S,
+    plan_step,
+    STEP_CONTRACTS,
+    STEP_TIMEOUTS_S,
+)
 from app.extensions.apps.om_backup.models import BackupStepKind, HostStepWrite
 from app.extensions.apps.om_backup.scripts import connection_uri
 from app.extensions.apps.shared.om.dispatch import descriptor_fingerprint
 from app.extensions.apps.shared.om.step_contract import StepPrivilege, StepTargetKind
 from tests.app.extensions.apps.om_backup.conftest import (
+    CHECK_ID,
+    CHECK_TOKEN,
     CONFIG_DOCUMENT,
     CONFIG_VERSION,
     configure_body,
+    fs_check_body,
+    FS_CHECK_STEPS,
     install_body,
     KEY_ID,
     plain_body,
     SECRET_KEY,
+    STORAGE_PATH,
 )
 
 _ADAPTER = TypeAdapter(HostStepWrite)
@@ -46,6 +57,7 @@ _BODIES: Mapping[BackupStepKind, dict[str, Any]] = {
     ),
     BackupStepKind.PBM_AGENTS: plain_body(BackupStepKind.PBM_AGENTS),
     BackupStepKind.PBM_CONFIG_APPLY: configure_body(),
+    **{step_kind: fs_check_body(step_kind) for step_kind in FS_CHECK_STEPS},
 }
 #: ``PBM_MONGODB_URI`` set as the prefix of a ``pbm`` command, negated or not, that
 #: starts a pipeline stage, a list item or a compound command's body.
@@ -208,6 +220,96 @@ class TestPlanStep:
         repeat = _apply_fingerprint(configure_body(**overrides))
 
         assert (repeat == first) is matches
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_check_carries_its_fields_and_no_secret(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Plan a check step with its directory, id and token, and no secret."""
+        plan = plan_step(_ADAPTER.validate_python(fs_check_body(step_kind)), "n0")
+
+        assert plan.secret is None
+        assert plan.request.secret_id is None
+        assert plan.request.params == {
+            "step_kind": step_kind.value,
+            "os": "ubuntu",
+            "storage_path": STORAGE_PATH,
+            "check_id": CHECK_ID,
+            "token": CHECK_TOKEN,
+            "member_no": int(step_kind is BackupStepKind.PBM_FS_CHECK_READ),
+            "peers": "",
+        }
+        assert plan.timeout_s == STEP_TIMEOUTS_S[step_kind]
+
+    def test_a_cleanup_that_proves_peers_carries_them_and_waits_longer(self) -> None:
+        """Plan a clean-up naming peers with their numbers and the time to find them."""
+        body = fs_check_body(BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        body["params"]["peers"] = [2, 1]
+
+        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+
+        assert plan.request.params["peers"] == "2,1"
+        assert plan.timeout_s == FS_CHECK_PROOF_TIMEOUT_S
+        assert STEP_TIMEOUTS_S[body["step_kind"]] < FS_CHECK_PROOF_TIMEOUT_S
+        assert _apply_fingerprint(body) != _apply_fingerprint(
+            fs_check_body(BackupStepKind.PBM_FS_CHECK_CLEANUP)
+        )
+
+    @pytest.mark.parametrize("peers", [[], [1]], ids=["no-peers", "peers"])
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_checks_process_stops_before_its_step_does(
+        self, step_kind: BackupStepKind, peers: list[int]
+    ) -> None:
+        """Stop the check's process early enough for the step to report it."""
+        body = fs_check_body(step_kind)
+        if step_kind is BackupStepKind.PBM_FS_CHECK_CLEANUP:
+            body["params"]["peers"] = peers
+
+        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+
+        limits = re.search(
+            r" -- timeout --kill-after=(\d+) (\d+) bash ", plan.request.argv[-1]
+        )
+        assert limits is not None
+        kill_after, limit = map(int, limits.groups())
+        assert 0 < limit + kill_after < plan.timeout_s
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_check_carries_the_directory_as_data(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Put the directory in the script only base64-encoded, never as shell text."""
+        script = plan_step(
+            _ADAPTER.validate_python(fs_check_body(step_kind)), "n0"
+        ).request.argv[-1]
+        encoded = base64.b64encode(STORAGE_PATH.encode()).decode("ascii")
+
+        assert f"'{encoded}'" in script
+        assert STORAGE_PATH not in script
+        assert "pwned" not in script
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("storage_path", "/other"),
+            ("check_id", "f" * 32),
+            ("token", "f" * 32),
+            ("member_no", 2),
+        ],
+        ids=str,
+    )
+    def test_a_check_repeat_matches_on_every_field(
+        self, field: str, value: str | int
+    ) -> None:
+        """Drift the descriptor when a repeat carries another value in any field.
+
+        A repeat under a later leader epoch, with the same fields, does not drift.
+        """
+        body = fs_check_body(BackupStepKind.PBM_FS_CHECK_READ)
+        other = body | {"params": body["params"] | {field: value}}
+
+        assert _apply_fingerprint(other) != _apply_fingerprint(body)
+        assert _apply_fingerprint(body | {"epoch": 9}) == _apply_fingerprint(body)
 
     @pytest.mark.parametrize("body", list(_BODIES.values()), ids=list(_BODIES))
     def test_the_script_is_a_bash_body(self, body: dict[str, object]) -> None:

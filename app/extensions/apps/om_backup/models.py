@@ -61,6 +61,7 @@ from app.extensions.apps.shared.om.step_contract import AgentElevation
 __all__ = [
     "CONFIG_SECTIONS",
     "CONNECTION_FILE_PATHS",
+    "MAX_MEMBER_NO",
     "MIN_INSTALL_RELEASE",
     "OM_SCHEMA",
     "PBM_MASK",
@@ -81,6 +82,9 @@ __all__ = [
     "PbmCheckDocument",
     "PbmConfigApplyParams",
     "PbmConfigApplyStepWrite",
+    "PbmFsCheckParams",
+    "PbmFsCheckResult",
+    "PbmFsCheckStepWrite",
     "PbmInstallParams",
     "PbmInstallResult",
     "PbmInstallStepWrite",
@@ -133,12 +137,22 @@ class BackupStepKind(StrEnum):
         the agent's own connection string.
     :cvar PBM_CONFIG_APPLY: Replace PBM's configuration with the step's document,
         through ``pbm config`` and the agent's own connection string.
+    :cvar PBM_FS_CHECK_WRITE: As pbm-agent's user, create the member's own directory
+        and the shared-directory check's marker in a filesystem storage's directory.
+    :cvar PBM_FS_CHECK_READ: As pbm-agent's user, create the member's own directory,
+        find the marker another member wrote, and create and remove a file in that
+        member's directory.
+    :cvar PBM_FS_CHECK_CLEANUP: As pbm-agent's user, create and remove a file in the
+        directory of each member named, then remove what the check created.
     """
 
     PBM_INSTALL_MEMBER = "pbm_install_member"
     PBM_UNINSTALL_MEMBER = "pbm_uninstall_member"
     PBM_AGENTS = "pbm_agents"
     PBM_CONFIG_APPLY = "pbm_config_apply"
+    PBM_FS_CHECK_WRITE = "pbm_fs_check_write"
+    PBM_FS_CHECK_READ = "pbm_fs_check_read"
+    PBM_FS_CHECK_CLEANUP = "pbm_fs_check_cleanup"
 
 
 #: The steps each operation kind may dispatch; any other pairing is refused.
@@ -148,7 +162,13 @@ STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
     ),
     PbmOperationKind.UNINSTALL: frozenset({BackupStepKind.PBM_UNINSTALL_MEMBER}),
     PbmOperationKind.CONFIGURE: frozenset(
-        {BackupStepKind.PBM_AGENTS, BackupStepKind.PBM_CONFIG_APPLY}
+        {
+            BackupStepKind.PBM_AGENTS,
+            BackupStepKind.PBM_FS_CHECK_WRITE,
+            BackupStepKind.PBM_FS_CHECK_READ,
+            BackupStepKind.PBM_FS_CHECK_CLEANUP,
+            BackupStepKind.PBM_CONFIG_APPLY,
+        }
     ),
 }
 
@@ -323,6 +343,57 @@ class PbmConfigApplyParams(PbmStepParams):
     config_version: Annotated[str, StringConstraints(pattern=r"^v1:[0-9a-f]{64}$")]
 
 
+#: A shared-directory check's id or token: 128 random bits in lower-case hex.
+_CheckHex = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+MAX_MEMBER_NO = 49
+
+
+def _different_numbers(numbers: list[int]) -> list[int]:
+    """Accept a list that names each member once.
+
+    :param numbers: The members' numbers.
+    :return: The numbers, unchanged.
+    :raises ValueError: When a number repeats.
+    """
+    if len(set(numbers)) != len(numbers):
+        raise ValueError("a member's number repeats")
+    return numbers
+
+
+class PbmFsCheckParams(PbmStepParams):
+    """Carry what a shared-directory check step needs beyond the member's OS.
+
+    :param storage_path: The directory the backup settings name for the filesystem
+        storage, not the subdirectory under it that PBM's configuration names:
+        absolute, without NUL, CR or LF, and without a ``.`` or ``..`` part, which a
+        path joined as text does not resolve as the kernel does.
+    :param check_id: The check attempt's id, fresh for every attempt, which names
+        its files.
+    :param token: The check attempt's random content of the marker; not a secret.
+    :param member_no: The member's number in the attempt, its own: ``0`` for the member
+        that writes the marker, 1 to 49 for every other one.
+    :param peers: For the clean-up on the member that wrote the marker, the numbers of
+        the members whose read passed: the step proves it can write in the directory
+        each of them created. Empty for every other step, and for a clean-up that only
+        removes.
+    """
+
+    storage_path: Annotated[
+        str,
+        StringConstraints(
+            max_length=4095,
+            pattern=r"^(?:/(?:[^/\x00\r\n]*[^/.\x00\r\n][^/\x00\r\n]*|\.{3,})?)+$",
+        ),
+    ]
+    check_id: _CheckHex
+    token: _CheckHex
+    member_no: int = Field(ge=0, le=MAX_MEMBER_NO)
+    peers: Annotated[
+        list[Annotated[int, Field(ge=1, le=MAX_MEMBER_NO)]],
+        AfterValidator(_different_numbers),
+    ] = []
+
+
 class HostStepBase(BaseModel):
     """Carry what every PBM host step dispatch shares.
 
@@ -421,12 +492,51 @@ class PbmConfigApplyStepWrite(HostStepBase):
     secret: ConfigDocument
 
 
+class PbmFsCheckStepWrite(HostStepBase):
+    """Request one step of the shared-directory check; it carries no secret.
+
+    :param step_kind: ``pbm_fs_check_write``, ``pbm_fs_check_read`` or
+        ``pbm_fs_check_cleanup``.
+    :param params: The member's OS, the storage's directory, the attempt's id and token
+        and the members' numbers.
+    :param secret: Always ``None``: the step reads no secret.
+    """
+
+    step_kind: Literal[
+        BackupStepKind.PBM_FS_CHECK_WRITE,
+        BackupStepKind.PBM_FS_CHECK_READ,
+        BackupStepKind.PBM_FS_CHECK_CLEANUP,
+    ]
+    params: PbmFsCheckParams
+    secret: None = None
+
+    @model_validator(mode="after")
+    def _check_member_fits_step(self) -> PbmFsCheckStepWrite:
+        """Refuse a member's number, or peers, the step does not take.
+
+        :return: The validated request.
+        :raises ValueError: When a write is not member ``0``'s, a read is, or another
+            step than member ``0``'s clean-up names peers.
+        """
+        writer = self.params.member_no == 0
+        if self.step_kind is not BackupStepKind.PBM_FS_CHECK_CLEANUP and writer is not (
+            self.step_kind is BackupStepKind.PBM_FS_CHECK_WRITE
+        ):
+            raise ValueError("member_no 0 writes the marker, and every other one reads")
+        if self.params.peers and not (
+            writer and self.step_kind is BackupStepKind.PBM_FS_CHECK_CLEANUP
+        ):
+            raise ValueError("only member 0's clean-up takes peers")
+        return self
+
+
 #: One PBM host step request, told apart by ``step_kind``.
 HostStepWrite = Annotated[
     PbmInstallStepWrite
     | PbmUninstallStepWrite
     | PbmAgentsStepWrite
-    | PbmConfigApplyStepWrite,
+    | PbmConfigApplyStepWrite
+    | PbmFsCheckStepWrite,
     Field(discriminator="step_kind"),
 ]
 
@@ -545,6 +655,15 @@ class PbmInstallResult(BaseModel):
     path: str
 
 
+class PbmFsCheckResult(BaseModel):
+    """Name the members whose directory a check's clean-up could not write in.
+
+    :param members: The members' numbers in the attempt, as the request gave them.
+    """
+
+    members: list[int]
+
+
 class HostStepReason(StrEnum):
     """Name why a host step ended without its effect.
 
@@ -552,6 +671,31 @@ class HostStepReason(StrEnum):
     value but ``no_outcome`` and ``invalid_result`` is also the report the step's
     script ended with.
 
+    :cvar AGENT_NOT_RUNNING: pbm-agent is not running as its unit sets: the unit is
+        not active, its main process is not ``/usr/bin/pbm-agent`` or could not be
+        read, or that process runs with other user or group ids or another umask than
+        the unit sets, or as root without the capabilities that pass file modes.
+        Restarting pbm-agent may fix it.
+    :cvar AGENT_CONTEXT_UNSUPPORTED: The shared-directory check cannot reproduce
+        pbm-agent's context: the unit's properties, umask, user or groups could not be
+        read or resolved; the unit sets a dynamic user, its own user namespace, a root
+        directory or image, ambient capabilities, or, for root, fewer capabilities or
+        secure bits; the storage path leads through a link that cannot be read or
+        through more than 40 links; or pbm-agent's service sees another directory, or
+        none, at the storage path.
+    :cvar STORAGE_DIR_MISSING: pbm-agent's user does not find the storage directory.
+    :cvar STORAGE_DIR_NOT_WRITABLE: pbm-agent's user cannot create and remove a file
+        in the storage directory.
+    :cvar STORAGE_MARKER_EXISTS: Something already holds a name the check creates.
+    :cvar STORAGE_NOT_SHARED: What another member created never appeared.
+    :cvar STORAGE_NOT_READABLE: The marker appeared and pbm-agent's user cannot read
+        it.
+    :cvar STORAGE_OWNER_MISMATCH: pbm-agent's user cannot write in a directory another
+        member's pbm-agent created with the mode PBM gives its own.
+    :cvar STORAGE_CHECK_TIMED_OUT: The check did not end within its limit, as when the
+        storage directory does not answer.
+    :cvar STORAGE_CHECK_FAILED: The check did not run as pbm-agent's user, or the
+        unit's main process changed during the step.
     :cvar NO_OUTCOME: The script stopped before it reported an outcome.
     :cvar INVALID_RESULT: The script's result did not validate.
     """
@@ -569,6 +713,16 @@ class HostStepReason(StrEnum):
     MASKED_VALUE = "masked_value"
     RESYNC_UNKNOWN = "resync_unknown"
     RESYNC_REFUSED = "resync_refused"
+    AGENT_NOT_RUNNING = "agent_not_running"
+    AGENT_CONTEXT_UNSUPPORTED = "agent_context_unsupported"
+    STORAGE_DIR_MISSING = "storage_dir_missing"
+    STORAGE_DIR_NOT_WRITABLE = "storage_dir_not_writable"
+    STORAGE_MARKER_EXISTS = "storage_marker_exists"
+    STORAGE_NOT_SHARED = "storage_not_shared"
+    STORAGE_NOT_READABLE = "storage_not_readable"
+    STORAGE_OWNER_MISMATCH = "storage_owner_mismatch"
+    STORAGE_CHECK_TIMED_OUT = "storage_check_timed_out"
+    STORAGE_CHECK_FAILED = "storage_check_failed"
     NO_OUTCOME = "no_outcome"
     INVALID_RESULT = "invalid_result"
 
@@ -584,14 +738,15 @@ class HostStepObservation(BaseModel):
     :param task_history_id: The Tasks history id backing the step, or ``None``.
     :param result: For a finished ``pbm_agents`` step, the agents it read; for a
         finished ``pbm_install_member`` step, where it stored the connection string;
-        otherwise ``None``.
+        for a clean-up that ended with ``storage_owner_mismatch``, the members it
+        names; otherwise ``None``.
     """
 
     status: HostStepStatus
     detail: str | None
     reason: HostStepReason | None = None
     task_history_id: int | None
-    result: PbmAgentsResult | PbmInstallResult | None = None
+    result: PbmAgentsResult | PbmInstallResult | PbmFsCheckResult | None = None
 
 
 class BackupHostStep(BaseUUIDSQLModel, table=True):

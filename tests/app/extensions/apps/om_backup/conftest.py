@@ -16,11 +16,12 @@
 """Share the valid request bodies the om_backup test modules build."""
 
 import json
-from typing import Any
+from typing import Any, get_args
 from uuid import uuid4
 
 from app.extensions.apps.om_backup.models import (
     BackupStepKind,
+    PbmFsCheckStepWrite,
     PbmOperationKind,
     STEPS_BY_KIND,
 )
@@ -59,6 +60,16 @@ CONFIG_DOCUMENT = json.dumps(
 )
 #: The version pmm-managed computed for that configuration.
 CONFIG_VERSION = "v1:" + "0123456789abcdef" * 4
+#: The filesystem storage directory every shared-directory check body names; its
+#: space, quotes and command substitution survive only data, never shell text.
+STORAGE_PATH = '/mnt/pbm backups/it\'s "$(touch pwned)"'
+#: The check attempt's id and token every check body carries.
+CHECK_ID = "0123456789abcdef" * 2
+CHECK_TOKEN = "fedcba9876543210" * 2
+#: The shared-directory check's steps, as its request model admits them.
+FS_CHECK_STEPS: tuple[BackupStepKind, ...] = get_args(
+    PbmFsCheckStepWrite.model_fields["step_kind"].annotation
+)
 #: The line the agents step's query wrote on a three-member replica set with no PBM
 #: storage configuration, read from a secondary; recorded with PBM 2.17.0.
 AGENTS_UNCONFIGURED = (
@@ -149,3 +160,26 @@ def configure_body(**overrides: Any) -> dict[str, Any]:
         )
         | overrides
     )
+
+
+def fs_check_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]:
+    """Build a valid body of one shared-directory check step, with fields overridden.
+
+    :param step_kind: The check step.
+    :param overrides: Fields to replace.
+    :return: The JSON-shaped body.
+    """
+    body = install_body(
+        kind=PbmOperationKind.CONFIGURE.value,
+        idempotency_key=f"op/pbm/configure/{CHECK_ID}/{step_kind.value}/node-1",
+        step_kind=step_kind.value,
+        params={
+            "os": "ubuntu",
+            "storage_path": STORAGE_PATH,
+            "check_id": CHECK_ID,
+            "token": CHECK_TOKEN,
+            "member_no": int(step_kind is BackupStepKind.PBM_FS_CHECK_READ),
+        },
+    )
+    del body["secret"]
+    return body | overrides

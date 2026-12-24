@@ -238,7 +238,7 @@ async def observe_backup_host_step(
     :raises ValueError: When the Tasks API answers with a body that is not JSON.
     :return: The step's status, a fixed detail and the reason it ended without its
         effect, its task history id and, for a finished install or agents step, its
-        summary.
+        summary, or the members a check's clean-up names.
     """
     step = await BackupHostStepManager.get_by_submission_id(session, submission_id)
     runner = ExecArtifactRunner(session, tasks_client, request, SCRATCH)

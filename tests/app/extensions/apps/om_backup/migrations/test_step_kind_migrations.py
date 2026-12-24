@@ -13,14 +13,15 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Test the migration that admits the configure step on ``backup_host_step``.
+"""Test the migrations that admit new step kinds on ``backup_host_step``.
 
-The revision replaces the ``backupstepkind`` CHECK; its downgrade deletes the
-configure steps' rows before narrowing it back. SQLite rebuilds the table to replace
-a constraint, so the test also proves the rebuild keeps the table's other CHECKs.
+Each revision replaces the ``backupstepkind`` CHECK; its downgrade deletes the rows of
+the kinds it added before narrowing it back. SQLite rebuilds the table to replace a
+constraint, so the test also proves the rebuild keeps the table's other CHECKs.
 SQLite is checked on every run, and PostgreSQL where the test job supplies one.
 """
 
+from typing import NamedTuple
 from uuid import uuid4
 
 import pytest
@@ -36,12 +37,43 @@ from app.extensions.apps.shared.om.config import om_schema
 from app.extensions.config import extensions_settings
 from tests.app.alembic_paths import ALEMBIC_INI
 
-REVISION = "ec0adc292586"
-PREVIOUS = "f49cdbaa431f"
 TABLE = "backup_host_step"
-#: The member names the column persists, never the values.
-APPLY = BackupStepKind.PBM_CONFIG_APPLY.name
-AGENTS = BackupStepKind.PBM_AGENTS.name
+
+
+class StepKindRevision(NamedTuple):
+    """Name one revision that admits step kinds.
+
+    :param revision: The revision.
+    :param previous: The revision before it.
+    :param added: The member names it admits; the column persists names, never
+        values.
+    :param kept: A member name admitted before it, whose row its downgrade keeps.
+    """
+
+    revision: str
+    previous: str
+    added: tuple[str, ...]
+    kept: str
+
+
+REVISIONS = [
+    StepKindRevision(
+        revision="ec0adc292586",
+        previous="f49cdbaa431f",
+        added=(BackupStepKind.PBM_CONFIG_APPLY.name,),
+        kept=BackupStepKind.PBM_AGENTS.name,
+    ),
+    StepKindRevision(
+        revision="b0b1b3a4866d",
+        previous="ec0adc292586",
+        added=(
+            BackupStepKind.PBM_FS_CHECK_WRITE.name,
+            BackupStepKind.PBM_FS_CHECK_READ.name,
+            BackupStepKind.PBM_FS_CHECK_CLEANUP.name,
+        ),
+        kept=BackupStepKind.PBM_CONFIG_APPLY.name,
+    ),
+]
 
 
 def _steps() -> TableClause:
@@ -61,11 +93,12 @@ def _steps() -> TableClause:
     )
 
 
-def _shape(url: str | URL) -> tuple[int, bool]:
-    """Report the table's CHECKs and whether the step kind's CHECK admits the apply step.
+def _shape(url: str | URL, names: tuple[str, ...]) -> tuple[int, list[bool]]:
+    """Report the table's CHECKs and which names the step kind's CHECK admits.
 
     :param url: The database.
-    :return: ``(CHECKs on the table, whether backupstepkind names the apply step)``.
+    :param names: The member names to look for.
+    :return: ``(CHECKs on the table, whether backupstepkind names each of names)``.
     """
     engine = create_engine(url)
     try:
@@ -73,7 +106,7 @@ def _shape(url: str | URL) -> tuple[int, bool]:
             TABLE, schema=om_schema(extensions_settings.DATABASE)
         )
         step_kind = next(c for c in checks if c["name"] == "backupstepkind")
-        return len(checks), APPLY in step_kind["sqltext"]
+        return len(checks), [f"'{name}'" in step_kind["sqltext"] for name in names]
     finally:
         engine.dispose()
 
@@ -117,54 +150,73 @@ def _kinds(url: str | URL) -> list[str]:
         engine.dispose()
 
 
-def _round_trip(config: Config, url: str | URL) -> None:
+def _refused(url: str | URL, names: tuple[str, ...]) -> None:
+    """Assert the column refuses a row of each name.
+
+    :param url: The database.
+    :param names: The member names.
+    """
+    for name in names:
+        with pytest.raises(IntegrityError):
+            _insert(url, name)
+
+
+def _round_trip(config: Config, url: str | URL, step: StepKindRevision) -> None:
     """Upgrade, downgrade and upgrade again, checking shape and rows at each step.
 
     :param config: The extensions Alembic track.
     :param url: The database it migrates.
+    :param step: The revision under test.
     """
-    command.upgrade(config, PREVIOUS)
-    checks, admitted = _shape(url)
-    assert admitted is False
-    _insert(url, AGENTS)
-    with pytest.raises(IntegrityError):
-        _insert(url, APPLY)
+    none, every = [False] * len(step.added), [True] * len(step.added)
+    command.upgrade(config, step.previous)
+    checks, admitted = _shape(url, step.added)
+    assert admitted == none
+    _insert(url, step.kept)
+    _refused(url, step.added)
 
-    command.upgrade(config, REVISION)
-    assert _shape(url) == (checks, True)
-    _insert(url, APPLY)
-    with pytest.raises(IntegrityError):
-        _insert(url, "PBM_BACKUP")
+    command.upgrade(config, step.revision)
+    assert _shape(url, step.added) == (checks, every)
+    for name in step.added:
+        _insert(url, name)
+    _refused(url, ("PBM_BACKUP",))
 
-    command.downgrade(config, PREVIOUS)
-    assert _shape(url) == (checks, False)
-    assert _kinds(url) == [AGENTS]
-    with pytest.raises(IntegrityError):
-        _insert(url, APPLY)
+    command.downgrade(config, step.previous)
+    assert _shape(url, step.added) == (checks, none)
+    assert _kinds(url) == [step.kept]
+    _refused(url, step.added)
 
-    command.upgrade(config, REVISION)
-    assert _shape(url) == (checks, True)
+    command.upgrade(config, step.revision)
+    assert _shape(url, step.added) == (checks, every)
 
 
+@pytest.mark.parametrize("step", REVISIONS, ids=lambda step: step.revision)
 def test_the_revision_round_trips_on_sqlite(
-    extensions_alembic_config: tuple[Config, str],
+    extensions_alembic_config: tuple[Config, str], step: StepKindRevision
 ) -> None:
-    """Admit, refuse and re-admit the apply step on SQLite.
+    """Admit, refuse and re-admit the revision's step kinds on SQLite.
 
     :param extensions_alembic_config: The track, on a temporary SQLite file.
+    :param step: The revision under test.
     """
     config, url = extensions_alembic_config
 
-    _round_trip(config, url)
+    _round_trip(config, url, step)
 
 
 @pytest.mark.xdist_group("shared_postgres_db")
 @pytest.mark.postgres
-def test_the_revision_round_trips_on_postgresql(extensions_postgres_db: URL) -> None:
-    """Admit, refuse and re-admit the apply step on PostgreSQL.
+@pytest.mark.parametrize("step", REVISIONS, ids=lambda step: step.revision)
+def test_the_revision_round_trips_on_postgresql(
+    extensions_postgres_db: URL, step: StepKindRevision
+) -> None:
+    """Admit, refuse and re-admit the revision's step kinds on PostgreSQL.
 
     :param extensions_postgres_db: The real test database.
+    :param step: The revision under test.
     """
     _round_trip(
-        Config(str(ALEMBIC_INI), ini_section="extensions"), extensions_postgres_db
+        Config(str(ALEMBIC_INI), ini_section="extensions"),
+        extensions_postgres_db,
+        step,
     )

@@ -26,20 +26,26 @@ from app.extensions.apps.om_backup.models import (
     HostStepWrite,
     PbmAgentsStepWrite,
     PbmConfigApplyStepWrite,
+    PbmFsCheckStepWrite,
     PbmInstallStepWrite,
     PbmOperationKind,
     PbmUninstallStepWrite,
 )
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
 from tests.app.extensions.apps.om_backup.conftest import (
+    CHECK_ID,
+    CHECK_TOKEN,
     CONFIG_DOCUMENT,
     CONFIG_VERSION,
     configure_body,
+    fs_check_body,
+    FS_CHECK_STEPS,
     install_body,
     KEY_ID,
     PASSWORD,
     plain_body,
     SECRET_KEY,
+    STORAGE_PATH,
 )
 
 _ADAPTER = TypeAdapter(HostStepWrite)
@@ -363,3 +369,220 @@ class TestConfigApplyStepWrite:
         """Refuse a configure body without its document or its version."""
         with pytest.raises(ValidationError, match=missing):
             _ADAPTER.validate_python(body)
+
+
+def _check_params(**fields: object) -> dict[str, object]:
+    """Return a check body's params with fields replaced.
+
+    :param fields: The fields to replace.
+    :return: The params.
+    """
+    return {
+        "os": "ubuntu",
+        "storage_path": STORAGE_PATH,
+        "check_id": CHECK_ID,
+        "token": CHECK_TOKEN,
+        "member_no": 0,
+    } | fields
+
+
+class TestFsCheckStepWrite:
+    """Assert a check body admits an absolute directory and fresh ids, and no other."""
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_check_body_reads_as_its_step(self, step_kind: BackupStepKind) -> None:
+        """Parse each check step's body into the check model, with no secret."""
+        body = _ADAPTER.validate_python(fs_check_body(step_kind))
+
+        assert isinstance(body, PbmFsCheckStepWrite)
+        assert body.step_kind is step_kind
+        assert body.secret is None
+        assert body.params.storage_path == STORAGE_PATH
+        assert (body.params.check_id, body.params.token) == (CHECK_ID, CHECK_TOKEN)
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_check_step_refuses_a_secret(self, step_kind: BackupStepKind) -> None:
+        """Refuse a secret on a check step, which reads none."""
+        with pytest.raises(ValidationError, match="secret"):
+            _ADAPTER.validate_python(fs_check_body(step_kind, secret=PASSWORD))
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    @pytest.mark.parametrize(
+        "kind", [PbmOperationKind.INSTALL, PbmOperationKind.UNINSTALL]
+    )
+    def test_only_the_configure_kind_checks(
+        self, kind: PbmOperationKind, step_kind: BackupStepKind
+    ) -> None:
+        """Refuse a check step under the install and uninstall kinds."""
+        with pytest.raises(ValidationError, match="does not run"):
+            _ADAPTER.validate_python(fs_check_body(step_kind, kind=kind.value))
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/",
+            "/srv/pbm",
+            "/a b/'c\"$(x)`y`",
+            "/" + "d" * 4094,
+            "/srv/.pbm",
+            "/srv/..pbm",
+            "/srv/...",
+            "//srv//pbm/",
+        ],
+    )
+    def test_an_absolute_directory_is_accepted(self, path: str) -> None:
+        """Accept an absolute path of at most 4095 characters, shell syntax included."""
+        body = _ADAPTER.validate_python(
+            fs_check_body(
+                BackupStepKind.PBM_FS_CHECK_WRITE,
+                params=_check_params(storage_path=path),
+            )
+        )
+
+        assert isinstance(body, PbmFsCheckStepWrite)
+        assert body.params.storage_path == path
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "",
+            "srv/pbm",
+            "./pbm",
+            "/srv\npbm",
+            "/srv\rpbm",
+            "/srv\x00pbm",
+            "/" + "d" * 4095,
+            "/.",
+            "/..",
+            "/srv/./pbm",
+            "/srv/../pbm",
+            "/srv/pbm/..",
+        ],
+        ids=[
+            "empty",
+            "relative",
+            "dot",
+            "lf",
+            "cr",
+            "nul",
+            "too-long",
+            "only-dot",
+            "only-dot-dot",
+            "dot-part",
+            "dot-dot-part",
+            "dot-dot-at-the-end",
+        ],
+    )
+    def test_a_directory_that_is_not_absolute_or_breaks_a_line_is_refused(
+        self, path: str
+    ) -> None:
+        """Refuse a relative or over-long path, NUL, CR or LF, or a ``.`` or ``..`` part."""
+        with pytest.raises(ValidationError, match="storage_path"):
+            _ADAPTER.validate_python(
+                fs_check_body(
+                    BackupStepKind.PBM_FS_CHECK_READ,
+                    params=_check_params(storage_path=path, member_no=1),
+                )
+            )
+
+    @pytest.mark.parametrize("field", ["check_id", "token"])
+    @pytest.mark.parametrize(
+        "value",
+        [CHECK_ID.upper(), CHECK_ID[:-1], CHECK_ID + "0", "g" * 32, CHECK_ID + "\n"],
+        ids=["upper-case", "short", "long", "not-hex", "newline"],
+    )
+    def test_an_id_or_token_not_in_hex_form_is_refused(
+        self, field: str, value: str
+    ) -> None:
+        """Refuse an id or token that is not 32 lower-case hex digits."""
+        with pytest.raises(ValidationError, match=field):
+            _ADAPTER.validate_python(
+                fs_check_body(
+                    BackupStepKind.PBM_FS_CHECK_CLEANUP,
+                    params=_check_params(**{field: value}),
+                )
+            )
+
+    @pytest.mark.parametrize(
+        ("step_kind", "numbers"),
+        [
+            (BackupStepKind.PBM_FS_CHECK_WRITE, {"member_no": 0}),
+            (BackupStepKind.PBM_FS_CHECK_READ, {"member_no": 49}),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, {"member_no": 0}),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, {"member_no": 49}),
+            (
+                BackupStepKind.PBM_FS_CHECK_CLEANUP,
+                {"member_no": 0, "peers": list(range(1, 50))},
+            ),
+        ],
+        ids=["writer", "reader", "writer-cleanup", "reader-cleanup", "proof"],
+    )
+    def test_a_member_number_that_fits_its_step_is_accepted(
+        self, step_kind: BackupStepKind, numbers: dict[str, object]
+    ) -> None:
+        """Accept the writer as member 0 and up to 49 others, and its peers."""
+        body = _ADAPTER.validate_python(
+            fs_check_body(step_kind, params=_check_params(**numbers))
+        )
+
+        assert isinstance(body, PbmFsCheckStepWrite)
+        assert body.params.model_dump(include={"member_no", "peers"}) == (
+            {"peers": []} | numbers
+        )
+
+    @pytest.mark.parametrize(
+        ("step_kind", "numbers", "refusal"),
+        [
+            (BackupStepKind.PBM_FS_CHECK_WRITE, {"member_no": 1}, "member_no 0"),
+            (BackupStepKind.PBM_FS_CHECK_READ, {"member_no": 0}, "member_no 0"),
+            (BackupStepKind.PBM_FS_CHECK_READ, {"member_no": 50}, "member_no"),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, {"member_no": -1}, "member_no"),
+            (BackupStepKind.PBM_FS_CHECK_WRITE, {"peers": [1]}, "takes peers"),
+            (
+                BackupStepKind.PBM_FS_CHECK_READ,
+                {"member_no": 1, "peers": [2]},
+                "takes peers",
+            ),
+            (
+                BackupStepKind.PBM_FS_CHECK_CLEANUP,
+                {"member_no": 1, "peers": [2]},
+                "takes peers",
+            ),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, {"peers": [1, 1]}, "repeats"),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, {"peers": [0]}, "peers"),
+            (BackupStepKind.PBM_FS_CHECK_CLEANUP, {"peers": [50]}, "peers"),
+        ],
+        ids=[
+            "writer-not-0",
+            "reader-0",
+            "above-49",
+            "negative",
+            "write-with-peers",
+            "read-with-peers",
+            "reader-cleanup-with-peers",
+            "repeated-peer",
+            "writer-as-peer",
+            "peer-above-49",
+        ],
+    )
+    def test_a_member_number_that_does_not_fit_its_step_is_refused(
+        self, step_kind: BackupStepKind, numbers: dict[str, object], refusal: str
+    ) -> None:
+        """Refuse a number out of range or of another step, and peers elsewhere."""
+        with pytest.raises(ValidationError, match=refusal):
+            _ADAPTER.validate_python(
+                fs_check_body(step_kind, params=_check_params(**numbers))
+            )
+
+    @pytest.mark.parametrize(
+        "field", ["storage_path", "check_id", "token", "member_no"]
+    )
+    def test_a_check_needs_every_field(self, field: str) -> None:
+        """Refuse a check body missing its directory, id, token or member's number."""
+        params = _check_params()
+        del params[field]
+
+        with pytest.raises(ValidationError, match=field):
+            _ADAPTER.validate_python(
+                fs_check_body(BackupStepKind.PBM_FS_CHECK_WRITE, params=params)
+            )

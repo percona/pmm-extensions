@@ -80,14 +80,19 @@ from tests.app.extensions.apps.conftest import api_client, fake_tasks_api
 from tests.app.extensions.apps.om_backup.conftest import (
     AGENTS_ONE_STOPPED,
     BASE,
+    CHECK_ID,
+    CHECK_TOKEN,
     CONFIG_DOCUMENT,
     CONFIG_VERSION,
     configure_body,
+    fs_check_body,
+    FS_CHECK_STEPS,
     install_body,
     KEY_ID,
     PASSWORD,
     plain_body,
     SECRET_KEY,
+    STORAGE_PATH,
 )
 from tests.app.factories import CasdoorUserFactory
 
@@ -235,6 +240,33 @@ class TestDispatch:
             runner.call_args.kwargs["timeout_s"]
             == STEP_TIMEOUTS_S[BackupStepKind.PBM_CONFIG_APPLY]
         )
+
+    @pytest.mark.parametrize("step_kind", FS_CHECK_STEPS)
+    def test_a_check_step_is_submitted_with_no_secret(
+        self, admin_user: CasdoorUser, session: AsyncSession, step_kind: BackupStepKind
+    ) -> None:
+        """Submit a check step with its fields as parameters and nothing for the runner."""
+        runner = MagicMock()
+        with patch(_DISPATCH, accepted()) as dispatched, patch(_RUNNER, runner):
+            response = _client(admin_user, session, fake_tasks_api()).post(
+                f"{BASE}/host-steps", json=fs_check_body(step_kind)
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert dispatched.await_args is not None
+        host_request = dispatched.await_args.args[2]
+        assert host_request.secret_id is None
+        assert host_request.params == {
+            "step_kind": step_kind.value,
+            "os": "ubuntu",
+            "storage_path": STORAGE_PATH,
+            "check_id": CHECK_ID,
+            "token": CHECK_TOKEN,
+            "member_no": int(step_kind is BackupStepKind.PBM_FS_CHECK_READ),
+            "peers": "",
+        }
+        assert runner.call_args.kwargs["secret"] is None
+        assert runner.call_args.kwargs["timeout_s"] == STEP_TIMEOUTS_S[step_kind]
 
     @pytest.mark.parametrize(
         "change",
