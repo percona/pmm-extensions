@@ -23,9 +23,9 @@ so a repeat returns the original task and starts no new job; cancel is idempoten
 and reports terminal evidence.
 """
 
-from typing import Protocol, runtime_checkable
+from typing import Annotated, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from app.core.utils.fields import UTCDatetime
 from app.extensions.apps.shared.om.step_contract import StepResult
@@ -33,8 +33,15 @@ from app.extensions.apps.shared.om.step_contract import StepResult
 __all__ = [
     "CancelEvidence",
     "ExecutorAdapter",
+    "ExecutorHostName",
     "ExecutorObservation",
     "ExecutorTarget",
+]
+
+#: A host name as Nomad and the executor know it, with nothing that could act as a
+#: path separator or shell metacharacter in a script filename or a dispatch target.
+ExecutorHostName = Annotated[
+    str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 ]
 
 

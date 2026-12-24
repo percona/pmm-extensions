@@ -22,6 +22,7 @@ non-secret fields. The pbm-agent unit read runs against ``systemctl show`` outpu
 recorded on real hosts.
 """
 
+import io
 import time
 from typing import Any
 
@@ -56,6 +57,13 @@ _UNIT_LOADED = (
     "FragmentPath=/etc/systemd/system/pbm-agent.service\n"
     "DropInPaths=/etc/systemd/system/pbm-agent.service.d/50-pmm.conf\n"
     "UnitFileState=disabled"
+)
+#: The same unit loading the package's environment file and the drop-in's storage key
+#: file, with the one ``EnvironmentFiles`` line per file systemd 255 prints.
+_UNIT_TWO_ENV_FILES = (
+    f"{_UNIT_LOADED}\n"
+    "EnvironmentFiles=/etc/default/pbm-agent (ignore_errors=yes)\n"
+    "EnvironmentFiles=/etc/pbm-agent/storage.env (ignore_errors=yes)"
 )
 #: ``systemctl show -p ExecStart,LoadState`` of each, in the shape systemd 252 prints,
 #: and of a unit whose ``-f`` names a plain file rather than a path in its credentials
@@ -710,6 +718,65 @@ class TestPbmAgentUnit:
             facts["unit_dropins"]
             == "/etc/systemd/system/pbm-agent.service.d/50-pmm.conf"
         )
+
+    @staticmethod
+    def _package_file(
+        monkeypatch: pytest.MonkeyPatch, content: bytes | OSError
+    ) -> None:
+        """Answer ``open`` for the package's environment file alone.
+
+        Opening the storage key file fails the test, and any other path is missing.
+
+        :param monkeypatch: The patcher.
+        :param content: The package file's bytes, or the error opening it raises.
+        """
+
+        def fake_open(
+            path: str, mode: str = "r", **kwargs: Any
+        ) -> io.BytesIO | io.TextIOWrapper:
+            if path == "/etc/pbm-agent/storage.env":
+                pytest.fail("the probe opened the storage key file")
+            if path != "/etc/default/pbm-agent":
+                raise FileNotFoundError(path)
+            if isinstance(content, OSError):
+                raise content
+            data = io.BytesIO(content)
+            if "b" in mode:
+                return data
+            return io.TextIOWrapper(data, encoding=kwargs.get("encoding"))
+
+        monkeypatch.setattr(probe, "open", fake_open, raising=False)
+
+    @pytest.mark.parametrize(
+        ("content", "sets_uri"),
+        [
+            (b'PBM_MONGODB_URI="mongodb://pbm@127.0.0.1:27017"\n', True),
+            (b'  export PBM_MONGODB_URI="mongodb://pbm@127.0.0.1:27017"\n', True),
+            (b"PBM_MONGODB_URI=\xff\n", True),
+            (b'#PBM_MONGODB_URI=""\n', False),
+            (FileNotFoundError(), False),
+            (PermissionError(), None),
+        ],
+        ids=["sets", "exported", "not-utf8", "commented", "missing", "unreadable"],
+    )
+    def test_only_the_package_environment_file_is_read(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        content: bytes | OSError,
+        *,
+        sets_uri: bool | None,
+    ) -> None:
+        """Judge the package's environment file and never open the storage key file.
+
+        A file that is there but cannot be read leaves the answer unknown.
+        """
+        self._host(monkeypatch, _UNIT_TWO_ENV_FILES, _EXEC_LOADED, _DPKG_INSTALLED)
+        self._package_file(monkeypatch, content)
+
+        facts, _ = probe.collect_pbm_host_facts()
+
+        assert facts["installed"] is True
+        assert facts["env_file_sets_uri"] is sets_uri
 
     def test_a_package_removed_with_its_configuration_is_not_installed(
         self, monkeypatch: pytest.MonkeyPatch

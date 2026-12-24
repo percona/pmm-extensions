@@ -22,36 +22,22 @@ a constraint, PostgreSQL adds it in place. SQLite is checked on every run, and
 PostgreSQL where the test job supplies one.
 """
 
-from collections.abc import Iterator
-
 import pytest
 from alembic import command
 from alembic.config import Config
-from pydantic import SecretStr
 from sqlalchemy import create_engine, inspect, text
-from sqlalchemy.engine import make_url, URL
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
 
-from app.core.utils.fields import AsyncDatabaseEngine
 from app.extensions.apps.shared.om.config import om_schema
 from app.extensions.config import extensions_settings
 from tests.app.alembic_paths import ALEMBIC_INI
-from tests.app.conftest import postgres_dsn_or_skip
+from tests.app.extensions.apps.om_inventory.migrations.conftest import om_table
 
 REVISION = "309bd5bdeec9"
 PREVIOUS = "a3f1c8d24b71"
 TABLES = ("om_host", "om_service")
 COLUMN = "last_error_code"
-
-
-def _table(table: str) -> str:
-    """Name a table as raw SQL has to, with the schema OM's tables resolve to.
-
-    :param table: The table.
-    :return: Its name, schema-qualified where OM has a schema of its own.
-    """
-    schema = om_schema(extensions_settings.DATABASE)
-    return f"{schema}.{table}" if schema else table
 
 
 def _shape(url: str | URL) -> dict[str, tuple[bool, int]]:
@@ -94,7 +80,7 @@ def _insert_host(url: str | URL, node_id: str, code: str) -> None:
         with engine.begin() as connection:
             connection.execute(
                 text(
-                    f"INSERT INTO {_table('om_host')} "
+                    f"INSERT INTO {om_table('om_host')} "
                     f"(node_id, name, first_seen_at, updated_at, {COLUMN}) "
                     "VALUES (:node_id, 'db00', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, "
                     ":code)"
@@ -136,40 +122,6 @@ def test_the_revision_round_trips_on_sqlite(
     config, url = extensions_alembic_config
 
     _round_trip(config, url)
-
-
-@pytest.fixture
-def extensions_postgres_db(monkeypatch: pytest.MonkeyPatch) -> Iterator[URL]:
-    """Point the extensions Alembic track at the real test PostgreSQL database.
-
-    ``command.upgrade`` builds its own engine from ``extensions_settings.DATABASE``
-    through the track's ``env.py``, so redirecting the settings is what moves the
-    migration off SQLite. The schema is dropped on teardown so the tables do not
-    leak into sibling tests.
-
-    :param monkeypatch: Pytest monkeypatch fixture.
-    :return: The sync URL of the database migrated.
-    """
-    url = make_url(postgres_dsn_or_skip()).set(drivername="postgresql+psycopg2")
-    database = extensions_settings.DATABASE
-    monkeypatch.setattr(database, "ENGINE", AsyncDatabaseEngine.POSTGRESQL)
-    monkeypatch.setattr(database, "USER", url.username)
-    monkeypatch.setattr(
-        database, "PASSWORD", SecretStr(url.password) if url.password else None
-    )
-    monkeypatch.setattr(database, "HOST", url.host)
-    monkeypatch.setattr(database, "PORT", url.port)
-    monkeypatch.setattr(database, "NAME", url.database)
-    try:
-        yield url
-    finally:
-        engine = create_engine(url)
-        try:
-            with engine.begin() as connection:
-                connection.exec_driver_sql("DROP SCHEMA public CASCADE")
-                connection.exec_driver_sql("CREATE SCHEMA public")
-        finally:
-            engine.dispose()
 
 
 @pytest.mark.xdist_group("shared_postgres_db")

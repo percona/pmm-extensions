@@ -4141,8 +4141,16 @@
         "title": "YamlField",
         "type": "object"
       },
+      "om_dbops__CustomRoleTemplate": {
+        "description": "Name a custom role defined from a fixed template on ``admin``.\n\nThe template's privileges are fixed on the server, so no free-form privilege\ncrosses the API; a request names a template, never a privilege.\n\n:cvar PBM_ANY_ACTION: The ``pbmAnyAction`` role, any action on any resource, which\n    PBM's documentation has its user hold.",
+        "enum": [
+          "pbm_any_action"
+        ],
+        "title": "CustomRoleTemplate",
+        "type": "string"
+      },
       "om_dbops__DbopsRunResponse": {
-        "description": "Describe one ``createUser`` run's state and typed result.\n\n:param id: The run's id.\n:param status: The run's lifecycle state.\n:param result_kind: The typed outcome once the run is\n    :attr:`DbopsRunStatus.DONE`; ``None`` while running.\n:param result_detail: A bounded account of the outcome, or ``None``.\n:param replica_set_name: The replica set the automation user is created on.\n:param target_host: The member the run ran against.\n:param started_at: When the run was created.\n:param finished_at: When it reached :attr:`DbopsRunStatus.DONE`, if it has.",
+        "description": "Describe one DB-ops run's state and typed result.\n\n:param id: The run's id.\n:param status: The run's lifecycle state.\n:param result_kind: The typed outcome once the run is\n    :attr:`DbopsRunStatus.DONE`; ``None`` while running.\n:param result_detail: A bounded account of the outcome, or ``None``. A\n    service-user run's is fixed text.\n:param result_reason: Why a done service-user run ended without its effect, or\n    ``None``.\n:param replica_set_name: The replica set the run's step runs on.\n:param target_host: The member the run ran against.\n:param started_at: When the run was created.\n:param finished_at: When it reached :attr:`DbopsRunStatus.DONE`, if it has.",
         "properties": {
           "finished_at": {
             "anyOf": [
@@ -4186,6 +4194,16 @@
               }
             ]
           },
+          "result_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/om_dbops__ServiceUserReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "started_at": {
             "format": "date-time",
             "title": "Started At",
@@ -4213,7 +4231,7 @@
         "type": "object"
       },
       "om_dbops__DbopsRunStatus": {
-        "description": "Name the lifecycle state of one DB-ops run.\n\n:cvar RUNNING: The ``createUser`` dispatch is in flight, or not yet observed to\n    a terminal transport state.\n:cvar DONE: The dispatch reached a terminal transport state and the run's typed\n    result is set.",
+        "description": "Name the lifecycle state of one DB-ops run.\n\n:cvar RUNNING: The step's dispatch is in flight, or not yet observed to a\n    terminal transport state.\n:cvar DONE: The dispatch reached a terminal transport state and the run's typed\n    result is set.",
         "enum": [
           "running",
           "done"
@@ -4363,6 +4381,157 @@
         "title": "RoleSpec",
         "type": "object"
       },
+      "om_dbops__ServiceUserDropWrite": {
+        "description": "Request one run that drops a service user and its custom roles if present.\n\nA user or role already absent is not an error, so a repeat converges.",
+        "properties": {
+          "automation_password": {
+            "format": "password",
+            "title": "Automation Password",
+            "type": "string",
+            "writeOnly": true
+          },
+          "automation_username": {
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f]+$",
+            "title": "Automation Username",
+            "type": "string"
+          },
+          "custom_roles": {
+            "items": {
+              "$ref": "#/components/schemas/om_dbops__CustomRoleTemplate"
+            },
+            "title": "Custom Roles",
+            "type": "array"
+          },
+          "idempotency_key": {
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "port": {
+            "default": 27017,
+            "exclusiveMinimum": 0.0,
+            "maximum": 65535.0,
+            "title": "Port",
+            "type": "integer"
+          },
+          "replica_set_name": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "title": "Replica Set Name",
+            "type": "string"
+          },
+          "target_host": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$",
+            "title": "Target Host",
+            "type": "string"
+          },
+          "username": {
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f]+$",
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "replica_set_name",
+          "target_host",
+          "automation_username",
+          "automation_password",
+          "username"
+        ],
+        "title": "ServiceUserDropWrite",
+        "type": "object"
+      },
+      "om_dbops__ServiceUserReason": {
+        "description": "Name why a service-user run ended without its effect.\n\nPMM maps each value to its own text, so no text from the member reaches it.\n\n:cvar NO_OUTCOME: The script stopped before it reported an outcome.",
+        "enum": [
+          "not_primary",
+          "unauthorized",
+          "no_outcome"
+        ],
+        "title": "ServiceUserReason",
+        "type": "string"
+      },
+      "om_dbops__ServiceUserWrite": {
+        "description": "Request one run that creates or updates a service user and its custom roles.\n\nEach named custom role is created, or updated to exactly its template, before the\nuser is created or updated with ``password`` and ``roles``. The password reaches\nthe dispatched script and is never persisted.\n\n:param password: The password to set on the service user.\n:param roles: The roles to grant the service user; at least one.",
+        "properties": {
+          "automation_password": {
+            "format": "password",
+            "title": "Automation Password",
+            "type": "string",
+            "writeOnly": true
+          },
+          "automation_username": {
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f]+$",
+            "title": "Automation Username",
+            "type": "string"
+          },
+          "custom_roles": {
+            "items": {
+              "$ref": "#/components/schemas/om_dbops__CustomRoleTemplate"
+            },
+            "title": "Custom Roles",
+            "type": "array"
+          },
+          "idempotency_key": {
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "password": {
+            "format": "password",
+            "minLength": 16,
+            "title": "Password",
+            "type": "string",
+            "writeOnly": true
+          },
+          "port": {
+            "default": 27017,
+            "exclusiveMinimum": 0.0,
+            "maximum": 65535.0,
+            "title": "Port",
+            "type": "integer"
+          },
+          "replica_set_name": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "title": "Replica Set Name",
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/om_dbops__RoleSpec"
+            },
+            "minItems": 1,
+            "title": "Roles",
+            "type": "array"
+          },
+          "target_host": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$",
+            "title": "Target Host",
+            "type": "string"
+          },
+          "username": {
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f]+$",
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "replica_set_name",
+          "target_host",
+          "automation_username",
+          "automation_password",
+          "username",
+          "password",
+          "roles"
+        ],
+        "title": "ServiceUserWrite",
+        "type": "object"
+      },
       "shared__StepResultKind": {
         "description": "Name a step's typed outcome, with no status field of its own.\n\nE0-T2 copies this onto ``om_operation_steps.result``; the lifecycle status is\npmm-managed's to decide from it.\n\n:cvar OK: The effect is proven present.\n:cvar BLOCKED: A precondition refused the step before it mutated anything.\n:cvar FAILED: The step ran and did not achieve its effect.\n:cvar TIMED_OUT: The step exceeded its deadline.\n:cvar UNKNOWN: The outcome could not be determined, e.g. a vanished task whose\n    proof probe could not run.",
         "enum": [
@@ -4464,7 +4633,7 @@
     },
     "/api/apps/om_dbops/runs/{run_id}": {
       "get": {
-        "description": "Return one run, reconciling its dispatch to a typed result first.\n\nA running run whose job has reached a terminal transport state has its outcome\nread from the script's output and copied onto the run, which is then marked\ndone. Its credential-bearing script is removed on that transition, since a\nfinished run is never dispatched again. Reconciling on read means the caller\nsees the real outcome on its next poll. The run is read under its row lock,\nsince the reconcile may write it back.\n\n:param run: The path's run, read under its row lock.\n:param session: The database session.\n:param tasks_client: The Tasks API client, authenticated here with PMM\n    Extensions' internal token rather than the caller's.\n:raises HTTPNotFoundException: When there is no such run.\n:return: The run, with its current status and result.",
+        "description": "Return one run, reconciling its dispatch to a typed result first.\n\nA running run whose job has reached a terminal transport state has its outcome\nread from the script's output and copied onto the run, which is then marked\ndone. Its credential-bearing script is removed on that transition, since a\nfinished run is never dispatched again. Reconciling on read means the caller\nsees the real outcome on its next poll. The run is read under its row lock,\nsince the reconcile may write it back. A service-user run stores fixed text and\nits reason (:func:`_observe`). A done service-user run's script is removed from\nthe scratch directory, and every read first sweeps the service-user scripts\nwhose download URL has expired.\n\n:param run: The path's run, read under its row lock.\n:param session: The database session.\n:param tasks_client: The Tasks API client, authenticated here with PMM\n    Extensions' internal token rather than the caller's.\n:raises HTTPNotFoundException: When there is no such run.\n:raises HTTPBadGatewayException: When the Tasks API answers without a string\n    ``status``.\n:raises HTTPException: Propagated from the Tasks API when it answers a history\n    or log read with an error status other than a vanished history.\n:raises aiohttp.ClientError: When the Tasks API cannot be reached.\n:raises TimeoutError: When the Tasks API does not answer in time.\n:raises ValueError: When the Tasks API answers with a body that is not JSON.\n:return: The run, with its current status and result.",
         "operationId": "om_dbops_get_dbops_run_api_apps_om_dbops_runs__run_id__get",
         "parameters": [
           {
@@ -4523,6 +4692,90 @@
           }
         },
         "summary": "Get Schema",
+        "tags": [
+          "om_dbops"
+        ]
+      }
+    },
+    "/api/apps/om_dbops/service-user-drop-runs": {
+      "post": {
+        "description": "Create a run and dispatch its service-user drop step, idempotent on the key.\n\nThe step authenticates as the automation user and drops the service user and\neach named custom role that is present; absent is success. The run is stored as\na service-user run from its first write.\n\n:param session: The database session.\n:param body: The requested run and the automation credential it drops with.\n:param request: The current request, whose host builds the artifact download URL.\n:param tasks_client: The Tasks API client, authenticated here with PMM\n    Extensions' internal token rather than the caller's.\n:return: The run, dispatched.\n:raises HTTPBadGatewayException: When the Tasks API's history lookup answers out\n    of contract.\n:raises HTTPException: Propagated from the Tasks API when it refuses the history\n    lookup or the dispatch, or from the URL signer when no base URL is configured.\n:raises aiohttp.ClientError: When the Tasks API cannot be reached.\n:raises TimeoutError: When the Tasks API does not answer in time.\n:raises ValueError: When the Tasks API answers with a body that is not JSON.\n:raises RuntimeError: When the Tasks API accepts the dispatch but returns no\n    history id.\n:raises OSError: When the step's script cannot be written.",
+        "operationId": "om_dbops_trigger_drop_service_user_api_apps_om_dbops_service_user_drop_runs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/om_dbops__ServiceUserDropWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/om_dbops__DbopsRunResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Trigger Drop Service User",
+        "tags": [
+          "om_dbops"
+        ]
+      }
+    },
+    "/api/apps/om_dbops/service-user-runs": {
+      "post": {
+        "description": "Create a run and dispatch its service-user step, idempotent on the key.\n\nThe step authenticates as the automation user, brings each named custom role to\nits template and creates or updates the service user. The run is stored as a\nservice-user run from its first write.\n\n:param session: The database session.\n:param body: The requested run, the service user and its transient password.\n:param request: The current request, whose host builds the artifact download URL.\n:param tasks_client: The Tasks API client, authenticated here with PMM\n    Extensions' internal token rather than the caller's.\n:return: The run, dispatched.\n:raises HTTPBadGatewayException: When the Tasks API's history lookup answers out\n    of contract.\n:raises HTTPException: Propagated from the Tasks API when it refuses the history\n    lookup or the dispatch, or from the URL signer when no base URL is configured.\n:raises aiohttp.ClientError: When the Tasks API cannot be reached.\n:raises TimeoutError: When the Tasks API does not answer in time.\n:raises ValueError: When the Tasks API answers with a body that is not JSON.\n:raises RuntimeError: When the Tasks API accepts the dispatch but returns no\n    history id.\n:raises OSError: When the step's script cannot be written.",
+        "operationId": "om_dbops_trigger_service_user_api_apps_om_dbops_service_user_runs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/om_dbops__ServiceUserWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/om_dbops__DbopsRunResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Trigger Service User",
         "tags": [
           "om_dbops"
         ]

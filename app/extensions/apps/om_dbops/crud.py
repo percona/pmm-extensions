@@ -72,8 +72,8 @@ class DbopsRunManager(BaseSQLModelManager):
     ) -> DbopsRun | None:
         """Return the run a dispatch key already created, or ``None``.
 
-        The trigger route dedupes on this: a re-sent body for a key that already has
-        a run returns it rather than dispatching a second ``createUser``.
+        The trigger routes dedupe on this: a re-sent body for a key that already has
+        a run returns it rather than dispatching its step a second time.
 
         :param session: The database session.
         :param idempotency_key: The dispatch key to look up.

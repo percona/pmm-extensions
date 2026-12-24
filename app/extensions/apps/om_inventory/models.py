@@ -199,8 +199,10 @@ class ScanProfile(StrEnum):
     A run's profile picks the fact set and credential a scan uses, and keys the
     document each subject's facts land in, so one subject's facts under different
     profiles never overwrite each other. ``MONITORED`` is the estate sweep, which
-    writes :class:`OmHost`/:class:`OmService` and never an observation; the other
-    four write :class:`OmObservation`.
+    writes :class:`OmHost`/:class:`OmService` and never an observation; every other
+    profile writes :class:`OmObservation`. A profile pmm-managed requests for an
+    operation kind's readiness check is named ``<kind>_check``, so the PBM checks
+    carry the kind's dot.
     """
 
     MONITORED = "monitored"
@@ -208,6 +210,8 @@ class ScanProfile(StrEnum):
     MANAGED = "managed"
     INSTALL_CHECK = "install_check"
     UNINSTALL_CHECK = "uninstall_check"
+    PBM_INSTALL_CHECK = "pbm.install_check"
+    PBM_UNINSTALL_CHECK = "pbm.uninstall_check"
 
     @classmethod
     def observation_profiles(cls) -> frozenset[ScanProfile]:

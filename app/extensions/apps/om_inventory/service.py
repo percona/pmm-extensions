@@ -130,17 +130,24 @@ AUTO_SCAN_OFF_DETAIL = "Automatic scans are off"
 SCAN_SYSTEMD_UNITS: tuple[str, ...] = ("mongod", "pbm-agent")
 """The systemd units a scan reads with ``systemctl show`` on each member's host."""
 
+PBM_CHECK_PROFILES: frozenset[ScanProfile] = frozenset(
+    {ScanProfile.PBM_INSTALL_CHECK, ScanProfile.PBM_UNINSTALL_CHECK}
+)
+"""The readiness checks of PBM's install and removal, which read only host-level facts:
+the agent's elevation and the ``pbm.host.*`` facts."""
+
 CAPABILITY_SCAN_PROFILES: frozenset[ScanProfile] = frozenset(
     {
         ScanProfile.IMPORT_CHECK,
         ScanProfile.INSTALL_CHECK,
         ScanProfile.MANAGED,
         ScanProfile.UNINSTALL_CHECK,
+        *PBM_CHECK_PROFILES,
     }
 )
-"""The scan profiles that run the agent capability probe: the import and install gates
-read it, the managed sweep surfaces it in the nodes view, and uninstall readiness gates
-on it."""
+"""The scan profiles that run the agent capability probe: the import, install and PBM
+gates read it, the managed sweep surfaces it in the nodes view, and uninstall readiness
+gates on it."""
 
 HEARTBEAT_INTERVAL = RUN_LEASE / 4
 """How often a sweep writes its run to show it is alive."""
@@ -1668,10 +1675,11 @@ def _install_readiness_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
 def _agent_facts(host_record: Mapping[str, Any]) -> dict[str, Any]:
     """Project the agent's elevation and username from the host's capability report.
 
-    The capability probe is host-wide, so the import, managed and uninstall scans all
-    read the agent's elevation (and its username, when the probe reported a valid one)
-    from the host record. A host whose probe did not run carries no report, and the
-    agent facts are omitted so elevation reads as unmeasured rather than as a value.
+    The capability probe is host-wide, so every profile in
+    :data:`CAPABILITY_SCAN_PROFILES` reads the agent's elevation (and its username, when
+    the probe reported a valid one) from the host record. A host whose probe did not run
+    carries no report, and the agent facts are omitted so elevation reads as unmeasured
+    rather than as a value.
 
     :param host_record: The host's own probe record, carrying the capability report.
     :return: ``{"agent": {...}}`` with the elevation and any username, or ``{}`` when no
@@ -1866,12 +1874,13 @@ async def _ingest_subjects(
     whose service returned no usable record is also left unstored: the store keeps the
     newer of two results, so writing a host-only document for a member whose service
     facts did not come back would replace a prior complete observation with a degraded
-    one. An ``uninstall_check`` scan stores regardless of the member's database answer,
-    since its removal-readiness facts are host-level and need no database login, and its
-    observations land under their own profile where they never degrade a managed one. A
-    subject with no service id is host-only by design, and its host record is its
-    answer. The counts reflect what answered rather than which write won a race, so a
-    complete answer the store superseded with a newer one still counts.
+    one. An ``uninstall_check`` scan and a PBM check (:data:`PBM_CHECK_PROFILES`) store
+    regardless of the member's database answer, since their facts are host-level and
+    need no database login, and their observations land under their own profile where
+    they never degrade a managed one. A subject with no service id is host-only by
+    design, and its host record is its answer. The counts reflect what answered rather
+    than which write won a race, so a complete answer the store superseded with a newer
+    one still counts.
 
     :param session: The session to record through; committed here.
     :param subjects: The members the scan collected on.
@@ -1912,6 +1921,8 @@ async def _ingest_subjects(
                 probe_facts = _uninstall_check_facts(record, host_record)
             elif profile is ScanProfile.IMPORT_CHECK:
                 probe_facts = _import_check_facts(record, host_record)
+            elif profile in PBM_CHECK_PROFILES:
+                probe_facts = _probe_facts_from_record(_agent_facts(host_record))
             else:
                 if subject.service_id is not None and not _answered(record):
                     logger.info(
@@ -1948,9 +1959,8 @@ async def run_scan(run_id: UUID) -> UUID:
     The run row and its subjects are created by ``POST /scans`` before the work
     starts, so this renews the lease, reads the subjects back off the row, dispatches
     the probe to each subject's host under :data:`SCAN_SYSTEMD_UNITS` to capture its
-    systemd and PBM output, folds in the subject's probe facts (the host's readiness
-    facts under the ``install_check`` profile, otherwise the service's replica-set,
-    version and process facts), and stores one observation per subject through
+    systemd and PBM output, folds in the probe facts the run's profile selects
+    (:func:`_ingest_subjects`), and stores one observation per subject through
     :func:`~app.extensions.apps.om_inventory.observations.ingest_collected`. A scan
     handed no subjects terminates at once as ``FAILED``, having scanned nothing.
 

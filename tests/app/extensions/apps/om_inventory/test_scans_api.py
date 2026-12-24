@@ -115,6 +115,34 @@ class TestRequestScan:
         delay.assert_called_once_with(str(run.id))
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "profile", [ScanProfile.PBM_INSTALL_CHECK, ScanProfile.PBM_UNINSTALL_CHECK]
+    )
+    async def test_queues_a_pbm_check_by_its_dotted_name(
+        self, api: AsyncClient, session: AsyncSession, profile: ScanProfile
+    ) -> None:
+        """Record a PBM check under the profile pmm-managed names ``<kind>_check``.
+
+        :param api: The authenticated client.
+        :param session: The database session the route shares.
+        :param profile: The PBM check requested.
+        """
+        with patch.object(celery_module.run_om_scan, "delay") as delay:
+            response = await api.post(
+                f"{BASE}/scans",
+                json={
+                    "profile": profile.value,
+                    "cluster_id": "cl-1",
+                    "idempotency_key": f"cl-1:{profile.value}:1",
+                },
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        (run,) = await ProbeRunManager.list(session)
+        assert run.profile is profile
+        delay.assert_called_once_with(str(run.id))
+
+    @pytest.mark.asyncio
     async def test_persists_the_subjects_with_the_run(
         self, api: AsyncClient, session: AsyncSession
     ) -> None:
@@ -312,6 +340,30 @@ class TestReadObservation:
         payload = response.json()
         assert payload["facts"] == {"unit.mongod.service.active_state": "active"}
         assert payload["collected_at"].startswith(stored.collected_at.isoformat()[:19])
+
+    @pytest.mark.asyncio
+    async def test_a_pbm_check_is_read_by_its_dotted_name(
+        self, api: AsyncClient, session: AsyncSession
+    ) -> None:
+        """Return a PBM check's facts when the query names its dotted profile.
+
+        :param api: The authenticated client.
+        :param session: The database session the route shares.
+        """
+        await _seed_observation(
+            session,
+            subject_key="m-1",
+            profile=ScanProfile.PBM_INSTALL_CHECK,
+            facts={"pbm.host.installed": True},
+        )
+
+        response = await api.get(
+            f"{BASE}/observations/m-1",
+            params={"subject_kind": "member", "profile": "pbm.install_check"},
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["facts"] == {"pbm.host.installed": True}
 
     @pytest.mark.asyncio
     async def test_an_unreported_subject_is_404(self, api: AsyncClient) -> None:

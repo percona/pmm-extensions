@@ -1,0 +1,64 @@
+{
+  "description": "Runs the Percona Backup for MongoDB host steps PMM dispatches to a managed replica set's members, and reports each step's typed outcome.",
+  "detail_view": {
+    "sections": []
+  },
+  "display_name": "Operations backup",
+  "forms": [],
+  "item_display_name": "backup host step",
+  "item_display_name_plural": "backup host steps",
+  "list_view": {
+    "columns": [
+      {
+        "key": "run_id",
+        "label": "Run",
+        "sortable": false
+      }
+    ],
+    "default_sort": "run_id",
+    "overview_hidden_fields": []
+  },
+  "name": "om_backup",
+  "task_statuses": [
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "failed"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "pending"
+    },
+    {
+      "output_available": false,
+      "terminal": false,
+      "value": "running"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "success"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stopped"
+    },
+    {
+      "output_available": false,
+      "terminal": true,
+      "value": "lost"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "stale"
+    },
+    {
+      "output_available": true,
+      "terminal": true,
+      "value": "unlaunchable"
+    }
+  ]
+}

@@ -15,23 +15,26 @@
 
 """Register Operations DB-ops as a ``BaseApp``.
 
-Owns one credentialed MongoDB admin step: creating the automation user on an
-already-running replica set, run against the primary PMM resolves. Deliberately
-small and disposable -- it exists while the step is delivered as a script carrying
-the operator's credential, and is retired when the step moves to a credentialed
+Owns the credentialed MongoDB user steps on an already-running replica set, each
+run against the primary PMM resolves: creating and dropping the automation user,
+and, as that user, creating and dropping a service user and its custom roles.
+Deliberately small and disposable -- it exists while the steps are delivered as
+scripts carrying a credential, and is retired when they move to a credentialed
 pmm-agent action.
 
 ``sidebar=False`` and ``custom_ui=False``: there is nothing to navigate to. The
 consumer is PMM's ``om`` service, driving this app's API, the same shape
 ``om_bootstrap`` and ``om_inventory`` use. ``artifact_base_dirs`` points Nomad's
 artifact download at :func:`~app.extensions.apps.om_dbops.dispatch.step_scripts_dir`,
-where each run's generated script is served from.
+where each run's generated script is served from, and ``periodic_task_schedules``
+sweeps the service-user scripts there whose download URL has expired.
 """
 
-from app.extensions.apps.framework.base import BaseApp
+from app.extensions.apps.framework.base import AppPeriodicTask, BaseApp
 from app.extensions.apps.om_dbops.api_routes import router as api_router
 from app.extensions.apps.om_dbops.dispatch import ARTIFACT_TYPE, step_scripts_dir
 from app.extensions.apps.om_dbops.schema import om_dbops_schema
+from app.extensions.apps.shared.om.exec_artifact import sweep_schedule
 
 app = BaseApp(
     name="om_dbops",
@@ -43,4 +46,11 @@ app = BaseApp(
     schema=om_dbops_schema,
     custom_ui=False,
     artifact_base_dirs={ARTIFACT_TYPE: step_scripts_dir},
+    periodic_task_schedules=[
+        AppPeriodicTask(
+            name="extensions__sweep_om_dbops_scripts",
+            task="sweep_om_dbops_scripts",
+            schedule=sweep_schedule,
+        ),
+    ],
 )
