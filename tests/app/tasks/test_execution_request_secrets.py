@@ -32,6 +32,7 @@ from app.tasks.execution_request_secrets import (
     ARGS_LEAF,
     CONFIG_LEAF,
     decrypt_request_leaves,
+    DOWNLOAD_REFERENCE_META_KEYS,
     encrypt_request_leaves,
     ENCRYPTED_LEAVES,
     ENCRYPTED_META_KEYS,
@@ -462,6 +463,8 @@ class TestPublishMaskedArgs:
 class TestWithholdDownloadReference:
     """Cover the response-side removal of a run's script download reference."""
 
+    _DIGEST = "0" * 32
+
     @staticmethod
     def _document() -> dict[str, Any]:
         """Return a request document carrying a script download reference.
@@ -474,7 +477,7 @@ class TestWithholdDownloadReference:
                 "snippet_source": (
                     "https://pmm/extensions/artifacts/download/eyJ0eXBlIjoic3RlcCJ9.aB3x.c2ln"
                 ),
-                "md5_checksum": "0" * 32,
+                "md5_checksum": TestWithholdDownloadReference._DIGEST,
                 "_snippet_filename": "step.sh",
             }
         )
@@ -578,25 +581,65 @@ class TestWithholdDownloadReference:
         [
             (None, ()),
             ({"snippet_source": "", "md5_checksum": None}, ()),
-            ({"snippet_source": "https://u", "md5_checksum": "d"}, ("https://u", "d")),
             (
-                {"snippet_source": "https://u/download/t.k", "md5_checksum": "d"},
-                ("https://u/download/t.k", "d", "t.k"),
+                {"snippet_source": "https://u", "md5_checksum": _DIGEST},
+                ("https://u", _DIGEST),
             ),
             (
-                {"snippet_source": "https://[u/download/t.k", "md5_checksum": "d"},
-                ("https://[u/download/t.k", "d"),
+                {
+                    "snippet_source": "https://u/artifacts/download/t.k",
+                    "md5_checksum": _DIGEST,
+                },
+                ("https://u/artifacts/download/t.k", _DIGEST, "t.k"),
             ),
+            ({"snippet_source": "https://u/step.sh"}, ("https://u/step.sh",)),
+            ({"snippet_source": "https://[u/artifacts/download/t.k"}, ()),
+            ({"snippet_source": "u/artifacts/download/t.k"}, ()),
+            ({"md5_checksum": "d"}, ()),
         ],
-        ids=["none", "empty-values", "no-path", "with-token", "unparseable-url"],
+        ids=[
+            "none",
+            "empty-values",
+            "no-path",
+            "with-token",
+            "other-url",
+            "unparseable-url",
+            "relative-url",
+            "malformed-checksum",
+        ],
     )
-    def test_quotes_only_usable_reference_values(self, meta, expected):
-        """Assert the non-empty values and the URL's token are searched for elsewhere.
+    def test_quotes_only_values_in_a_reference_form(self, meta, expected):
+        """Assert only values in the form a download reference takes are searched for.
 
         :param meta: The request's ``meta``.
         :param expected: The values the reference contributes.
         """
         assert withheld_download_values(meta) == expected
+
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            {"snippet_source": "https://example/step.sh"},
+            {"md5_checksum": "e"},
+            {"snippet_source": "e"},
+        ],
+        ids=["other-url", "malformed-checksum", "relative-url"],
+    )
+    def test_a_value_of_another_form_is_dropped_and_rewrites_no_text(self, reference):
+        """Assert such a value leaves ``meta`` but stays quoted where it occurs.
+
+        :param reference: The download reference values the run recorded.
+        """
+        document = request_document()
+        document["meta"].update({"_snippet_filename": "step.sh", **reference})
+        document["tracking"] = {"note": "fetched step.sh on node-1"}
+
+        published = withhold_download_reference(document)
+
+        assert not published["meta"].keys() & set(DOWNLOAD_REFERENCE_META_KEYS)
+        assert published["meta"]["_snippet_filename"] == "step.sh"
+        assert published["target"] == "node-1"
+        assert published["tracking"] == document["tracking"]
 
     def test_leaves_values_other_than_strings_alone(self):
         """Assert numbers, booleans and ``None`` survive the replacement."""

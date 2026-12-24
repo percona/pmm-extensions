@@ -228,8 +228,9 @@ class TaskHistoryResponse(TaskHistoryBase, BaseSQLModel):
     def _withhold_download_reference(self) -> Self:
         """Drop the script's download URL and checksum from the published request.
 
-        Every quote of either value, or of the URL's token, elsewhere in the
-        request is replaced too. A replacement rather than an in-place edit, for
+        Every quote elsewhere in the request of a value
+        :func:`~app.tasks.execution_request_secrets.withheld_download_values`
+        returns is replaced too. A replacement rather than an in-place edit, for
         the reason given in :meth:`_redact_unreadable_request_leaves`.
 
         :return: This response, carrying none of

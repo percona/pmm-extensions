@@ -60,6 +60,7 @@ __all__ = [
     "ENCRYPTED_LEAVES",
     "ENCRYPTED_META_KEYS",
     "MASKED_ARGS_META_KEY",
+    "MD5_CHECKSUM_META_KEY",
     "PAYLOAD_LEAF",
     "REDACTED_LEAF",
     "SNIPPET_SOURCE_META_KEY",
@@ -79,6 +80,7 @@ __all__ = [
 
 import json
 import logging
+import re
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import PurePosixPath
 from types import MappingProxyType
@@ -147,11 +149,21 @@ WITHHELD_ARGS_PLACEHOLDER: Final = WITHHELD_PLACEHOLDER
 #: The ``meta`` key holding the signed URL an executor downloads a run's script from.
 SNIPPET_SOURCE_META_KEY: Final = "snippet_source"
 
+#: The ``meta`` key holding the MD5 hex digest of a run's script.
+MD5_CHECKSUM_META_KEY: Final = "md5_checksum"
+
 #: ``meta`` keys a response never publishes: the signed URL an executor downloads
 #: a run's script from, and that script's MD5. The URL is the only credential
 #: its download asks for while it is valid, and the MD5 pins the script's whole
 #: content.
-DOWNLOAD_REFERENCE_META_KEYS: Final = (SNIPPET_SOURCE_META_KEY, "md5_checksum")
+DOWNLOAD_REFERENCE_META_KEYS: Final = (SNIPPET_SOURCE_META_KEY, MD5_CHECKSUM_META_KEY)
+
+#: The path segments ahead of the signed token in the artifact download URL
+#: ``build_artifact_download_url`` returns.
+_ARTIFACT_DOWNLOAD_PARENT: Final = ("artifacts", "download")
+
+#: An MD5 hex digest, the form a script checksum takes in ``meta``.
+_MD5_HEX_DIGEST: Final = re.compile(r"[0-9a-fA-F]{32}")
 
 #: What a log line shows in place of a protected leaf's value.
 REDACTED_LEAF: Final = "<redacted>"
@@ -316,28 +328,28 @@ def publish_masked_args(document: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def withheld_download_values(meta: Mapping[str, Any] | None) -> tuple[str, ...]:
-    """Return the script download reference values a run's ``meta`` holds.
+    """Return the script download reference values to replace in a run's text.
 
-    The last path segment of the URL under :data:`SNIPPET_SOURCE_META_KEY` is
-    returned too: in a signed download URL it is the token, so a quote of the
-    URL in another form, such as under another host after a redirect, still
-    withholds it.
+    Only a value in the form a download reference takes is returned, so a value
+    of another form, such as a one-letter checksum, never rewrites text that
+    merely contains it: the URL under :data:`SNIPPET_SOURCE_META_KEY` when it is
+    absolute, the checksum under :data:`MD5_CHECKSUM_META_KEY` when it is an MD5
+    hex digest, and the signed token ending an artifact download URL. The token
+    is returned on its own so a quote of the URL in another form, such as under
+    another host after a redirect, still withholds it.
 
     :param meta: The run's execution-request ``meta``, or ``None`` when it has none.
-    :return: Each non-empty string held under :data:`DOWNLOAD_REFERENCE_META_KEYS`,
-        in that order, then the URL's last path segment when it parses and has one.
+    :return: The URL, the checksum and the token, in that order, each only when
+        present in that form.
     """
     if not isinstance(meta, Mapping):
         return ()
-    values = [
-        value
-        for key in DOWNLOAD_REFERENCE_META_KEYS
-        if isinstance(value := meta.get(key), str) and value
-    ]
     source = meta.get(SNIPPET_SOURCE_META_KEY)
-    if isinstance(source, str) and (token := _url_token(source)):
-        values.append(token)
-    return tuple(values)
+    url, token = _download_url_parts(source) if isinstance(source, str) else ("", "")
+    checksum = meta.get(MD5_CHECKSUM_META_KEY)
+    if not (isinstance(checksum, str) and _MD5_HEX_DIGEST.fullmatch(checksum)):
+        checksum = ""
+    return tuple(value for value in (url, checksum, token) if value)
 
 
 def withhold_quoted_values(value: Any, withheld: Sequence[str]) -> Any:
@@ -371,17 +383,15 @@ def withhold_quoted_values(value: Any, withheld: Sequence[str]) -> Any:
 def withhold_download_reference(document: Mapping[str, Any]) -> dict[str, Any]:
     """Return ``document`` without the ``meta`` keys a response never publishes.
 
-    Each of their values, and the download URL's token, is also replaced with
-    :data:`WITHHELD_PLACEHOLDER` wherever else the document quotes it, such as in
-    the executor events under ``tracking`` (:func:`withheld_download_values`).
-    Applying this to its own output changes nothing, which the PMM Extensions
-    gateway relies on when it re-validates a response the Tasks service already
-    published.
+    Each value :func:`withheld_download_values` returns for them is also
+    replaced with :data:`WITHHELD_PLACEHOLDER` wherever else the document quotes
+    it, such as in the executor events under ``tracking``. Applying this to its
+    own output changes nothing, which the PMM Extensions gateway relies on when
+    it re-validates a response the Tasks service already published.
 
     :param document: The dumped execution request about to be serialised.
     :return: A copy of ``document`` whose ``meta`` carries none of
-        :data:`DOWNLOAD_REFERENCE_META_KEYS` and which quotes none of their values
-        or the URL's token.
+        :data:`DOWNLOAD_REFERENCE_META_KEYS` and which quotes none of those values.
     """
     withheld = withheld_download_values(document.get("meta"))
     result = {
@@ -411,16 +421,22 @@ def redact_request_leaves_for_log(document: Mapping[str, Any]) -> dict[str, Any]
     return result
 
 
-def _url_token(url: str) -> str:
-    """Return the last path segment of ``url``, or ``""`` when ``url`` does not parse.
+def _download_url_parts(url: str) -> tuple[str, str]:
+    """Return ``url`` and its signed token, each ``""`` where ``url`` lacks that form.
 
-    :param url: The script download URL.
-    :return: The segment, empty when the URL has none.
+    :param url: The value under :data:`SNIPPET_SOURCE_META_KEY`.
+    :return: ``url`` when it is an absolute URL, and its last path segment when it
+        is an artifact download URL.
     """
     try:
-        return PurePosixPath(urlsplit(url).path).name
+        parts = urlsplit(url)
     except ValueError:
-        return ""
+        return "", ""
+    if not (parts.scheme and parts.netloc):
+        return "", ""
+    path = PurePosixPath(parts.path)
+    is_download = path.parent.parts[-2:] == _ARTIFACT_DOWNLOAD_PARENT
+    return url, path.name if is_download else ""
 
 
 def _copy_with_leaf_sites(
