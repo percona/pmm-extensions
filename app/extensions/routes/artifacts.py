@@ -26,7 +26,7 @@ import aiofiles.os
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 from itsdangerous import BadSignature, SignatureExpired
-from starlette.background import BackgroundTask
+from starlette.types import Receive, Scope, Send
 
 from app.core.exceptions import HTTPBadRequestException, HTTPNotFoundException
 from app.core.security import crypto_timestamp_serializer
@@ -144,6 +144,27 @@ async def _claim_single_use_artifact(resolved: Path, md5_digest: str | None) -> 
     return claimed
 
 
+class _SingleUseFileResponse(FileResponse):
+    """Send a claimed single-use file, then delete it whatever the response is.
+
+    ``FileResponse`` skips its ``background`` task when it refuses a ``Range``
+    with 400 or 416, or when sending raises, so the deletion runs here instead.
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Send the file, then delete it.
+
+        :param scope: The ASGI connection scope.
+        :param receive: The ASGI receive callable.
+        :param send: The ASGI send callable.
+        """
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with suppress(FileNotFoundError):
+                await aiofiles.os.unlink(self.path)
+
+
 @router.get("/download/{token}")
 async def download_artifact(token: str) -> FileResponse:
     """Serve an artifact file identified by a signed, time-limited token.
@@ -190,8 +211,4 @@ async def download_artifact(token: str) -> FileResponse:
     if artifact_type not in _SINGLE_USE_TYPES:
         return FileResponse(resolved, filename=filename)
     claimed = await _claim_single_use_artifact(resolved, payload.get("md5"))
-    return FileResponse(
-        claimed,
-        filename=filename,
-        background=BackgroundTask(claimed.unlink, missing_ok=True),
-    )
+    return _SingleUseFileResponse(claimed, filename=filename)
