@@ -17,7 +17,9 @@
 
 from pathlib import Path
 
+import pytest
 from fastapi import APIRouter
+from pydantic import ValidationError
 from sqlalchemy_celery_beat.models import Period
 
 from app.core.celery.models import IntervalSchedule
@@ -104,6 +106,35 @@ class TestBaseAppArtifactBaseDirs:
             artifact_base_dirs={"dipper": lambda: Path("/tmp/payloads")},
         )
         assert app.artifact_base_dirs["dipper"]() == Path("/tmp/payloads")
+
+
+class TestBaseAppSingleUseArtifactTypes:
+    """Cover the ``single_use_artifact_types`` opt-in."""
+
+    def test_single_use_artifact_types_defaults_to_empty(self) -> None:
+        """Return an empty set when the field is unset."""
+        app = BaseApp(name="Inventory", uri_path="/inventory")
+        assert app.single_use_artifact_types == frozenset()
+
+    def test_accepts_a_declared_type(self) -> None:
+        """Carry a single-use type that ``artifact_base_dirs`` also declares."""
+        app = BaseApp(
+            name="Steps",
+            uri_path="/steps",
+            artifact_base_dirs={"step": lambda: Path("/tmp/steps")},
+            single_use_artifact_types=frozenset({"step"}),
+        )
+        assert app.single_use_artifact_types == {"step"}
+
+    def test_rejects_a_type_without_a_base_dir(self) -> None:
+        """Refuse a single-use type that ``artifact_base_dirs`` does not declare."""
+        with pytest.raises(ValidationError, match="undeclared"):
+            BaseApp(
+                name="Steps",
+                uri_path="/steps",
+                artifact_base_dirs={"step": lambda: Path("/tmp/steps")},
+                single_use_artifact_types=frozenset({"other"}),
+            )
 
 
 class TestBaseAppPeriodicTaskSchedules:

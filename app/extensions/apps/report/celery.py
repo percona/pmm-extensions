@@ -46,19 +46,17 @@ logger = logging.getLogger(__name__)
 
 
 def _fail_invalid_report_snapshot(self: CeleryTask, exc: ValidationError) -> NoReturn:
-    """Store structured validation failure metadata for report snapshot tasks.
+    """Store a report snapshot task's validation failures, without the failing values.
 
     :param self: Bound Celery task instance.
-    :type self: CeleryTask
     :param exc: Pydantic validation error.
-    :type exc: ValidationError
     :raises Ignore: Stops task execution after storing FAILURE metadata.
     """
     self.update_state(
         state=states.FAILURE,
         meta={
             "error": "Invalid report snapshot",
-            "errors": exc.errors(),
+            "errors": exc.errors(include_input=False),
         },
     )
     raise Ignore from exc

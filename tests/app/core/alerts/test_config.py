@@ -16,6 +16,7 @@
 """Define tests for the app.core.alerts.config module."""
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.alerts.config import (
     alert_service,
@@ -89,6 +90,24 @@ def test_set_alerts_providers_invalid_provider_configuration():
     """Ensure invalid provider configuration raises ValueError."""
     with pytest.raises(ValueError, match="Invalid configuration"):
         AlertSettings(PROVIDERS=[make_provider_entry("pagerduty")])
+
+
+def test_set_alerts_providers_invalid_configuration_withholds_the_values():
+    """Assert the message a settings-override 422 relays names no submitted value."""
+    canary = "canary-not-a-string"
+
+    with pytest.raises(ValidationError) as exc_info:
+        AlertSettings(
+            PROVIDERS=[
+                make_provider_entry(
+                    "pagerduty", routing_key="abc123", api_endpoint=[canary]
+                )
+            ]
+        )
+
+    messages = [error["msg"] for error in exc_info.value.errors(include_input=False)]
+    assert any("Invalid configuration" in message for message in messages)
+    assert not any(canary in message for message in messages)
 
 
 @pytest.mark.asyncio

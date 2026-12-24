@@ -307,6 +307,14 @@ export interface paths {
     /**
      * List Task History Events
      * @description Return structured execution events from executor tracking (oldest first).
+     *
+     *     An event's description never quotes the run's script download URL, the token
+     *     in it, or the script's checksum, which the history responses withhold too:
+     *     ``<withheld>`` stands in.
+     *
+     *     :param executor: Executor whose tracking the events are read from.
+     *     :param task_history: The task history whose events to return.
+     *     :return: The run's events, oldest first.
      */
     get: operations['tasks_list_task_history_events_history__task_history_id__events_get'];
     put?: never;
@@ -1673,6 +1681,11 @@ export interface components {
      *     arguments only when none of them is a credential, or ``<withheld>`` when the
      *     run recorded arguments and no such copy. Arguments this deployment could not
      *     read stay ``null``, and an empty value is published as it stands.
+     *     ``execution_request.meta.snippet_source`` and ``meta.md5_checksum``, the URL a
+     *     run's script is downloaded from and its checksum, are never published.
+     *     ``<withheld>`` stands in for either, and for the URL's last path segment, which
+     *     is its token, wherever else the request quotes them, such as in an executor's
+     *     events under ``tracking``.
      *
      *     :param execution_request: The request that triggered the task execution.
      *     :param status: The status of the task execution.

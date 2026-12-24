@@ -180,6 +180,26 @@ class TestReportSnapshotJobs:
         assert kwargs["meta"]["error"] == "Invalid report snapshot"
         assert isinstance(kwargs["meta"]["errors"], list)
 
+    @pytest.mark.parametrize(
+        "job",
+        [report_celery.render_report_pdf_job, report_celery.upload_report_snapshot_job],
+        ids=["render-pdf", "upload"],
+    )
+    def test_invalid_snapshot_failure_meta_leaves_out_the_snapshot(
+        self, mocker, job
+    ) -> None:
+        """Store each failure's location and message but none of the snapshot."""
+        update_state = mocker.patch.object(job, "update_state")
+        canary = "canary-snapshot-value"
+
+        with pytest.raises(Ignore):
+            job.run({"canary": canary})
+
+        errors = update_state.call_args.kwargs["meta"]["errors"]
+        assert errors, "the snapshot should have failed validation"
+        assert not any("input" in error for error in errors)
+        assert canary not in repr(errors)
+
 
 _GENERATION_READS = 2
 """How many PMM reads the ``generate_report`` stand-in makes."""

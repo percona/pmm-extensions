@@ -38,15 +38,18 @@ from starlette.testclient import TestClient
 from app.api.deps import (
     get_current_user,
     require_minimum_role_for_unsafe_methods,
+    SERVICE_PRINCIPAL,
     SERVICE_PRINCIPAL_ID,
 )
 from app.core.alerts.config import alert_settings, AlertSettings
+from app.core.auth.models import UserRole
 from app.core.celery.deps import get_session as get_celery_beat_session
 from app.core.db.utils import get_async_session_maker_from_engine
 from app.core.encryption import decrypt, is_encrypted
 from app.core.exceptions import HTTPBadRequestException, HTTPConflictException
 from app.core.pagination import DEFAULT_PAGINATION_LIMIT
 from app.core.pmm import _background_tasks
+from app.core.security import crypto_timestamp_serializer
 from app.core.settings_override.lifecycle import publish_snapshot
 from app.core.utils import utc_now
 from app.core.utils.date_time import make_datetime_utc
@@ -70,9 +73,11 @@ from app.tasks.execution.executors.nomad.steps import (
 )
 from app.tasks.execution.models import BaseExecutor, TerminalRunHook
 from app.tasks.execution_request_secrets import (
+    DOWNLOAD_REFERENCE_META_KEYS,
     MASKED_ARGS_META_KEY,
     PAYLOAD_LEAF,
     WITHHELD_ARGS_PLACEHOLDER,
+    WITHHELD_PLACEHOLDER,
 )
 from app.tasks.logs.log_writer import TaskHistoryLogWriter
 from app.tasks.main import tasks_app
@@ -97,7 +102,7 @@ from tests.app.core.settings_override.conftest import (
     ALERT_SETTINGS_TOKEN,
     insert_override_row,
 )
-from tests.app.factories import build_task_history, TaskFactory
+from tests.app.factories import build_task_history, CasdoorUserFactory, TaskFactory
 from tests.app.tasks.conftest import (
     HOOK_PATH_FIELDS,
     overwrite_execution_request,
@@ -3966,7 +3971,13 @@ class TestExecutionRequestEncryptionOverHTTP:
 
     @classmethod
     async def _seed(
-        cls, session, *, name: str, masked_args: str | None = None
+        cls,
+        session,
+        *,
+        name: str,
+        masked_args: str | None = None,
+        extra_meta: dict[str, str] | None = None,
+        tracking: dict[str, Any] | None = None,
     ) -> TaskHistory:
         """Persist a task and one history row carrying every protected leaf.
 
@@ -3974,6 +3985,8 @@ class TestExecutionRequestEncryptionOverHTTP:
         :param name: The parent task's name.
         :param masked_args: The masked copy to record beside the arguments, or
             ``None`` for a row recorded without one.
+        :param extra_meta: Further ``meta`` keys to record, or ``None`` for none.
+        :param tracking: The executor tracking to record, or ``None`` for the default.
         :return: The saved history row.
         """
         task = await TaskManager.create(
@@ -3993,8 +4006,10 @@ class TestExecutionRequestEncryptionOverHTTP:
                         "args": cls._ARGS,
                         "config": cls._CONFIG,
                         **masked,
+                        **(extra_meta or {}),
                     },
                     payload=cls._PAYLOAD,
+                    **({} if tracking is None else {"tracking": tracking}),
                 ),
                 executed_by="test-user",
             ),
@@ -4066,6 +4081,152 @@ class TestExecutionRequestEncryptionOverHTTP:
         assert body["execution_request"]["payload"] == self._PAYLOAD
         assert body["execution_request"]["meta"]["args"] == WITHHELD_ARGS_PLACEHOLDER
         assert body["execution_request"]["meta"]["config"] == self._CONFIG
+
+    _SOURCE = "https://pmm/extensions/artifacts/download/" + (
+        crypto_timestamp_serializer.dumps({"filename": "step.sh"}, salt="test")
+    )
+    _MD5 = "0123456789abcdef0123456789abcdef"
+    _SCRIPT = "step.sh"
+
+    @classmethod
+    async def _seed_download_reference(cls, session, *, name: str) -> TaskHistory:
+        """Persist a history row carrying a run's script download reference.
+
+        Its tracking holds a failed download event quoting the URL and checksum,
+        the way an executor reports a fetch that could not connect.
+
+        :param session: The session to persist through.
+        :param name: The parent task's name.
+        :return: The saved history row.
+        """
+        quoted = f'failed to download "{cls._SOURCE}?checksum=md5:{cls._MD5}"'
+        return await cls._seed(
+            session,
+            name=name,
+            extra_meta={
+                "snippet_source": cls._SOURCE,
+                "md5_checksum": cls._MD5,
+                "_snippet_filename": cls._SCRIPT,
+            },
+            tracking={
+                "task_states": {
+                    "run-script": {
+                        "Events": [
+                            {
+                                "Type": "Failed Artifact Download",
+                                "DisplayMessage": quoted,
+                            }
+                        ]
+                    }
+                }
+            },
+        )
+
+    def _assert_no_download_reference(self, body: Any) -> None:
+        """Assert a response body quotes neither the download token nor the checksum.
+
+        :param body: The decoded response body.
+        """
+        serialised = json_lib.dumps(body)
+        assert self._SOURCE.rsplit("/", 1)[-1] not in serialised
+        assert self._MD5 not in serialised
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "user",
+        [
+            CasdoorUserFactory.build(role=UserRole.VIEWER),
+            CasdoorUserFactory.build(role=UserRole.EDITOR),
+            CasdoorUserFactory.build(role=UserRole.ADMIN),
+            SERVICE_PRINCIPAL,
+        ],
+        ids=["viewer", "editor", "admin", "service-principal"],
+    )
+    @pytest.mark.parametrize(
+        ("name", "path"),
+        [
+            ("download-ref-list", "/history/"),
+            ("download-ref-by-name", "/download-ref-by-name/history/"),
+            ("download-ref-retrieve", None),
+        ],
+        ids=["list", "by-task-name", "retrieve"],
+    )
+    async def test_read_route_withholds_the_script_download_reference(
+        self, test_client, session, name, path, user
+    ):
+        """Assert no history read route publishes a run's download URL or checksum.
+
+        Whoever asks, the reference is missing from ``meta`` and every quote of
+        it under ``tracking`` reads ``<withheld>``.
+
+        :param name: The parent task's name.
+        :param path: The read route, or ``None`` for the retrieve-by-id route.
+        :param user: The authenticated caller.
+        """
+        history = await self._seed_download_reference(session, name=name)
+        tasks_app.dependency_overrides[get_current_user] = lambda: user
+
+        response = test_client.get(path or f"/history/{history.id}")
+
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        request = (body["items"][0] if path else body)["execution_request"]
+        assert request["meta"]["_snippet_filename"] == self._SCRIPT
+        assert not request["meta"].keys() & set(DOWNLOAD_REFERENCE_META_KEYS)
+        event = request["tracking"]["task_states"]["run-script"]["Events"][0]
+        assert event["DisplayMessage"] == (
+            f'failed to download "{WITHHELD_PLACEHOLDER}'
+            f'?checksum=md5:{WITHHELD_PLACEHOLDER}"'
+        )
+        self._assert_no_download_reference(body)
+
+    @pytest.mark.asyncio
+    async def test_a_run_is_still_found_by_its_script_filename(
+        self, test_client, session
+    ):
+        """Assert the lookup that adopts an earlier dispatch still finds its run.
+
+        The service principal filters a task's history by the script's filename
+        and reads the row's ``id``, which withholding the reference leaves alone.
+        """
+        history = await self._seed_download_reference(
+            session, name="download-ref-adopt"
+        )
+        tasks_app.dependency_overrides[get_current_user] = lambda: SERVICE_PRINCIPAL
+
+        response = test_client.get(
+            "/download-ref-adopt/history/",
+            params={"snippet_filename": self._SCRIPT},
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        body = response.json()
+        assert [item["id"] for item in body["items"]] == [history.id]
+        self._assert_no_download_reference(body)
+
+    @pytest.mark.asyncio
+    async def test_events_route_withholds_the_script_download_reference(
+        self, test_client, session, mock_executor
+    ):
+        """Assert an event description quoting the reference does not publish it."""
+        history = await self._seed_download_reference(
+            session, name="download-ref-events"
+        )
+        mock_executor.get_events.return_value = [
+            ExecutionEvent(
+                timestamp=utc_now(),
+                event_type="Failed Artifact Download",
+                description=f"fetch of {self._SOURCE}?checksum=md5:{self._MD5} failed",
+                step="run-script",
+            )
+        ]
+
+        response = test_client.get(f"/history/{history.id}/events")
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()[0]["description"] == (
+            f"fetch of {WITHHELD_PLACEHOLDER}?checksum=md5:{WITHHELD_PLACEHOLDER} failed"
+        )
 
     @pytest.mark.asyncio
     async def test_execute_route_stores_the_submitted_leaves_encrypted(

@@ -77,7 +77,7 @@ class AlertSettings(BaseYamlSettings):
                 ) from None
             except ValidationError as exc:
                 raise ValueError(
-                    f"Invalid configuration for {provider_name!r} provider: {exc.errors()}"
+                    f"Invalid configuration for {provider_name!r} provider: {exc.errors(include_input=False)}"
                 ) from None
         return providers
 

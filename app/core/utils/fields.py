@@ -89,6 +89,9 @@ def value_is_present(value: Any) -> bool:
 def get_enum_from_value_or_name_factory(enum_class: type[E]) -> Callable[[Any], E]:
     """Generate and return a function that returns the Enum from its value or name.
 
+    Its error names the Enum but not the rejected value, which a 422 response
+    would otherwise repeat back.
+
     :param enum_class: The Enum subclass to use.
     :type enum_class: type[E]
     :return: A function that returns the Enum value by name.
@@ -115,7 +118,7 @@ def get_enum_from_value_or_name_factory(enum_class: type[E]) -> Callable[[Any], 
         except ValueError:
             if not isinstance(value_or_name, str):
                 raise ValueError(
-                    f"Value not found and is not a valid name for {enum_class_name}: {value_or_name!r}"
+                    f"Value not found and is not a valid name for {enum_class_name}"
                 ) from None
             enum_dict = {
                 name.upper(): value for name, value in enum_class.__members__.items()
@@ -124,7 +127,7 @@ def get_enum_from_value_or_name_factory(enum_class: type[E]) -> Callable[[Any], 
                 return enum_dict[value_or_name.upper()]
             except KeyError:
                 raise ValueError(
-                    f"Value and name not found for {enum_class_name}: {value_or_name!r}"
+                    f"Value and name not found for {enum_class_name}"
                 ) from None
 
     get_enum_from_value_or_name.__doc__ = get_enum_from_value_or_name.__doc__.format(

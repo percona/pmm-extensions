@@ -237,8 +237,8 @@ To rerun one schema step in a running container, see [Rerun a schema step in a r
 | Port | Service | Reached by |
 |---|---|---|
 | 9000 | The `extensions` service | PMM's nginx, which forwards `/extensions/` to `pmm-extensions:9000`. `PMM_EXTENSIONS_ADDRESS` on PMM Server changes that address. |
-| 9001 | The `inventory` service | The other services, inside the container |
-| 9002 | The `tasks` service | The other services, inside the container |
+| 9001 | The `inventory` service, on `127.0.0.1` | The other services, inside the container |
+| 9002 | The `tasks` service, on `127.0.0.1` | The other services, inside the container |
 | 6379 | Valkey, on `127.0.0.1` | Celery, inside the container |
 
 The image publishes no port. A browser reaches PMM Extensions only through PMM.

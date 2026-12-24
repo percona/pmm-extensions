@@ -28,10 +28,12 @@ from aioresponses import aioresponses
 
 from app.core.encryption import decrypt, is_encrypted
 from app.core.requests.remote_api import RemoteAPI
+from app.core.security import crypto_timestamp_serializer
 from app.tasks.execution_request_secrets import (
     ARGS_LEAF,
     CONFIG_LEAF,
     decrypt_request_leaves,
+    DOWNLOAD_REFERENCE_META_KEYS,
     encrypt_request_leaves,
     ENCRYPTED_LEAVES,
     ENCRYPTED_META_KEYS,
@@ -44,6 +46,10 @@ from app.tasks.execution_request_secrets import (
     reencrypt_request_leaves,
     TASKS_CLIENT_LOG_POLICY,
     WITHHELD_ARGS_PLACEHOLDER,
+    withheld_download_values,
+    WITHHELD_PLACEHOLDER,
+    withhold_download_reference,
+    withhold_quoted_values,
 )
 from tests.app.encryption_fixtures import FERNET_SHAPED_PLAINTEXT, foreign_token
 from tests.app.tasks.conftest import (
@@ -453,6 +459,241 @@ class TestPublishMaskedArgs:
             once = publish_masked_args(document)
 
             assert publish_masked_args(once) == once
+
+
+class TestWithholdDownloadReference:
+    """Cover the response-side removal of a run's script download reference."""
+
+    _DIGEST = "0" * 32
+    _TOKEN = crypto_timestamp_serializer.dumps({"filename": "step.sh"}, salt="test")
+
+    @staticmethod
+    def _document() -> dict[str, Any]:
+        """Return a request document carrying a script download reference.
+
+        :return: The dumped execution request.
+        """
+        document = request_document()
+        document["meta"].update(
+            {
+                "snippet_source": (
+                    "https://pmm/extensions/artifacts/download/"
+                    f"{TestWithholdDownloadReference._TOKEN}"
+                ),
+                "md5_checksum": TestWithholdDownloadReference._DIGEST,
+                "_snippet_filename": "step.sh",
+            }
+        )
+        return document
+
+    def test_drops_the_download_reference_and_keeps_the_rest(self):
+        """Assert only the download URL and checksum leave the published ``meta``."""
+        document = self._document()
+
+        published = withhold_download_reference(document)
+
+        assert "snippet_source" not in published["meta"]
+        assert "md5_checksum" not in published["meta"]
+        assert published["meta"]["_snippet_filename"] == "step.sh"
+        assert published["meta"]["args"] == EXECUTION_REQUEST_ARGS
+        assert published["payload"] == EXECUTION_REQUEST_PAYLOAD
+
+    def test_does_not_mutate_the_caller_document(self):
+        """Assert the stored reference survives in the document the caller passed."""
+        document = self._document()
+
+        withhold_download_reference(document)
+
+        assert document == self._document()
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            {"task": "run-python", "target": "node-1", "meta": {"args": "x"}},
+            {"task": "run-python", "target": "node-1"},
+            {"task": "run-python", "target": "node-1", "meta": None},
+            {"task": "run-python", "target": "node-1", "meta": "not-a-mapping"},
+        ],
+        ids=["no-reference", "no-meta", "null-meta", "non-mapping-meta"],
+    )
+    def test_a_document_without_a_reference_is_returned_unchanged(self, document):
+        """Assert there is nothing to drop where no reference was recorded.
+
+        :param document: A dumped request holding no download reference.
+        """
+        assert withhold_download_reference(document) == document
+
+    def test_withholding_twice_changes_nothing_further(self):
+        """Assert a gateway re-publishing an already-published body is a no-op."""
+        once = withhold_download_reference(self._document())
+
+        assert withhold_download_reference(once) == once
+
+    def test_replaces_every_quote_of_the_reference_elsewhere(self):
+        """Assert an executor event quoting the URL and checksum publishes neither."""
+        document = self._document()
+        source = document["meta"]["snippet_source"]
+        digest = document["meta"]["md5_checksum"]
+        document["tracking"] = {
+            "task_states": {
+                "run-script": {
+                    "Events": [
+                        {
+                            "DisplayMessage": (
+                                f'failed to download "{source}?checksum=md5:{digest}"'
+                            ),
+                            "ExitCode": 1,
+                        }
+                    ]
+                }
+            }
+        }
+
+        published = withhold_download_reference(document)
+
+        assert published["tracking"]["task_states"]["run-script"]["Events"] == [
+            {
+                "DisplayMessage": (
+                    f'failed to download "{WITHHELD_PLACEHOLDER}'
+                    f'?checksum=md5:{WITHHELD_PLACEHOLDER}"'
+                ),
+                "ExitCode": 1,
+            }
+        ]
+        assert source not in json.dumps(published)
+        assert digest not in json.dumps(published)
+
+    def test_replaces_the_token_in_a_url_quoted_in_another_form(self):
+        """Assert the token is withheld from a URL quoted under another host."""
+        document = self._document()
+        source = document["meta"]["snippet_source"]
+        token = source.rsplit("/", 1)[-1]
+        redirected = source.replace("https://pmm/", "https://pmm.example:8443/")
+        document["tracking"] = {"error": f'Get "{redirected}": connection refused'}
+
+        published = withhold_download_reference(document)
+
+        assert published["tracking"]["error"] == (
+            'Get "https://pmm.example:8443/extensions/artifacts/download/'
+            f'{WITHHELD_PLACEHOLDER}": connection refused'
+        )
+        assert token not in json.dumps(published)
+
+    @pytest.mark.parametrize(
+        ("meta", "expected"),
+        [
+            (None, ()),
+            ({"snippet_source": "", "md5_checksum": None}, ()),
+            (
+                {"snippet_source": "https://u", "md5_checksum": _DIGEST},
+                ("https://u", _DIGEST),
+            ),
+            (
+                {
+                    "snippet_source": f"https://u/artifacts/download/{_TOKEN}",
+                    "md5_checksum": _DIGEST,
+                },
+                (f"https://u/artifacts/download/{_TOKEN}", _DIGEST, _TOKEN),
+            ),
+            ({"snippet_source": "https://u/step.sh"}, ("https://u/step.sh",)),
+            (
+                {"snippet_source": "https://u/artifacts/download/e"},
+                ("https://u/artifacts/download/e",),
+            ),
+            (
+                {"snippet_source": "https://u/artifacts/download/t.k.signature"},
+                ("https://u/artifacts/download/t.k.signature",),
+            ),
+            ({"snippet_source": "https://[u/artifacts/download/t.k"}, ()),
+            ({"snippet_source": "u/artifacts/download/t.k"}, ()),
+            ({"md5_checksum": "d"}, ()),
+        ],
+        ids=[
+            "none",
+            "empty-values",
+            "no-path",
+            "with-token",
+            "other-url",
+            "short-download-segment",
+            "short-signature",
+            "unparseable-url",
+            "relative-url",
+            "malformed-checksum",
+        ],
+    )
+    def test_quotes_only_values_in_a_reference_form(self, meta, expected):
+        """Assert only values in the form a download reference takes are searched for.
+
+        :param meta: The request's ``meta``.
+        :param expected: The values the reference contributes.
+        """
+        assert withheld_download_values(meta) == expected
+
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            {"snippet_source": "https://example/step.sh"},
+            {"md5_checksum": "e"},
+            {"snippet_source": "e"},
+            {"snippet_source": "https://example/artifacts/download/e"},
+        ],
+        ids=["other-url", "malformed-checksum", "relative-url", "short-token"],
+    )
+    def test_a_value_of_another_form_is_dropped_and_rewrites_no_text(self, reference):
+        """Assert such a value leaves ``meta`` but stays quoted where it occurs.
+
+        :param reference: The download reference values the run recorded.
+        """
+        document = request_document()
+        document["meta"].update({"_snippet_filename": "step.sh", **reference})
+        document["tracking"] = {"note": "fetched step.sh on node-1"}
+
+        published = withhold_download_reference(document)
+
+        assert not published["meta"].keys() & set(DOWNLOAD_REFERENCE_META_KEYS)
+        assert published["meta"]["_snippet_filename"] == "step.sh"
+        assert published["target"] == "node-1"
+        assert published["tracking"] == document["tracking"]
+
+    def test_takes_a_compressed_token_as_the_token(self):
+        """Assert a token whose payload the serializer compressed is still withheld."""
+        token = crypto_timestamp_serializer.dumps({"filename": "a" * 200}, salt="test")
+        source = f"https://u/artifacts/download/{token}"
+
+        assert token.startswith("."), "the payload should have been compressed"
+        assert withheld_download_values({"snippet_source": source}) == (source, token)
+
+    def test_replaces_a_quote_in_a_mapping_key(self):
+        """Assert a reference used as a key in nested ``meta`` is withheld too."""
+        document = self._document()
+        source = document["meta"]["snippet_source"]
+        document["meta"]["downloads"] = {source: "failed", "other": "ok"}
+
+        published = withhold_download_reference(document)
+
+        assert published["meta"]["downloads"] == {
+            WITHHELD_PLACEHOLDER: "failed",
+            "other": "ok",
+        }
+        assert source not in json.dumps(published)
+
+    def test_keys_that_read_the_same_once_rewritten_keep_the_later_value(self):
+        """Assert a rewritten key colliding with another keeps the later value."""
+        value = {"x-secret": 1, f"x-{WITHHELD_PLACEHOLDER}": 2, 3: "secret"}
+
+        assert withhold_quoted_values(value, ("secret",)) == {
+            f"x-{WITHHELD_PLACEHOLDER}": 2,
+            3: WITHHELD_PLACEHOLDER,
+        }
+
+    def test_leaves_values_other_than_strings_alone(self):
+        """Assert numbers, booleans and ``None`` survive the replacement."""
+        value = {"a": [1, True, None, "x-secret-y"], "b": 2.5}
+
+        assert withhold_quoted_values(value, ("secret",)) == {
+            "a": [1, True, None, f"x-{WITHHELD_PLACEHOLDER}-y"],
+            "b": 2.5,
+        }
 
 
 class TestRedactRequestLeavesForLog:
