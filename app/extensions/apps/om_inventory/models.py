@@ -201,8 +201,8 @@ class ScanProfile(StrEnum):
     profiles never overwrite each other. ``MONITORED`` is the estate sweep, which
     writes :class:`OmHost`/:class:`OmService` and never an observation; every other
     profile writes :class:`OmObservation`. A profile pmm-managed requests for an
-    operation kind's readiness check is named ``<kind>_check``, so the PBM checks
-    carry the kind's dot.
+    operation kind's readiness check is named ``<kind>_check``, so the PBM and backup
+    checks carry the kind's dot.
     """
 
     MONITORED = "monitored"
@@ -213,6 +213,8 @@ class ScanProfile(StrEnum):
     PBM_INSTALL_CHECK = "pbm.install_check"
     PBM_UNINSTALL_CHECK = "pbm.uninstall_check"
     PBM_CONFIGURE_CHECK = "pbm.configure_check"
+    BACKUP_RUN_CHECK = "backup.run_check"
+    BACKUP_DELETE_CHECK = "backup.delete_check"
 
     @classmethod
     def observation_profiles(cls) -> frozenset[ScanProfile]:

@@ -34,12 +34,13 @@ storage location name internal infrastructure -- while the rest stay public; no
 credential ever reaches this layer.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from app.extensions.apps.shared.om.classification import FactClass
 from app.extensions.apps.shared.om.pbm import (
     parse_status,
+    PbmBackup,
     PbmError,
     PbmErrorKind,
     read_pbm_json,
@@ -47,6 +48,7 @@ from app.extensions.apps.shared.om.pbm import (
 )
 
 __all__ = [
+    "PBM_SNAPSHOTS_CAP",
     "SYSTEMD_PROPERTIES",
     "classify_cluster_read",
     "collect_scan_facts",
@@ -55,6 +57,9 @@ __all__ = [
     "pbm_host_facts",
     "systemd_unit_facts",
 ]
+
+#: How many of a cluster's newest backups its observation lists.
+PBM_SNAPSHOTS_CAP = 1000
 
 #: The ``systemctl show`` properties a scan reads for a unit, in one query.
 SYSTEMD_PROPERTIES = ("ActiveState", "SubState", "UnitFileState", "LoadState")
@@ -164,14 +169,14 @@ def classify_cluster_read(pbm_cluster: Mapping[str, Any]) -> tuple[str, str | No
     return CLUSTER_READ, None
 
 
-def _merged_status(pbm_cluster: Mapping[str, Any]) -> Any:
-    """Return one :class:`PbmStatus` parsed from every section that read cleanly.
+def _merged_status(pbm_cluster: Mapping[str, Any]) -> dict[str, Any]:
+    """Return one ``pbm status`` document of every section that read cleanly.
 
     The sections are read one per call, so their documents are merged into one before
     parsing; a section that failed contributes nothing.
 
     :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
-    :return: The parsed status over the merged sections.
+    :return: The merged document.
     """
     merged: dict[str, Any] = {}
     for section in (pbm_cluster.get("sections") or {}).values():
@@ -180,7 +185,7 @@ def _merged_status(pbm_cluster: Mapping[str, Any]) -> Any:
         )
         if isinstance(document, dict):
             merged.update(document)
-    return parse_status(merged)
+    return merged
 
 
 def _storage_location(config: Mapping[str, Any] | None, fallback: str | None) -> Any:
@@ -227,6 +232,29 @@ def _agent_fact(agent: Any) -> dict[str, Any]:
     }
 
 
+def _snapshot_facts(snapshots: Iterable[PbmBackup]) -> list[dict[str, Any]]:
+    """Return the newest backups' facts for the cluster observation.
+
+    :param snapshots: Every backup PBM lists.
+    :return: At most :data:`PBM_SNAPSHOTS_CAP` backups, the newest first by the time PBM
+        names each by.
+    """
+    newest = sorted(snapshots, key=lambda snapshot: snapshot.name, reverse=True)
+    return [
+        {
+            "name": snapshot.name,
+            "type": snapshot.backup_type,
+            "status": snapshot.status,
+            "size": snapshot.size,
+            "restore_to": snapshot.restore_to,
+            "pbm_version": snapshot.pbm_version,
+            "selective": snapshot.selective,
+            "error_code": snapshot.error_code,
+        }
+        for snapshot in newest[:PBM_SNAPSHOTS_CAP]
+    ]
+
+
 def pbm_cluster_facts(
     pbm_cluster: Mapping[str, Any],
     *,
@@ -240,9 +268,15 @@ def pbm_cluster_facts(
     reduced config and ``storage_not_initialized``, whether PBM's newest resync failed to
     write its init file to the storage, which no agent reports as an error. That flag is
     ``None`` when the resync log was not read, never ``False``, so an unread log does not
-    pass for an initialized storage. The storage location and the reduced config name
-    internal infrastructure and are admin-only; every other fact is public, and no
-    credential reaches this layer.
+    pass for an initialized storage. ``snapshots`` holds the newest
+    :data:`PBM_SNAPSHOTS_CAP` backups PBM lists, failed and running ones included, and is
+    ``None`` when the backups were not read, never empty, so an unread list does not pass
+    for a cluster without backups. A backup's ``error_code`` tells apart why PBM lists it
+    as ``error``: only a ``failed`` one failed, and PBM before 2.16.0 also lists a finished
+    backup so whose size it cannot read. ``backups_truncated`` says that there are more than
+    ``snapshots`` holds, or that the reader cut PBM's output. The storage location and the
+    reduced config name internal infrastructure and are admin-only; every other fact is
+    public, and no credential reaches this layer.
 
     :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
     :param attempted_at: When the read was attempted, recorded on every attempt.
@@ -259,11 +293,16 @@ def pbm_cluster_facts(
     if state != CLUSTER_READ:
         return facts, dict.fromkeys(facts, FactClass.PUBLIC)
 
-    status = _merged_status(pbm_cluster)
+    document = _merged_status(pbm_cluster)
+    status = parse_status(document)
     config = pbm_cluster.get("config")
     backups = (pbm_cluster.get("sections") or {}).get("backups") or {}
     running = (
-        {"type": status.running.op_type, "status": status.running.status}
+        {
+            "type": status.running.op_type,
+            "name": status.running.name,
+            "status": status.running.status,
+        }
         if status.running is not None
         else None
     )
@@ -291,7 +330,11 @@ def pbm_cluster_facts(
             },
             "pbm.cluster.last_backup": last_backup,
             "pbm.cluster.backup_count": status.backup_count,
-            "pbm.cluster.backups_truncated": bool(backups.get("truncated")),
+            "pbm.cluster.snapshots": _snapshot_facts(status.snapshots)
+            if "backups" in document
+            else None,
+            "pbm.cluster.backups_truncated": bool(backups.get("truncated"))
+            or status.backup_count > PBM_SNAPSHOTS_CAP,
             "pbm.cluster.config": config,
             "pbm.cluster.storage_not_initialized": storage_not_initialized(
                 pbm_cluster.get("resync_log")

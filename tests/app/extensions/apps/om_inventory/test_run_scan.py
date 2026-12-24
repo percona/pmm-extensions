@@ -631,6 +631,8 @@ class TestRunScan:
             ScanProfile.PBM_INSTALL_CHECK,
             ScanProfile.PBM_UNINSTALL_CHECK,
             ScanProfile.PBM_CONFIGURE_CHECK,
+            ScanProfile.BACKUP_RUN_CHECK,
+            ScanProfile.BACKUP_DELETE_CHECK,
         ],
     )
     async def test_folds_in_host_facts_for_a_pbm_check(
