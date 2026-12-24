@@ -22,8 +22,9 @@ match, and hands a step's secret, the install step's connection string or the
 configure step's document, to the runner on its own, so it reaches the script file
 only and never the argv, the parameters or the dispatch record. A configure step's
 parameters carry the configuration's version, and a shared-directory check step's the
-storage directory, the check's id, its token and the members' numbers, so a repeated
-dispatch key carrying another value is refused.
+storage directory, the check's id, its token and the members' numbers, and a step on
+one backup the backup's name and times, so a repeated dispatch key carrying another
+value is refused.
 """
 
 from collections.abc import Mapping
@@ -33,19 +34,29 @@ from typing import assert_never
 from pydantic import SecretStr
 
 from app.extensions.apps.om_backup.models import (
+    BackupManifestStepWrite,
     BackupStepKind,
     HostStepWrite,
     PbmAgentsStepWrite,
+    PbmBackupStartStepWrite,
     PbmConfigApplyStepWrite,
+    PbmDeleteBackupStepWrite,
+    PbmDescribeBackupStepWrite,
     PbmFsCheckStepWrite,
     PbmInstallStepWrite,
+    PbmStatusStepWrite,
     PbmUninstallStepWrite,
 )
 from app.extensions.apps.om_backup.scripts import (
     build_agents_script,
+    build_backup_start_script,
     build_config_apply_script,
+    build_delete_backup_script,
+    build_describe_backup_script,
     build_fs_check_script,
     build_install_script,
+    build_manifest_script,
+    build_status_script,
     build_uninstall_script,
     connection_uri,
 )
@@ -75,11 +86,22 @@ STEP_SCRIPTS_DIR_NAME = "extensions-om-backup-steps"
 #: Where every PBM host step's script is served from, run as root.
 SCRATCH = ScriptScratch(artifact_type=ARTIFACT_TYPE, dir_name=STEP_SCRIPTS_DIR_NAME)
 
-#: Each step's declared contract. Every step runs as root on one member and
-#: converges when repeated. Only the configure step runs ``pbm``, each of which
-#: reads the agent's connection string from its own environment alone. The
-#: shared-directory check's steps need root to read pbm-agent's unit and drop to its
-#: ids, and read no secret.
+#: A request for one step of a backup or its deletion.
+type _BackupStepWrite = (
+    PbmStatusStepWrite
+    | PbmBackupStartStepWrite
+    | PbmDescribeBackupStepWrite
+    | PbmDeleteBackupStepWrite
+    | BackupManifestStepWrite
+)
+
+#: Each step's declared contract. Every step runs as root on one member, and every one
+#: but the backup's start converges when repeated: a start under another dispatch key
+#: starts another backup, and one under the same key is answered with the first
+#: submission. The configure step and the backup steps run ``pbm``, each of which reads
+#: the agent's connection string from its own environment alone. The shared-directory
+#: check's steps need root to read pbm-agent's unit and drop to its ids, and read no
+#: secret.
 STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
     BackupStepKind.PBM_INSTALL_MEMBER: StepContract(
         privilege=StepPrivilege.ROOT,
@@ -117,13 +139,46 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
         target_kind=StepTargetKind.MEMBER,
         idempotent=True,
     ),
+    BackupStepKind.PBM_STATUS: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+        pbm_cli_secret_exception=True,
+    ),
+    BackupStepKind.PBM_BACKUP_START: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=False,
+        long_running=True,
+        pbm_cli_secret_exception=True,
+    ),
+    BackupStepKind.PBM_DESCRIBE_BACKUP: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+        pbm_cli_secret_exception=True,
+    ),
+    BackupStepKind.PBM_DELETE_BACKUP: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+        pbm_cli_secret_exception=True,
+    ),
+    BackupStepKind.BACKUP_MANIFEST: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+        pbm_cli_secret_exception=True,
+    ),
 }
 
 #: How long each step's script may run before it is killed, in seconds: the
 #: install and uninstall run the package manager, the agents step one ``mongosh``
 #: query and the configure step one ``pbm config``, one ``mongosh`` query and at
 #: most one more ``pbm config``. A check reader looks for the marker for at least 64
-#: seconds; the check's writer and clean-up touch one file each.
+#: seconds; the check's writer and clean-up touch one file each. ``pbm`` waits up to 33
+#: seconds for a backup it started, and for a delete until the files are gone. The
+#: manifest step reads the backup's files, then every collection's indexes.
 STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_INSTALL_MEMBER: 900,
     BackupStepKind.PBM_UNINSTALL_MEMBER: 600,
@@ -132,6 +187,11 @@ STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_FS_CHECK_WRITE: 60,
     BackupStepKind.PBM_FS_CHECK_READ: 120,
     BackupStepKind.PBM_FS_CHECK_CLEANUP: 60,
+    BackupStepKind.PBM_STATUS: 120,
+    BackupStepKind.PBM_BACKUP_START: 120,
+    BackupStepKind.PBM_DESCRIBE_BACKUP: 120,
+    BackupStepKind.PBM_DELETE_BACKUP: 900,
+    BackupStepKind.BACKUP_MANIFEST: 600,
 }
 #: How long a check's clean-up may run when it also proves other members' directories,
 #: which it may have to wait for as a read waits for the marker.
@@ -152,6 +212,33 @@ class StepPlan:
     request: HostStepRequest
     timeout_s: int
     secret: SecretStr | None
+
+
+def _backup_script(body: _BackupStepWrite, nonce: str) -> str:
+    """Render the script of one step of a backup or its deletion.
+
+    :param body: The validated request.
+    :param nonce: The dispatch's nonce, stamped on what the script reports.
+    :return: The script's body.
+    """
+    match body:
+        case PbmStatusStepWrite():
+            return build_status_script(nonce=nonce)
+        case PbmBackupStartStepWrite():
+            return build_backup_start_script(nonce=nonce)
+        case PbmDescribeBackupStepWrite():
+            return build_describe_backup_script(nonce=nonce, name=body.params.name)
+        case PbmDeleteBackupStepWrite():
+            return build_delete_backup_script(nonce=nonce, name=body.params.name)
+        case BackupManifestStepWrite():
+            return build_manifest_script(
+                nonce=nonce,
+                name=body.params.name,
+                start_ts=body.params.start_ts,
+                last_write_ts=body.params.last_write_ts,
+            )
+        case _:
+            assert_never(body)
 
 
 def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
@@ -206,7 +293,8 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
                 "peers": ",".join(map(str, body.params.peers)),
             }
         case _:
-            assert_never(body)
+            script = _backup_script(body, nonce)
+            params |= body.params.model_dump(mode="json")
     return StepPlan(
         request=HostStepRequest(
             contract=STEP_CONTRACTS[body.step_kind],

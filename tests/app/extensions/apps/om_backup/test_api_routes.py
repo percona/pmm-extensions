@@ -82,6 +82,7 @@ from app.tasks.task_status import TaskHistoryStatusEnum
 from tests.app.extensions.apps.conftest import api_client, fake_tasks_api
 from tests.app.extensions.apps.om_backup.conftest import (
     AGENTS_ONE_STOPPED,
+    BACKUP_NAME,
     BASE,
     CHECK_ID,
     CHECK_TOKEN,
@@ -735,6 +736,81 @@ class TestObserve:
                 {"node": "localhost:27019", "heartbeat_age_s": 0, **agent},
             ],
         }
+
+    @pytest.mark.asyncio
+    async def test_a_finished_backup_start_names_the_backup(
+        self, admin_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Answer the backup's name tagged with the step, without the storage's path."""
+        await self.recorded(session, BackupStepKind.PBM_BACKUP_START)
+        stdout = "\n".join(
+            [
+                f"{REPORT_PREFIX}:beef:pbm_stdout_begin",
+                f'{{"name":"{BACKUP_NAME}","storagePath":"s3://bucket/prefix"}}',
+                f"{REPORT_PREFIX}:beef:pbm_stdout_end",
+                f"{REPORT_PREFIX}:beef:pbm_exit:0",
+            ]
+        )
+
+        body, _ = self.observe(
+            admin_user, session, observing(TaskHistoryStatusEnum.SUCCESS.value), stdout
+        )
+
+        assert body["status"] == HostStepStatus.OK.value
+        assert body["result"] == {"kind": "pbm_backup_start", "name": BACKUP_NAME}
+        assert body["command_started_at"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("after", "status_value", "reason", "ended_at"),
+        [
+            (
+                [
+                    "command_ended:1798128160",
+                    "pbm_stdout_begin",
+                    f'{{"name":"{BACKUP_NAME}"}}',
+                    "pbm_stdout_end",
+                    "pbm_exit:0",
+                ],
+                HostStepStatus.OK,
+                None,
+                1798128160,
+            ),
+            (
+                ["command_ended:1798128160", "pbm_exit:1"],
+                HostStepStatus.FAILED,
+                HostStepReason.START_UNCONFIRMED,
+                1798128160,
+            ),
+            ([], HostStepStatus.FAILED, HostStepReason.NO_OUTCOME, None),
+        ],
+        ids=["ok", "unconfirmed", "no-outcome"],
+    )
+    async def test_a_start_says_when_it_ran(
+        self,
+        admin_user: CasdoorUser,
+        session: AsyncSession,
+        after: list[str],
+        status_value: HostStepStatus,
+        reason: HostStepReason | None,
+        ended_at: int | None,
+    ) -> None:
+        """Answer the member's clock around the start, however the step ended."""
+        started_at = 1798128156
+        await self.recorded(session, BackupStepKind.PBM_BACKUP_START)
+        stdout = "\n".join(
+            line if line.startswith("{") else f"{REPORT_PREFIX}:beef:{line}"
+            for line in [f"command_started:{started_at}", *after]
+        )
+
+        body, _ = self.observe(
+            admin_user, session, observing(TaskHistoryStatusEnum.FAILED.value), stdout
+        )
+
+        assert body["status"] == status_value.value
+        assert body["reason"] == reason
+        assert body["command_started_at"] == started_at
+        assert body["command_ended_at"] == ended_at
 
     @pytest.mark.asyncio
     async def test_a_vanished_history_reads_gone(

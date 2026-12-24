@@ -34,6 +34,9 @@ from app.extensions.apps.om_backup.scripts import connection_uri
 from app.extensions.apps.shared.om.dispatch import descriptor_fingerprint
 from app.extensions.apps.shared.om.step_contract import StepPrivilege, StepTargetKind
 from tests.app.extensions.apps.om_backup.conftest import (
+    backup_body,
+    BACKUP_NAME,
+    BACKUP_PARAMS,
     CHECK_ID,
     CHECK_TOKEN,
     CONFIG_DOCUMENT,
@@ -43,8 +46,10 @@ from tests.app.extensions.apps.om_backup.conftest import (
     FS_CHECK_STEPS,
     install_body,
     KEY_ID,
+    LAST_WRITE_TS,
     plain_body,
     SECRET_KEY,
+    START_TS,
     STORAGE_PATH,
 )
 
@@ -58,6 +63,7 @@ _BODIES: Mapping[BackupStepKind, dict[str, Any]] = {
     BackupStepKind.PBM_AGENTS: plain_body(BackupStepKind.PBM_AGENTS),
     BackupStepKind.PBM_CONFIG_APPLY: configure_body(),
     **{step_kind: fs_check_body(step_kind) for step_kind in FS_CHECK_STEPS},
+    **{step_kind: backup_body(step_kind) for step_kind in BACKUP_PARAMS},
 }
 #: ``PBM_MONGODB_URI`` set as the prefix of a ``pbm`` command, negated or not, that
 #: starts a pipeline stage, a list item or a compound command's body.
@@ -93,22 +99,32 @@ class TestContracts:
     def test_every_step_runs_as_root_on_a_member(
         self, step_kind: BackupStepKind
     ) -> None:
-        """Declare root on one member, converging when repeated."""
+        """Declare root on one member."""
         contract = STEP_CONTRACTS[step_kind]
 
         assert contract.privilege is StepPrivilege.ROOT
         assert contract.target_kind is StepTargetKind.MEMBER
-        assert contract.idempotent is True
 
-    def test_only_the_configure_step_hands_pbm_a_secret(self) -> None:
-        """Claim the ``pbm`` CLI exception on the one step whose ``pbm`` gets the URI."""
+    def test_only_a_backup_start_does_not_converge(self) -> None:
+        """Declare every step idempotent but the one a repeat of starts a backup."""
+        repeating = {
+            step_kind
+            for step_kind, contract in STEP_CONTRACTS.items()
+            if not contract.idempotent
+        }
+
+        assert repeating == {BackupStepKind.PBM_BACKUP_START}
+        assert STEP_CONTRACTS[BackupStepKind.PBM_BACKUP_START].long_running is True
+
+    def test_only_the_steps_that_run_pbm_hand_it_a_secret(self) -> None:
+        """Claim the ``pbm`` CLI exception on every step whose ``pbm`` gets the URI."""
         claiming = {
             step_kind
             for step_kind, contract in STEP_CONTRACTS.items()
             if contract.pbm_cli_secret_exception
         }
 
-        assert claiming == {BackupStepKind.PBM_CONFIG_APPLY}
+        assert claiming == {BackupStepKind.PBM_CONFIG_APPLY, *BACKUP_PARAMS}
         assert STEP_CONTRACTS.keys() == set(BackupStepKind)
 
     @pytest.mark.parametrize(
@@ -310,6 +326,74 @@ class TestPlanStep:
 
         assert _apply_fingerprint(other) != _apply_fingerprint(body)
         assert _apply_fingerprint(body | {"epoch": 9}) == _apply_fingerprint(body)
+
+    @pytest.mark.parametrize("step_kind", list(BACKUP_PARAMS))
+    def test_a_backup_step_carries_its_fields_and_no_secret(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Plan a backup step with the backup it names, its times and no secret."""
+        plan = plan_step(_ADAPTER.validate_python(backup_body(step_kind)), "n0")
+
+        assert plan.secret is None
+        assert plan.request.secret_id is None
+        assert plan.request.params == {
+            "step_kind": step_kind.value,
+            "os": "rocky",
+            **BACKUP_PARAMS[step_kind],
+        }
+
+    @pytest.mark.parametrize(
+        ("step_kind", "timeout_s"),
+        [
+            (BackupStepKind.PBM_STATUS, 120),
+            (BackupStepKind.PBM_BACKUP_START, 120),
+            (BackupStepKind.PBM_DESCRIBE_BACKUP, 120),
+            (BackupStepKind.PBM_DELETE_BACKUP, 900),
+            (BackupStepKind.BACKUP_MANIFEST, 600),
+        ],
+    )
+    def test_a_backup_step_may_run_as_long_as_pmm_expects(
+        self, step_kind: BackupStepKind, timeout_s: int
+    ) -> None:
+        """Pin the timeouts pmm-managed plans its own waits around."""
+        plan = plan_step(_ADAPTER.validate_python(backup_body(step_kind)), "n0")
+
+        assert plan.timeout_s == timeout_s
+
+    @pytest.mark.parametrize(
+        ("step_kind", "field", "value"),
+        [
+            (BackupStepKind.PBM_DESCRIBE_BACKUP, "name", "2020-01-01T00:00:00Z"),
+            (BackupStepKind.PBM_DELETE_BACKUP, "name", "2020-01-01T00:00:00Z"),
+            (BackupStepKind.BACKUP_MANIFEST, "name", "2020-01-01T00:00:00Z"),
+            (BackupStepKind.BACKUP_MANIFEST, "start_ts", START_TS - 1),
+            (BackupStepKind.BACKUP_MANIFEST, "last_write_ts", LAST_WRITE_TS + 1),
+        ],
+    )
+    def test_a_backup_repeat_matches_on_every_field(
+        self, step_kind: BackupStepKind, field: str, value: str | int
+    ) -> None:
+        """Drift the descriptor when a repeat names another backup or time."""
+        body = backup_body(step_kind)
+        other = body | {"params": body["params"] | {field: value}}
+
+        assert _apply_fingerprint(other) != _apply_fingerprint(body)
+
+    @pytest.mark.parametrize(
+        "step_kind",
+        [step_kind for step_kind, params in BACKUP_PARAMS.items() if params],
+    )
+    def test_a_backup_is_named_only_as_a_positional_parameter(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Write the name once, as the script's ``$1``, never into a command."""
+        plan = plan_step(_ADAPTER.validate_python(backup_body(step_kind)), "n0")
+        lines = plan.request.argv[-1].splitlines()
+
+        assert [line for line in lines if BACKUP_NAME in line] == [
+            f"set -- {BACKUP_NAME}"
+        ]
+        assert any('-backup "$1" ' in line or '--yes "$1" ' in line for line in lines)
 
     @pytest.mark.parametrize("body", list(_BODIES.values()), ids=list(_BODIES))
     def test_the_script_is_a_bash_body(self, body: dict[str, object]) -> None:

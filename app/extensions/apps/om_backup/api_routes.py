@@ -53,7 +53,11 @@ from app.extensions.apps.om_backup.models import (
     HostStepReason,
     HostStepWrite,
 )
-from app.extensions.apps.om_backup.outcome import read_outcome
+from app.extensions.apps.om_backup.outcome import (
+    CommandTimes,
+    read_command_times,
+    read_outcome,
+)
 from app.extensions.apps.om_backup.schema import om_backup_schema
 from app.extensions.apps.shared.om.dispatch import dispatch_host_step, ensure_run
 from app.extensions.apps.shared.om.exec_artifact import (
@@ -240,18 +244,21 @@ async def observe_backup_host_step(
     :raises TimeoutError: When the Tasks API does not answer in time.
     :raises ValueError: When the Tasks API answers with a body that is not JSON.
     :return: The step's status, a fixed detail and the reason it ended without its
-        effect, its task history id and, for a finished install or agents step, its
-        summary, or the members a check's clean-up names.
+        effect, its task history id, for a finished install, agents or backup step its
+        summary or for a check's clean-up the members it names, and for a start when it
+        ran its command.
     """
     step = await BackupHostStepManager.get_by_submission_id(session, submission_id)
     runner = ExecArtifactRunner(session, tasks_client, request, SCRATCH)
     summary = None
     reason = None
+    times = CommandTimes(None, None)
     with tasks_client.auth(get_internal_token()):
         observation = await runner.observe(submission_id)
         result = observation.result
         if result is not None and not observation.gone:
             stdout = step_stdout(await runner.read_logs(submission_id))
+            times = read_command_times(step.nonce, stdout)
             reported = read_outcome(step.step_kind, step.nonce, stdout)
             if reported is None:
                 result = StepResult.redacted(StepResultKind.FAILED, _NO_OUTCOME)
@@ -271,4 +278,6 @@ async def observe_backup_host_step(
         reason=reason,
         task_history_id=observation.task_history_id,
         result=summary,
+        command_started_at=times.started_at,
+        command_ended_at=times.ended_at,
     )

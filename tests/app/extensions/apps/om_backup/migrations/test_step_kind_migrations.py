@@ -73,6 +73,18 @@ REVISIONS = [
         ),
         kept=BackupStepKind.PBM_CONFIG_APPLY.name,
     ),
+    StepKindRevision(
+        revision="c41d7e90b2a5",
+        previous="b0b1b3a4866d",
+        added=(
+            BackupStepKind.PBM_STATUS.name,
+            BackupStepKind.PBM_BACKUP_START.name,
+            BackupStepKind.PBM_DESCRIBE_BACKUP.name,
+            BackupStepKind.PBM_DELETE_BACKUP.name,
+            BackupStepKind.BACKUP_MANIFEST.name,
+        ),
+        kept=BackupStepKind.PBM_FS_CHECK_READ.name,
+    ),
 ]
 
 

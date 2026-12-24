@@ -46,6 +46,8 @@ __all__ = [
     "PBM_BUSY_TEXT",
     "PBM_KNOWN_ERRORS",
     "PBM_UNRECOGNIZED_ERROR",
+    "RESYNC_INIT_FAILED",
+    "RESYNC_SUCCEEDED",
     "PbmAgent",
     "PbmBackup",
     "PbmBackupDescription",
@@ -91,10 +93,10 @@ _ERROR_KEYS = ("Error", "error")
 
 #: The log event of a storage resync, and the message its agent logs when it completes.
 _RESYNC_EVENT = "resync"
-_RESYNC_SUCCEEDED = "succeed"
+RESYNC_SUCCEEDED = "succeed"
 #: The error a resync logs, then ``:`` and the cause, when the storage has no init file
 #: and the resync cannot write one; the same text in every release from 2.6.0 to 2.17.0.
-_RESYNC_INIT_FAILED = "resync: init storage"
+RESYNC_INIT_FAILED = "resync: init storage"
 #: A ``pbm status`` section's error when its internal config read finds no config:
 #: ``get config:`` wrapping the MongoDB driver's ``mongo: no documents in result``.
 _MISSING_CONFIG = re.compile(
@@ -724,8 +726,8 @@ def storage_not_initialized(document: Any) -> bool | None:
     if not order:
         return False
     newest = messages[max(order)[2]]
-    return _RESYNC_SUCCEEDED not in newest and any(
-        message == _RESYNC_INIT_FAILED or message.startswith(f"{_RESYNC_INIT_FAILED}:")
+    return RESYNC_SUCCEEDED not in newest and any(
+        message == RESYNC_INIT_FAILED or message.startswith(f"{RESYNC_INIT_FAILED}:")
         for message in newest
     )
 

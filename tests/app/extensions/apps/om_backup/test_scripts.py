@@ -37,27 +37,38 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import pytest
 from pydantic import SecretStr
 
 from app.extensions.apps.om_backup.models import (
+    BackupManifestResult,
     BackupStepKind,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
+    LiveManifestDocument,
+    NamespacesSource,
     PbmAgentsResult,
+    PbmDescribeBackupResult,
     PbmFsCheckResult,
     PbmInstallResult,
+    PbmStatusResult,
 )
-from app.extensions.apps.om_backup.outcome import read_outcome, StepOutcome
+from app.extensions.apps.om_backup.outcome import (
+    read_command_times,
+    read_outcome,
+    StepOutcome,
+)
 from app.extensions.apps.om_backup.scripts import (
     _AGENT_BINARY,
     _AGENT_ENVIRONMENT_FILES,
@@ -80,11 +91,19 @@ from app.extensions.apps.om_backup.scripts import (
     _FS_PID_VAR,
     _FS_UMASK_VAR,
     _FS_UNIT_PROPERTIES,
+    _MANIFEST_MAX,
+    _MANIFEST_QUERY,
+    _OUTPUT_MAX,
     _RESYNC_QUERY,
     build_agents_script,
+    build_backup_start_script,
     build_config_apply_script,
+    build_delete_backup_script,
+    build_describe_backup_script,
     build_fs_check_script,
     build_install_script,
+    build_manifest_script,
+    build_status_script,
     build_uninstall_script,
     connection_uri,
     DROP_IN_PATH,
@@ -94,16 +113,26 @@ from app.extensions.apps.om_backup.scripts import (
 )
 from app.extensions.apps.om_inventory.payload import probe
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR, render_script
+from app.extensions.apps.shared.om.pbm import (
+    parse_describe_backup,
+    parse_status,
+    PBM_KNOWN_ERRORS,
+    PbmBackupErrorCode,
+    PbmKnownError,
+)
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
 from app.extensions.apps.shared.om.step_contract import StepResultKind
 from tests.app.extensions.apps.om_backup.conftest import (
     AGENTS_UNCONFIGURED,
+    BACKUP_NAME,
     CHECK_ID,
     CHECK_TOKEN,
     CONFIG_DOCUMENT,
     FS_CHECK_STEPS,
     KEY_ID,
+    LAST_WRITE_TS,
     SECRET_KEY,
+    START_TS,
     STORAGE_PATH,
 )
 
@@ -284,6 +313,18 @@ _STUBS = {
         'exit "${STUB_MONGOSH_RC:-0}"\n'
     ),
     "pbm": (
+        "case $1 in\n"
+        "  logs)\n"
+        '    printf "%s\\n" "${STUB_RESYNC_LOG-}"\n'
+        '    exit "${STUB_RESYNC_LOG_RC:-0}" ;;\n'
+        "  status | backup | describe-backup | delete-backup)\n"
+        '    if [ -n "${STUB_ANSWER_HANGS:-}" ]; then exec /usr/bin/sleep 30; fi\n'
+        '    if [ -n "${STUB_ANSWER_KILLS:-}" ]; then kill -KILL 0; fi\n'
+        '    if [ -n "${STUB_ANSWER_FILE:-}" ]; then cat -- "$STUB_ANSWER_FILE"; fi\n'
+        '    printf "%s\\n" "${STUB_ANSWER-}"\n'
+        '    printf "%s\\n" "${STUB_ANSWER_ERROR-}" >&2\n'
+        '    exit "${STUB_ANSWER_RC:-0}" ;;\n'
+        "esac\n"
         'if [ "$*" = "config --force-resync" ]; then\n'
         '  printf "%s\\n" "${STUB_RESYNC_OUTPUT-}"\n'
         '  exit "${STUB_RESYNC_RC:-0}"\n'
@@ -656,6 +697,32 @@ def without_mongosh(tmp_path: Path) -> dict[str, str]:
     return {"PATH": f"{tmp_path / 'bin'}:{tools}"}
 
 
+#: The first key of the document each backup step's ``pbm`` prints.
+_FIRST_KEYS: Mapping[BackupStepKind, str] = {
+    BackupStepKind.PBM_STATUS: "backups",
+    BackupStepKind.PBM_BACKUP_START: "name",
+    BackupStepKind.PBM_DESCRIBE_BACKUP: "name",
+    BackupStepKind.PBM_DELETE_BACKUP: "snapshots",
+    BackupStepKind.BACKUP_MANIFEST: "name",
+}
+#: The ``pbm`` answers recorded from a real cluster, by release.
+_PBM_RECORDINGS = Path(__file__).parents[1] / "shared/om/pbm/fixtures"
+#: Each backup step's body, for the test backup.
+BACKUP_BODIES: Mapping[BackupStepKind, str] = {
+    BackupStepKind.PBM_STATUS: build_status_script(nonce=_NONCE),
+    BackupStepKind.PBM_BACKUP_START: build_backup_start_script(nonce=_NONCE),
+    BackupStepKind.PBM_DESCRIBE_BACKUP: build_describe_backup_script(
+        nonce=_NONCE, name=BACKUP_NAME
+    ),
+    BackupStepKind.PBM_DELETE_BACKUP: build_delete_backup_script(
+        nonce=_NONCE, name=BACKUP_NAME
+    ),
+    BackupStepKind.BACKUP_MANIFEST: build_manifest_script(
+        nonce=_NONCE, name=BACKUP_NAME, start_ts=START_TS, last_write_ts=LAST_WRITE_TS
+    ),
+}
+
+
 def every_body() -> list[str]:
     """Render every step's body, on every OS.
 
@@ -667,6 +734,7 @@ def every_body() -> list[str]:
         build_agents_script(nonce=_NONCE),
         apply_body(),
         *(check_body(step_kind, Path(STORAGE_PATH)) for step_kind in FS_CHECK_STEPS),
+        *BACKUP_BODIES.values(),
     ]
 
 
@@ -733,14 +801,24 @@ class TestEveryStep:
                 (step_kind, check_body(step_kind, Path(STORAGE_PATH)))
                 for step_kind in FS_CHECK_STEPS
             ),
+            *BACKUP_BODIES.items(),
         ],
-        ids=["install", "uninstall", "agents", "apply", *FS_CHECK_STEPS],
+        ids=[
+            "install",
+            "uninstall",
+            "agents",
+            "apply",
+            *FS_CHECK_STEPS,
+            *BACKUP_BODIES,
+        ],
     )
     def test_temporary_files_live_on_the_run_tmpfs_and_go(
         self, tmp_path: Path, step_kind: BackupStepKind, body: str
     ) -> None:
         """Make the private directory under ``/run`` and remove it when the step ends."""
-        run = run_step(tmp_path, body, secret=step_secret(body))
+        run = run_step(
+            tmp_path, body, secret=step_secret(body), STUB_MONGOSH_WRITES="{}"
+        )
 
         assert "mktemp -d -p /run" in run.argv.splitlines()
         assert read_outcome(step_kind, _NONCE, run.stdout) is not None
@@ -4046,3 +4124,1091 @@ class TestFsCheckAgentView:
         assert outcome.reason is HostStepReason.AGENT_CONTEXT_UNSUPPORTED
         assert (run.capture / "looks").read_text(encoding="utf-8") == "2"
         assert entries(storage) == left
+
+
+#: The resync log a cluster whose bucket does not exist prints, each message with text
+#: a step must not show, quotes and backslashes included.
+_FAILED_RESYNC_LOG = json.dumps(
+    [
+        {"ts": 5, "e": "resync", "opid": "a", "msg": "started"},
+        {
+            "ts": 6,
+            "e": "resync",
+            "opid": "a",
+            "msg": 'got "msg":"succeed" from \\"http://bucket.internal\\"',
+        },
+        {
+            "ts": 7,
+            "e": "resync",
+            "opid": "a",
+            "msg": 'resync: init storage: PUT "http://bucket.internal": \\ no bucket',
+        },
+    ],
+    separators=(",", ":"),
+)
+#: The document ``pbm status`` prints on a cluster with a storage and nothing else.
+_STATUS_ANSWER = (
+    '{"backups":{"type":"S3","path":"s3://bucket.internal","snapshot":[]},'
+    '"cluster":[],"pitr":{"conf":false,"run":false},"running":{}}'
+)
+#: The line the manifest's query writes for a member with one collection.
+_MANIFEST_LINE = json.dumps(
+    {
+        "namespaces": [
+            {
+                "ns": "shop.orders",
+                "type": "collection",
+                "options": None,
+                "indexes": [],
+                "index_count": 0,
+                "created": False,
+            }
+        ],
+        "namespace_count": 1,
+        "index_count": 0,
+        "ddl_count": 0,
+        "oplog_complete": True,
+        "truncated": False,
+    }
+)
+
+
+def run_backup_step(tmp_path: Path, step_kind: BackupStepKind, **stub: str) -> StepRun:
+    """Run one backup step on a member holding the connection string.
+
+    :param tmp_path: The test's temporary directory.
+    :param step_kind: The step.
+    :param stub: ``STUB_*`` variables steering the stubs.
+    :return: What the run left behind.
+    """
+    store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+    return run_step(tmp_path, BACKUP_BODIES[step_kind], **stub)
+
+
+def backup_outcome(run: StepRun, step_kind: BackupStepKind) -> StepOutcome:
+    """Read a backup step's outcome from its run.
+
+    :param run: The run.
+    :param step_kind: The step.
+    :return: The outcome.
+    """
+    outcome = read_outcome(step_kind, _NONCE, run.stdout)
+    assert outcome is not None
+    return outcome
+
+
+class TestBackupStepsRun:
+    """Run each backup step for real against a stubbed ``pbm`` and ``mongosh``."""
+
+    @pytest.mark.parametrize(
+        ("step_kind", "commands"),
+        [
+            (
+                BackupStepKind.PBM_STATUS,
+                [
+                    "pbm status -o json",
+                    "pbm logs -e resync -s I -t 100 -o json",
+                ],
+            ),
+            (
+                BackupStepKind.PBM_BACKUP_START,
+                ["pbm backup --type=logical -o json"],
+            ),
+            (
+                BackupStepKind.PBM_DESCRIBE_BACKUP,
+                [f"pbm describe-backup {BACKUP_NAME} -o json"],
+            ),
+            (
+                BackupStepKind.PBM_DELETE_BACKUP,
+                [f"pbm delete-backup --yes {BACKUP_NAME} -o json"],
+            ),
+            (
+                BackupStepKind.BACKUP_MANIFEST,
+                [f"pbm describe-backup {BACKUP_NAME} --with-collections -o json"],
+            ),
+        ],
+    )
+    def test_a_step_runs_only_its_own_commands(
+        self, tmp_path: Path, step_kind: BackupStepKind, commands: list[str]
+    ) -> None:
+        """Run each command once, with the string in its environment and nowhere else."""
+        run = run_backup_step(
+            tmp_path, step_kind, STUB_ANSWER="{}", STUB_MONGOSH_WRITES=_MANIFEST_LINE
+        )
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == commands
+        holding = {
+            name.split(".")[1]
+            for name, text in run.environments.items()
+            if _ENCODED in text
+        }
+        assert "pbm" in holding
+        assert holding <= {"pbm", "mongosh"}
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    @pytest.mark.parametrize("step_kind", list(BACKUP_BODIES))
+    def test_bash_keeps_its_own_files_in_the_private_directory(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Move bash's temporary files before anything that writes one."""
+        lines = BACKUP_BODIES[step_kind].splitlines()
+        moved = lines.index("TMPDIR=$work")
+
+        assert not any("<<" in line for line in lines[:moved])
+        assert not any("$uri" in line for line in lines[:moved])
+
+    def test_a_status_reads_whether_the_storage_was_initialized(
+        self, tmp_path: Path
+    ) -> None:
+        """Report the failed resync from its fixed text, and print nothing else of it."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            STUB_ANSWER='{"backups":{},"cluster":[]}',
+            STUB_RESYNC_LOG=_FAILED_RESYNC_LOG,
+        )
+
+        summary = backup_outcome(run, BackupStepKind.PBM_STATUS).summary
+        assert isinstance(summary, PbmStatusResult)
+        assert summary.storage_not_initialized is True
+        assert "resync: init storage" in run.stdout
+        assert not any(text in run.stdout for text in ("bucket", "started", "succeed"))
+
+    def test_a_status_survives_an_unread_resync_log(self, tmp_path: Path) -> None:
+        """Report the status with the storage's state unknown when the log fails."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            STUB_ANSWER=_STATUS_ANSWER,
+            STUB_RESYNC_LOG=_FAILED_RESYNC_LOG,
+            STUB_RESYNC_LOG_RC="1",
+        )
+
+        summary = backup_outcome(run, BackupStepKind.PBM_STATUS).summary
+        assert isinstance(summary, PbmStatusResult)
+        assert summary.configured is True
+        assert summary.storage_not_initialized is None
+
+    @pytest.mark.parametrize("secret", [_URI, _ENCODED], ids=["string", "password"])
+    def test_a_document_holding_the_string_is_withheld(
+        self, tmp_path: Path, secret: str
+    ) -> None:
+        """Print nothing of a document with the string or its password, and fail closed."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_BACKUP_START,
+            STUB_ANSWER=json.dumps({"name": BACKUP_NAME, "storagePath": secret}),
+        )
+
+        assert run.returncode == 0
+        assert BACKUP_NAME not in run.stdout
+        assert not any(form in run.stdout for form in secret_forms())
+        outcome = backup_outcome(run, BackupStepKind.PBM_BACKUP_START)
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+
+    @pytest.mark.parametrize("step_kind", list(BACKUP_BODIES))
+    def test_the_string_is_never_printed_into_a_file(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Hand the search the string and its password through a pipe alone."""
+        printing = [
+            line
+            for line in BACKUP_BODIES[step_kind].splitlines()
+            if "printf" in line and ('"$uri"' in line or '"$password"' in line)
+        ]
+
+        assert printing
+        assert not any(">" in line for line in printing)
+
+    @pytest.mark.parametrize("step_kind", list(BACKUP_BODIES))
+    @pytest.mark.parametrize("exit_code", ["0", "1"])
+    @pytest.mark.parametrize("stream", ["STUB_ANSWER_FILE", "STUB_ANSWER_ERROR"])
+    def test_nothing_else_pbm_prints_is_shown(
+        self, tmp_path: Path, step_kind: BackupStepKind, exit_code: str, stream: str
+    ) -> None:
+        """Print no line around the document, on either stream, however ``pbm`` ended."""
+        text = "GET /pbm HTTP/1.1\nX-Sample: noise-value\n{noise-value}\n"
+        noise = tmp_path / "noise"
+        noise.write_text(text, encoding="utf-8")
+        answer = f'{{"{_FIRST_KEYS[step_kind]}":"a-value","other":[]}}'
+
+        run = run_backup_step(
+            tmp_path,
+            step_kind,
+            STUB_ANSWER=answer,
+            STUB_ANSWER_RC=exit_code,
+            STUB_MONGOSH_WRITES=_MANIFEST_LINE,
+            **{stream: str(noise) if stream == "STUB_ANSWER_FILE" else text},
+        )
+
+        assert f"pbm_exit:{exit_code}" in run.stdout
+        assert "noise-value" not in run.stdout + run.stderr
+        assert (answer in run.stdout) is (exit_code == "0")
+
+    @pytest.mark.parametrize("step_kind", list(BACKUP_BODIES))
+    @pytest.mark.parametrize("answer", ['{"other":"noise-value"}', '["noise-value"]'])
+    def test_a_document_of_another_shape_is_not_shown(
+        self, tmp_path: Path, step_kind: BackupStepKind, answer: str
+    ) -> None:
+        """Print a document only when it starts with its command's first key."""
+        run = run_backup_step(
+            tmp_path, step_kind, STUB_ANSWER=answer, STUB_MONGOSH_WRITES=_MANIFEST_LINE
+        )
+
+        assert "pbm_exit:0" in run.stdout
+        assert "noise-value" not in run.stdout + run.stderr
+
+    @pytest.mark.parametrize(
+        ("carried", "kept"),
+        [
+            ('"error":"put host-name: EOF"', '"error":"unrecognized error"'),
+            (
+                r'"error":"get backup metadata: \"host-name\", \\","size":1',
+                '"error":"get backup metadata: unrecognized error","size":1',
+            ),
+            (
+                r'"errors":["storage: a \"host-name\"","node connection: x, y","z"]',
+                (
+                    '"errors":["storage: unrecognized error",'
+                    '"node connection: unrecognized error","unrecognized error"]'
+                ),
+            ),
+            (
+                '"a":[{"error":"host-name"},{"b":{"error":"host-name"}}],"error":""',
+                (
+                    '"a":[{"error":"unrecognized error"},'
+                    '{"b":{"error":"unrecognized error"}}],"error":""'
+                ),
+            ),
+            ('"Error":"host-name"', '"Error":"unrecognized error"'),
+            ('"error" \t:"host-name"', '"error" \t:"unrecognized error"'),
+            (
+                '"Errors" :["host-name","storage: x"]',
+                '"Errors" :["unrecognized error","storage: unrecognized error"]',
+            ),
+            ('"errors":[],"error":null', '"errors":[],"error":null'),
+            ('"error":{},"errors":null', '"error":{},"errors":null'),
+            (r'"note":"\"error\":\"kept\""', r'"note":"\"error\":\"kept\""'),
+        ],
+        ids=[
+            "text",
+            "escaped",
+            "list",
+            "nested",
+            "capital",
+            "blanks",
+            "capital-list",
+            "empty",
+            "object",
+            "inside-a-string",
+        ],
+    )
+    def test_an_error_in_a_document_keeps_its_fixed_words(
+        self, tmp_path: Path, carried: str, kept: str
+    ) -> None:
+        """Replace every error a document carries, and nothing else of it."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_DESCRIBE_BACKUP,
+            STUB_ANSWER=f'{{"name":"{BACKUP_NAME}",{carried},"status":"done"}}',
+        )
+
+        assert (
+            f'{{"name":"{BACKUP_NAME}",{kept},"status":"done"}}'
+            in run.stdout.splitlines()
+        )
+
+    @pytest.mark.parametrize(
+        "carried",
+        [
+            '"error":{"message":"host-name"}',
+            '"error":["host-name"]',
+            '"error":"host-name',
+            '"errors":"host-name"',
+            '"errors":[{"message":"host-name"}]',
+            '"errors":["a",["host-name"]]',
+            '"error": "host-name"',
+            '"Error" :["host-name"]',
+        ],
+    )
+    def test_a_document_with_an_error_of_another_form_is_not_shown(
+        self, tmp_path: Path, carried: str
+    ) -> None:
+        """Print nothing of a document whose error cannot be reduced."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_DESCRIBE_BACKUP,
+            STUB_ANSWER=f'{{"name":"{BACKUP_NAME}",{carried}}}',
+        )
+
+        assert "host-name" not in run.stdout + run.stderr
+        assert (
+            backup_outcome(run, BackupStepKind.PBM_DESCRIBE_BACKUP).reason
+            is HostStepReason.PBM_UNREAD
+        )
+
+    @pytest.mark.parametrize(
+        ("step_kind", "recording"),
+        [
+            (BackupStepKind.PBM_STATUS, "11-backup-done-status.json"),
+            (BackupStepKind.PBM_STATUS, "24-broken-status.json"),
+            (BackupStepKind.PBM_DESCRIBE_BACKUP, "09-backup-done-describe.json"),
+            (BackupStepKind.PBM_DESCRIBE_BACKUP, "14-cancel-describe.json"),
+        ],
+    )
+    @pytest.mark.parametrize("release", ["2.15.0", "2.17.0"])
+    def test_a_recorded_answer_reads_the_same_reduced(
+        self,
+        tmp_path: Path,
+        step_kind: BackupStepKind,
+        recording: str,
+        release: str,
+    ) -> None:
+        """Read from a printed document what the recorded one says."""
+        recorded = (_PBM_RECORDINGS / release / recording).read_text(encoding="utf-8")
+        document = json.loads(recorded)
+
+        run = run_backup_step(tmp_path, step_kind, STUB_ANSWER=recorded.strip())
+
+        summary = backup_outcome(run, step_kind).summary
+        if step_kind is BackupStepKind.PBM_STATUS:
+            assert isinstance(summary, PbmStatusResult)
+            assert [
+                (agent.node, agent.ok, agent.storage_error) for agent in summary.agents
+            ] == [
+                (agent.host, agent.ok, agent.storage_error)
+                for agent in parse_status(document).agents
+            ]
+        else:
+            described = parse_describe_backup(document)
+            assert described is not None
+            assert isinstance(summary, PbmDescribeBackupResult)
+            assert (summary.name, summary.has_error) == (
+                described.name,
+                described.has_error,
+            )
+
+    @pytest.mark.parametrize(
+        ("line", "failing"),
+        [
+            ("withheld() {\n", "withheld() {\n  return 1\n"),
+            ("grep -caF -f -", "grep --no-such-option -caF -f -"),
+        ],
+        ids=["writer", "search"],
+    )
+    def test_a_search_that_did_not_run_to_its_end_withholds(
+        self, tmp_path: Path, line: str, failing: str
+    ) -> None:
+        """Print nothing when the string was not written whole or not searched for."""
+        body = BACKUP_BODIES[BackupStepKind.PBM_BACKUP_START]
+        assert line in body
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            body.replace(line, failing),
+            STUB_ANSWER=json.dumps({"name": BACKUP_NAME}, separators=(",", ":")),
+        )
+
+        assert run.returncode == 0
+        assert BACKUP_NAME not in run.stdout
+
+    @pytest.mark.parametrize("known", PBM_KNOWN_ERRORS, ids=lambda known: known.text)
+    @pytest.mark.parametrize("as_document", [False, True], ids=["stderr", "stdout"])
+    def test_a_known_error_keeps_its_fixed_words(
+        self, tmp_path: Path, known: PbmKnownError, *, as_document: bool
+    ) -> None:
+        """Print the words the parser tells errors apart by, from either channel."""
+        answer = (
+            {"STUB_ANSWER": json.dumps({"Error": known.text}, separators=(",", ":"))}
+            if as_document
+            else {"STUB_ANSWER_ERROR": f"WARNING: an old server\nError: {known.text}"}
+        )
+
+        run = run_backup_step(
+            tmp_path, BackupStepKind.PBM_BACKUP_START, STUB_ANSWER_RC="1", **answer
+        )
+
+        kept = f'{{"Error":"{known.text}"}}' if as_document else f"Error: {known.text}"
+        assert kept in run.stdout.splitlines()
+        assert "WARNING" not in run.stdout
+
+    @pytest.mark.parametrize(
+        ("answer", "kept", "reason"),
+        [
+            (
+                {
+                    "STUB_ANSWER_ERROR": (
+                        "Error: another operation in progress, Resync/6b [rs0/host-name]"
+                    )
+                },
+                "Error: another operation in progress",
+                HostStepReason.PBM_BUSY,
+            ),
+            (
+                {"STUB_ANSWER_ERROR": "Error: send command: host-name refused"},
+                "Error: send command",
+                HostStepReason.START_UNCONFIRMED,
+            ),
+            (
+                {"STUB_ANSWER_ERROR": "Error: upload to host-name failed"},
+                "Error: unrecognized error",
+                HostStepReason.BACKUP_REFUSED,
+            ),
+            (
+                {"STUB_ANSWER_ERROR": "cannot reach host-name"},
+                "unrecognized error",
+                HostStepReason.START_UNCONFIRMED,
+            ),
+            (
+                {"STUB_ANSWER": '{"Error":"dial \\"host-name\\""}'},
+                '{"Error":"unrecognized error"}',
+                HostStepReason.BACKUP_REFUSED,
+            ),
+            (
+                {
+                    "STUB_ANSWER": (
+                        '{"error":"another operation in progress",'
+                        '"operation":{"node":"host-name"}}'
+                    )
+                },
+                '{"Error":"another operation in progress"}',
+                HostStepReason.PBM_BUSY,
+            ),
+            (
+                {
+                    "STUB_ANSWER": f'{{"name":"{BACKUP_NAME}","storage":"host-name"}}',
+                    "STUB_ANSWER_ERROR": "Error: read host-name",
+                },
+                f'{{"name":"{BACKUP_NAME}"}}',
+                HostStepReason.START_UNCONFIRMED,
+            ),
+        ],
+        ids=[
+            "busy",
+            "send",
+            "unknown",
+            "no-error-line",
+            "document",
+            "busy-document",
+            "named",
+        ],
+    )
+    def test_a_failed_start_prints_fixed_words(
+        self, tmp_path: Path, answer: dict[str, str], kept: str, reason: HostStepReason
+    ) -> None:
+        """Print an error's known words alone, from which the outcome reads the same."""
+        run = run_backup_step(
+            tmp_path, BackupStepKind.PBM_BACKUP_START, STUB_ANSWER_RC="1", **answer
+        )
+
+        assert run.returncode == 1
+        assert kept in run.stdout.splitlines()
+        assert "host-name" not in run.stdout + run.stderr
+        assert backup_outcome(run, BackupStepKind.PBM_BACKUP_START).reason is reason
+
+    @pytest.mark.parametrize("answer_rc", ["0", "1"])
+    def test_a_start_reports_the_clock_around_its_command(
+        self, tmp_path: Path, answer_rc: str
+    ) -> None:
+        """Report the time before and after ``pbm backup``, whether or not it failed."""
+        before = int(time.time())
+
+        run = run_backup_step(
+            tmp_path, BackupStepKind.PBM_BACKUP_START, STUB_ANSWER_RC=answer_rc
+        )
+
+        started_at, ended_at = read_command_times(_NONCE, run.stdout)
+        assert started_at is not None
+        assert ended_at is not None
+        assert before <= started_at <= ended_at <= int(time.time())
+
+    def test_a_start_killed_in_its_command_still_says_when_it_began(
+        self, tmp_path: Path
+    ) -> None:
+        """Print the first time before the command, so a killed script leaves it."""
+        before = int(time.time())
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(
+            tmp_path,
+            BACKUP_BODIES[BackupStepKind.PBM_BACKUP_START],
+            wrapper=("setsid", "--wait"),
+            STUB_ANSWER_KILLS="1",
+        )
+
+        assert run.returncode == -signal.SIGKILL
+        assert read_outcome(BackupStepKind.PBM_BACKUP_START, _NONCE, run.stdout) is None
+        started_at, ended_at = read_command_times(_NONCE, run.stdout)
+        assert started_at is not None
+        assert before <= started_at <= int(time.time())
+        assert ended_at is None
+
+    @pytest.mark.parametrize(
+        "step_kind", sorted(BACKUP_BODIES.keys() - {BackupStepKind.PBM_BACKUP_START})
+    )
+    def test_only_a_start_reports_the_clock(
+        self, tmp_path: Path, step_kind: BackupStepKind
+    ) -> None:
+        """Leave the times out of a step whose command names no backup."""
+        run = run_backup_step(tmp_path, step_kind, STUB_MONGOSH_WRITES=_MANIFEST_LINE)
+
+        assert read_command_times(_NONCE, run.stdout) == (None, None)
+
+    @pytest.mark.parametrize(
+        ("error", "code"),
+        [
+            (
+                "Backup stuck at `running` stage, last beat ts: 1798128156",
+                PbmBackupErrorCode.STALLED,
+            ),
+            (
+                'backup FCV "6.0" is incompatible with the running mongo FCV "7.0"',
+                PbmBackupErrorCode.INCOMPATIBLE,
+            ),
+            (
+                "backup version (v2.0.0) is not compatible with PBM v2.17.0",
+                PbmBackupErrorCode.INCOMPATIBLE,
+            ),
+            (
+                (
+                    "Backup doesn't match current cluster topology - it has different "
+                    "replica set names. The extra/unknown replica set names found in the "
+                    "backup are: host-name"
+                ),
+                PbmBackupErrorCode.INCOMPATIBLE,
+            ),
+            ("upload to host-name: EOF", PbmBackupErrorCode.FAILED),
+        ],
+        ids=["stalled", "fcv", "release", "topology", "failed"],
+    )
+    def test_a_listed_backups_error_keeps_its_code(
+        self, tmp_path: Path, error: str, code: PbmBackupErrorCode
+    ) -> None:
+        """Reduce a listed backup's error to words that still tell why it is listed."""
+        snapshot = {"name": BACKUP_NAME, "status": "error", "error": error}
+        document = {"backups": {"type": "S3", "snapshot": [snapshot]}}
+
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            STUB_ANSWER=json.dumps(document, separators=(",", ":")),
+        )
+
+        assert error not in run.stdout
+        assert "host-name" not in run.stdout
+        summary = backup_outcome(run, BackupStepKind.PBM_STATUS).summary
+        assert isinstance(summary, PbmStatusResult)
+        assert summary.snapshots[0].error_code is code
+
+    def test_an_answer_over_the_cap_is_not_read_in_part(self, tmp_path: Path) -> None:
+        """Cut a document at the cap, so its JSON does not parse and the step fails."""
+        padded = tmp_path / "padded.json"
+        padded.write_text("{" + " " * _OUTPUT_MAX + _STATUS_ANSWER[1:], "utf-8")
+
+        run = run_backup_step(
+            tmp_path, BackupStepKind.PBM_STATUS, STUB_ANSWER_FILE=str(padded)
+        )
+
+        assert len(run.stdout) < 2 * _OUTPUT_MAX
+        assert (
+            backup_outcome(run, BackupStepKind.PBM_STATUS).reason
+            is HostStepReason.PBM_UNREAD
+        )
+
+    def test_a_storage_read_that_hangs_leaves_the_live_list(
+        self, tmp_path: Path
+    ) -> None:
+        """Kill a ``pbm`` that does not end and read the namespaces from the member."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.BACKUP_MANIFEST,
+            STUB_ANSWER_HANGS="1",
+            STUB_MONGOSH_WRITES=_MANIFEST_LINE,
+        )
+
+        assert run.returncode == 0
+        assert f"{REPORT_PREFIX}:{_NONCE}:pbm_exit:137" in run.stdout.splitlines()
+        summary = backup_outcome(run, BackupStepKind.BACKUP_MANIFEST).summary
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_source is NamespacesSource.LIVE
+
+    def test_a_manifest_the_member_cannot_give_fails(self, tmp_path: Path) -> None:
+        """Report the unread namespaces when ``mongosh`` fails, not a manifest."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.BACKUP_MANIFEST,
+            STUB_ANSWER="{}",
+            STUB_MONGOSH_RC="1",
+        )
+
+        assert run.returncode == 1
+        assert (
+            backup_outcome(run, BackupStepKind.BACKUP_MANIFEST).reason
+            is HostStepReason.MANIFEST_UNREADABLE
+        )
+
+    def test_the_manifest_query_reads_the_backups_times(self, tmp_path: Path) -> None:
+        """Hand the query the backup's start and last write in its environment."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.BACKUP_MANIFEST,
+            STUB_ANSWER="{}",
+            STUB_MONGOSH_WRITES=_MANIFEST_LINE,
+        )
+
+        (environment,) = (
+            text for name, text in run.environments.items() if "mongosh" in name
+        )
+        assert f"OM_QUERY_SINCE={START_TS}" in environment.splitlines()
+        assert f"OM_QUERY_LAST={LAST_WRITE_TS}" in environment.splitlines()
+
+
+#: Stand-ins for what the manifest's query uses of ``mongosh``: databases, their
+#: collections and an oplog, whose reads apply their filter and projection as the server
+#: does, and which fails its bounded read with ``world.oplog_error`` when that is set.
+_MONGOSH_FAKE = """{
+const world = JSON.parse(require("fs").readFileSync(process.env.FAKE_WORLD, "utf8"));
+globalThis.EJSON = {stringify: (value) => JSON.stringify(value)};
+globalThis.Timestamp = ({t}) => ({t: t, getHighBitsUnsigned: () => t});
+const at = (value, path) => {
+  if (!path.length) return [value];
+  if (Array.isArray(value)) return value.flatMap((item) => at(item, path));
+  return value !== null && typeof value === "object" && path[0] in value
+    ? at(value[path[0]], path.slice(1)) : [];
+};
+const tests = {
+  $exists: (found, wanted) => (found.length > 0) === wanted,
+  $gte: (found, bound) => found.some((value) => value.t >= bound.t),
+  $in: (found, wanted) => found.some((value) => wanted.includes(value)),
+  $elemMatch: (found, query) => found.flat().some((value) => matches(value, query)),
+};
+const matches = (entry, query) => Object.entries(query).every(([key, wanted]) => {
+  if (key === "$or") return wanted.some((part) => matches(entry, part));
+  const found = at(entry, key.split("."));
+  if (wanted === null || typeof wanted !== "object") return found.includes(wanted);
+  return Object.entries(wanted).every(([name, value]) => tests[name](found, value));
+});
+const project = (value, paths) => {
+  if (Array.isArray(value)) return value.map((item) => project(item, paths));
+  if (value === null || typeof value !== "object") return undefined;
+  const kept = {};
+  for (const [key, inner] of Object.entries(value)) {
+    const below = paths.filter((path) => path[0] === key).map((path) => path.slice(1));
+    if (!below.length) continue;
+    const part = below.some((path) => !path.length) ? inner : project(inner, below);
+    if (part !== undefined) kept[key] = part;
+  }
+  return kept;
+};
+const cursor = (entries) => ({
+  toArray: () => entries, sort: () => cursor(entries),
+  limit: (n) => cursor(entries.slice(0, n)),
+  hasNext: () => entries.length > 0, next: () => entries.shift(),
+  maxTimeMS: () => {
+    if (world.oplog_error) {
+      throw Object.assign(new Error("read"), {codeName: world.oplog_error});
+    }
+    return cursor(entries);
+  }});
+const oplog = {find: (query, fields) => cursor(world.oplog
+  .map((entry) => ({...entry, ts: Timestamp({t: entry.t})}))
+  .filter((entry) => matches(entry, query))
+  .map((entry) => project(entry, Object.keys(fields).map((key) => key.split(".")))))};
+globalThis.Mongo = class {
+  setReadPref() {}
+  getDB(name) {
+    const collections = world.databases[name] || [];
+    return {
+      adminCommand: () => ({
+        databases: Object.keys(world.databases).map((db) => ({name: db}))}),
+      getCollectionInfos: () => collections,
+      getCollection: (coll) => (name === "local" ? oplog : {getIndexes: () => {
+        const found = collections.find((info) => info.name === coll);
+        if (found.gone) {
+          throw Object.assign(new Error("gone"), {codeName: "NamespaceNotFound"});
+        }
+        return found.indexes || [];
+      }})};
+  }
+};
+}
+"""
+
+
+def node_binary() -> str:
+    """Return the ``node`` that runs the query, which CI must have.
+
+    :return: Its path; without one the test is skipped, or fails when ``$CI`` is set.
+    """
+    node = shutil.which("node")
+    if node is None:
+        if os.environ.get("CI"):
+            pytest.fail("node is not installed, so the manifest's query is not tested")
+        pytest.skip("node is not installed")
+    return node
+
+
+def run_manifest_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the manifest's query in ``node`` against a made-up member.
+
+    :param tmp_path: The test's temporary directory.
+    :param world: The member's ``databases`` and ``oplog``.
+    :return: The document the query wrote.
+    """
+    script, written = tmp_path / "query.js", tmp_path / "manifest.json"
+    member = tmp_path / "member.json"
+    member.write_text(json.dumps(world), encoding="utf-8")
+    script.write_text(_MONGOSH_FAKE + _MANIFEST_QUERY, encoding="utf-8")
+    subprocess.run(
+        [node_binary(), str(script)],
+        env={
+            "FAKE_WORLD": str(member),
+            "OM_QUERY_URI": "mongodb://member",
+            "OM_QUERY_OUT": str(written),
+            "OM_QUERY_SINCE": "100",
+            "OM_QUERY_LAST": "200",
+        },
+        check=True,
+        capture_output=True,
+        timeout=_TIMEOUT_S,
+    )
+    line = written.read_text(encoding="utf-8")
+    assert line.isascii()
+    assert line.count("\n") == 1
+    return json.loads(line)
+
+
+def _oplog(t: int, ns: str, **command: Any) -> dict[str, Any]:
+    """Return one command's oplog entry.
+
+    :param t: Its time in seconds.
+    :param ns: Its database.
+    :param command: The command.
+    :return: The entry.
+    """
+    return {"t": t, "op": "c", "ns": f"{ns}.$cmd", "o": command}
+
+
+#: The entry every made-up oplog starts with, older than the backup.
+_OLDEST = {"t": 1, "op": "n", "ns": "", "o": {}}
+
+
+@pytest.mark.parametrize(
+    ("ci", "raised"), [("true", pytest.fail.Exception), ("", pytest.skip.Exception)]
+)
+def test_a_missing_node_fails_only_in_ci(
+    monkeypatch: pytest.MonkeyPatch, ci: str, raised: type[BaseException]
+) -> None:
+    """Fail the query's tests in CI, and skip them elsewhere, without ``node``."""
+    monkeypatch.setenv("CI", ci)
+    monkeypatch.setenv("PATH", "")
+
+    with pytest.raises(raised):
+        node_binary()
+
+
+class TestManifestQuery:
+    """Run the manifest's query against made-up members."""
+
+    def test_only_namespaces_a_manifest_lists_are_read(self, tmp_path: Path) -> None:
+        """Leave out PBM's, system and internal collections, and one dropped meanwhile."""
+        world = {
+            "databases": {
+                "admin": [
+                    {"name": name, "type": "collection"}
+                    for name in ("pbmBackups", "system.users", "system.js", "mine")
+                ],
+                "config": [{"name": "settings", "type": "collection"}],
+                "local": [{"name": "startup_log", "type": "collection"}],
+                "shop": [
+                    {"name": "orders", "type": "collection"},
+                    {"name": "gone", "type": "collection", "gone": True},
+                    {"name": "big", "type": "view"},
+                    {"name": "system.js", "type": "collection"},
+                    {"name": "system.views", "type": "collection"},
+                    {"name": "system.buckets.t", "type": "collection"},
+                    {"name": "pbmNotes", "type": "collection"},
+                ],
+            },
+            "oplog": [_OLDEST],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert [entry["ns"] for entry in document["namespaces"]] == [
+            "admin.mine",
+            "shop.orders",
+            "shop.big",
+            "shop.system.js",
+            "shop.pbmNotes",
+        ]
+
+    def test_an_index_keeps_its_keys_order_and_its_options(
+        self, tmp_path: Path
+    ) -> None:
+        """Write the key as a list and, of a partial filter, the fields it names."""
+        index = {
+            "v": 2,
+            "name": "odd \u2028\u00e9",
+            "key": {"b": -1, "a": "hashed"},
+            "unique": True,
+            "expireAfterSeconds": 5,
+            "partialFilterExpression": {
+                "qty": {"$gt": "a-literal"},
+                "$and": [{"a.b": {"c": "a-literal"}}, {"$or": [{"qty": 1}]}],
+            },
+            "collation": {"locale": "fr"},
+        }
+        world = {
+            "databases": {
+                "shop": [{"name": "orders", "type": "collection", "indexes": [index]}]
+            },
+            "oplog": [_OLDEST],
+        }
+
+        (entry,) = run_manifest_query(tmp_path, world)["namespaces"]
+
+        assert entry["index_count"] == 1
+        assert entry["indexes"] == [
+            {
+                "name": "odd \u2028\u00e9",
+                "key": [{"field": "b", "order": -1}, {"field": "a", "order": "hashed"}],
+                "unique": True,
+                "sparse": False,
+                "hidden": False,
+                "partial": True,
+                "partial_filter_fields": ["a.b", "qty"],
+                "expire_after_seconds": 5,
+                "collation": {"locale": "fr"},
+            }
+        ]
+
+    def test_of_the_options_no_literal_is_written(self, tmp_path: Path) -> None:
+        """Write a time series' options and the expiry, and only whether others are set."""
+        literal = {"$match": {"name": "a-literal"}}
+        plain = {
+            "timeseries": None,
+            "expire_after_seconds": None,
+            "capped": False,
+            "clustered": False,
+            "has_validator": False,
+            "has_collation": False,
+        }
+        options: dict[str, dict[str, Any]] = {
+            "none": {},
+            "view": {"viewOn": "none", "pipeline": [literal], "collation": {}},
+            "strict": {"validator": literal, "capped": True, "size": 4096},
+            "clustered": {
+                "clusteredIndex": {"key": {"_id": 1}},
+                "comment": "a-literal",
+            },
+            "series": {
+                "timeseries": {
+                    "timeField": "at",
+                    "metaField": "host",
+                    "bucketMaxSpanSeconds": 3600,
+                    "other": "a-literal",
+                },
+                "expireAfterSeconds": 60,
+            },
+        }
+        world = {
+            "databases": {
+                "shop": [
+                    {"name": name, "type": "collection", "options": value}
+                    for name, value in options.items()
+                ]
+            },
+            "oplog": [_OLDEST],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert "a-literal" not in json.dumps(document)
+        written = [entry["options"] for entry in document["namespaces"]]
+        assert written == [
+            plain,
+            plain | {"has_collation": True},
+            plain | {"has_validator": True, "capped": True},
+            plain | {"clustered": True},
+            plain
+            | {
+                "timeseries": {
+                    "time_field": "at",
+                    "meta_field": "host",
+                    "granularity": None,
+                    "bucket_max_span_seconds": 3600,
+                    "bucket_rounding_seconds": None,
+                },
+                "expire_after_seconds": 60,
+            },
+        ]
+        assert LiveManifestDocument.model_validate(document).namespace_count == len(
+            options
+        )
+
+    def test_a_namespace_created_since_the_start_is_marked(
+        self, tmp_path: Path
+    ) -> None:
+        """Mark one created, renamed to, created in a transaction or as a view."""
+        names = ("old", "made", "renamed", "in_txn", "view", "early")
+        transaction = [
+            {"op": "c", "ns": "shop.$cmd", "o": {"create": "in_txn"}},
+            {"op": "i", "ns": "shop.in_txn", "o": {"create": "old"}},
+        ]
+        world = {
+            "databases": {
+                "shop": [{"name": name, "type": "collection"} for name in names]
+            },
+            "oplog": [
+                _OLDEST,
+                _oplog(99, "shop", create="early"),
+                _oplog(100, "shop", create="made"),
+                _oplog(900, "shop", renameCollection="shop.x", to="shop.renamed"),
+                _oplog(150, "admin", applyOps=transaction),
+                {
+                    "t": 150,
+                    "op": "i",
+                    "ns": "shop.system.views",
+                    "o": {"_id": "shop.view"},
+                },
+            ],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert {
+            entry["ns"].removeprefix("shop."): entry["created"]
+            for entry in document["namespaces"]
+        } == {
+            "old": False,
+            "made": True,
+            "renamed": True,
+            "in_txn": True,
+            "view": True,
+            "early": False,
+        }
+
+    @pytest.mark.parametrize(
+        ("entry", "counted"),
+        [
+            (_oplog(100, "shop", drop="x"), 1),
+            (_oplog(200, "shop", dropDatabase=1), 1),
+            (_oplog(150, "shop", renameCollection="shop.x", to="shop.y"), 1),
+            (
+                _oplog(
+                    150,
+                    "admin",
+                    applyOps=[{"op": "c", "ns": "shop.$cmd", "o": {"drop": "x"}}],
+                ),
+                1,
+            ),
+            (_oplog(99, "shop", drop="x"), 0),
+            (_oplog(201, "shop", drop="x"), 0),
+            (_oplog(150, "shop", create="x"), 0),
+            (_oplog(150, "admin", drop="pbmRUsers"), 0),
+            (_oplog(150, "config", drop="x"), 0),
+        ],
+    )
+    def test_drops_and_renames_within_the_backup_count(
+        self, tmp_path: Path, entry: dict[str, Any], counted: int
+    ) -> None:
+        """Count from the start to the last write, PBM's own drops aside."""
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, entry]}
+
+        assert run_manifest_query(tmp_path, world)["ddl_count"] == counted
+
+    @pytest.mark.parametrize(("oldest", "complete"), [(99, True), (100, False)])
+    def test_an_oplog_that_starts_too_late_is_incomplete(
+        self, tmp_path: Path, oldest: int, *, complete: bool
+    ) -> None:
+        """Say whether the oplog reaches back to before the backup's start."""
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST | {"t": oldest}]}
+
+        assert run_manifest_query(tmp_path, world)["oplog_complete"] is complete
+
+    @pytest.mark.parametrize("error", ["MaxTimeMSExpired", "CappedPositionLost"])
+    def test_an_oplog_not_read_in_time_is_incomplete(
+        self, tmp_path: Path, error: str
+    ) -> None:
+        """Write the manifest with the oplog unknown when its one read is cut short."""
+        world = {
+            "databases": {"shop": [{"name": "orders", "type": "collection"}]},
+            "oplog": [_OLDEST],
+            "oplog_error": error,
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["oplog_complete"] is False
+        assert [entry["ns"] for entry in document["namespaces"]] == ["shop.orders"]
+
+    def test_any_other_oplog_error_fails_the_query(self, tmp_path: Path) -> None:
+        """Write no manifest when the oplog cannot be read at all."""
+        world = {
+            "databases": {"shop": []},
+            "oplog": [_OLDEST],
+            "oplog_error": "Unauthorized",
+        }
+
+        with pytest.raises(subprocess.CalledProcessError):
+            run_manifest_query(tmp_path, world)
+
+    def test_a_list_of_names_over_the_cap_is_cut_and_counted(
+        self, tmp_path: Path
+    ) -> None:
+        """Leave names out past the cap, count them all and stay below the output's."""
+        name = "n" * 60_000
+        count = 2 * _MANIFEST_MAX // len(name)
+        world = {
+            "databases": {
+                "shop": [
+                    {
+                        "name": f"{name}{number}",
+                        "type": "collection",
+                        "indexes": [{"name": "_id_", "key": {"_id": 1}}],
+                    }
+                    for number in range(count)
+                ]
+            },
+            "oplog": [_OLDEST],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert 0 < len(document["namespaces"]) < count
+        assert (document["namespace_count"], document["index_count"]) == (count, count)
+        assert document["truncated"] is True
+        assert (tmp_path / "manifest.json").stat().st_size < _OUTPUT_MAX
+
+    def test_a_manifest_over_the_cap_keeps_names_and_counts(
+        self, tmp_path: Path
+    ) -> None:
+        """Drop every option and index once they are too large together."""
+        field = "x" * 60_000
+        count = _MANIFEST_MAX // len(field) + 1
+        world = {
+            "databases": {
+                "shop": [
+                    {
+                        "name": f"c{number}",
+                        "type": "collection",
+                        "indexes": [{"name": "by_field", "key": {field: 1}}],
+                    }
+                    for number in range(count)
+                ]
+            },
+            "oplog": [_OLDEST],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["truncated"] is True
+        assert len(document["namespaces"]) == count
+        assert all(
+            (entry["options"], entry["indexes"], entry["index_count"]) == (None, [], 1)
+            for entry in document["namespaces"]
+        )

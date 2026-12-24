@@ -16,23 +16,33 @@
 """Test the om_backup request models refuse what the steps must never receive."""
 
 import json
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from app.extensions.apps.om_backup.models import (
+    BackupManifestStepWrite,
     BackupStepKind,
+    HostStepObservation,
     HostStepWrite,
     PbmAgentsStepWrite,
+    PbmBackupStartStepWrite,
     PbmConfigApplyStepWrite,
+    PbmDeleteBackupStepWrite,
+    PbmDescribeBackupStepWrite,
     PbmFsCheckStepWrite,
     PbmInstallStepWrite,
     PbmOperationKind,
+    PbmStatusStepWrite,
     PbmUninstallStepWrite,
+    STEPS_BY_KIND,
 )
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
 from tests.app.extensions.apps.om_backup.conftest import (
+    backup_body,
+    BACKUP_NAME,
+    BACKUP_PARAMS,
     CHECK_ID,
     CHECK_TOKEN,
     CONFIG_DOCUMENT,
@@ -585,4 +595,163 @@ class TestFsCheckStepWrite:
         with pytest.raises(ValidationError, match=field):
             _ADAPTER.validate_python(
                 fs_check_body(BackupStepKind.PBM_FS_CHECK_WRITE, params=params)
+            )
+
+
+class TestBackupStepWrite:
+    """Assert each backup step's body admits exactly its own shape."""
+
+    @pytest.mark.parametrize(
+        ("step_kind", "model"),
+        [
+            (BackupStepKind.PBM_STATUS, PbmStatusStepWrite),
+            (BackupStepKind.PBM_BACKUP_START, PbmBackupStartStepWrite),
+            (BackupStepKind.PBM_DESCRIBE_BACKUP, PbmDescribeBackupStepWrite),
+            (BackupStepKind.PBM_DELETE_BACKUP, PbmDeleteBackupStepWrite),
+            (BackupStepKind.BACKUP_MANIFEST, BackupManifestStepWrite),
+        ],
+    )
+    def test_a_backup_body_reads_as_its_step(
+        self, step_kind: BackupStepKind, model: type[BaseModel]
+    ) -> None:
+        """Parse each body into its own model with the parameters it carries."""
+        body = _ADAPTER.validate_python(backup_body(step_kind))
+
+        assert type(body) is model
+        assert body.secret is None
+        assert body.params.model_dump(mode="json") == {
+            "os": "rocky",
+            **BACKUP_PARAMS[step_kind],
+        }
+
+    @pytest.mark.parametrize("step_kind", list(BACKUP_PARAMS))
+    def test_a_backup_step_refuses_a_secret(self, step_kind: BackupStepKind) -> None:
+        """Refuse a secret on a step that reads none, rather than carry it."""
+        with pytest.raises(ValidationError, match="secret"):
+            _ADAPTER.validate_python(backup_body(step_kind, secret=PASSWORD))
+
+    def test_the_backup_kinds_run_their_own_steps(self) -> None:
+        """Pin what a backup and a deletion may dispatch."""
+        assert STEPS_BY_KIND[PbmOperationKind.BACKUP_RUN] == {
+            BackupStepKind.PBM_AGENTS,
+            BackupStepKind.PBM_STATUS,
+            BackupStepKind.PBM_BACKUP_START,
+            BackupStepKind.PBM_DESCRIBE_BACKUP,
+            BackupStepKind.BACKUP_MANIFEST,
+        }
+        assert STEPS_BY_KIND[PbmOperationKind.BACKUP_DELETE] == {
+            BackupStepKind.PBM_DELETE_BACKUP,
+            BackupStepKind.PBM_STATUS,
+        }
+
+    @pytest.mark.parametrize(
+        ("kind", "step_kind"),
+        [
+            (PbmOperationKind.BACKUP_RUN, BackupStepKind.PBM_DELETE_BACKUP),
+            (PbmOperationKind.BACKUP_DELETE, BackupStepKind.PBM_BACKUP_START),
+            (PbmOperationKind.CONFIGURE, BackupStepKind.PBM_BACKUP_START),
+        ],
+    )
+    def test_a_step_of_another_kind_is_refused(
+        self, kind: PbmOperationKind, step_kind: BackupStepKind
+    ) -> None:
+        """Refuse to delete within a backup, or start one within another operation."""
+        with pytest.raises(ValidationError, match="does not run"):
+            _ADAPTER.validate_python(backup_body(step_kind, kind=kind.value))
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "",
+            "--all",
+            "2026-12-09T13:47:28",
+            "2026-12-09T13:47:28Z\n",
+            "2026-12-09T13:47:28Z; id",
+            "$(id)",
+            "\u0662026-12-09T13:47:28Z",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "step_kind", [step for step, params in BACKUP_PARAMS.items() if params]
+    )
+    def test_a_name_that_is_not_a_time_is_refused(
+        self, step_kind: BackupStepKind, name: str
+    ) -> None:
+        """Refuse a name that is not PBM's time form, an option or shell text included."""
+        params = {"os": "rocky", **BACKUP_PARAMS[step_kind], "name": name}
+
+        with pytest.raises(ValidationError, match="name"):
+            _ADAPTER.validate_python(backup_body(step_kind, params=params))
+
+    @pytest.mark.parametrize("value", [-1, 0, 2**32, "$(id)"])
+    @pytest.mark.parametrize("field", ["start_ts", "last_write_ts"])
+    def test_a_time_no_timestamp_holds_is_refused(
+        self, field: str, value: str | int
+    ) -> None:
+        """Refuse a time outside what a BSON timestamp's seconds hold."""
+        step_kind = BackupStepKind.BACKUP_MANIFEST
+        params = {"os": "rocky", **BACKUP_PARAMS[step_kind], field: value}
+
+        with pytest.raises(ValidationError, match=field):
+            _ADAPTER.validate_python(backup_body(step_kind, params=params))
+
+    @pytest.mark.parametrize(
+        ("step_kind", "field"),
+        [(step, field) for step, params in BACKUP_PARAMS.items() for field in params],
+    )
+    def test_a_step_on_one_backup_needs_every_field(
+        self, step_kind: BackupStepKind, field: str
+    ) -> None:
+        """Refuse a body without the backup's name or one of its times."""
+        params = {"os": "rocky", **BACKUP_PARAMS[step_kind]}
+        del params[field]
+
+        with pytest.raises(ValidationError, match=field):
+            _ADAPTER.validate_python(backup_body(step_kind, params=params))
+
+
+class TestBackupStepResult:
+    """Assert a backup step's result is told apart by its kind and carries no more."""
+
+    #: The least each result carries.
+    RESULTS: ClassVar[dict[str, dict[str, Any]]] = {
+        "pbm_status": {
+            "configured": True,
+            "storage_not_initialized": None,
+            "agents": [],
+            "running": None,
+            "snapshots": [],
+        },
+        "pbm_backup_start": {"name": BACKUP_NAME},
+        "pbm_delete_backup": {"absent": True},
+    }
+
+    @pytest.mark.parametrize("kind", list(RESULTS))
+    def test_a_result_reads_back_by_its_kind(self, kind: str) -> None:
+        """Read each result as the model its kind names, whatever else the union holds."""
+        result = {"kind": kind, **self.RESULTS[kind]}
+
+        observation = HostStepObservation.model_validate(
+            {"status": "ok", "detail": None, "task_history_id": 1, "result": result}
+        )
+
+        assert observation.model_dump(mode="json")["result"] == result
+
+    @pytest.mark.parametrize("kind", list(RESULTS))
+    def test_a_result_admits_no_other_field(self, kind: str) -> None:
+        """Refuse a field no result declares, such as the storage's path."""
+        result = {"kind": kind, **self.RESULTS[kind], "storagePath": "s3://bucket"}
+
+        with pytest.raises(ValidationError, match="storagePath"):
+            HostStepObservation.model_validate(
+                {"status": "ok", "detail": None, "task_history_id": 1, "result": result}
+            )
+
+    def test_an_install_result_admits_no_other_field(self) -> None:
+        """Refuse a field the install result does not declare, as every result does."""
+        result = {"form": "encrypted", "path": "/etc/file", "password": "x"}
+
+        with pytest.raises(ValidationError, match="password"):
+            HostStepObservation.model_validate(
+                {"status": "ok", "detail": None, "task_history_id": 1, "result": result}
             )

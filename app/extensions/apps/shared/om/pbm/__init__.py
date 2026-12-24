@@ -58,6 +58,8 @@ from app.extensions.apps.shared.om.pbm.parse import (
     PbmVersion,
     read_pbm_json,
     read_pbm_trailing_json,
+    RESYNC_INIT_FAILED,
+    RESYNC_SUCCEEDED,
     storage_not_initialized,
 )
 
@@ -66,6 +68,8 @@ __all__ = [
     "PBM_BUSY_TEXT",
     "PBM_KNOWN_ERRORS",
     "PBM_UNRECOGNIZED_ERROR",
+    "RESYNC_INIT_FAILED",
+    "RESYNC_SUCCEEDED",
     "PbmAgent",
     "PbmBackup",
     "PbmBackupDescription",
