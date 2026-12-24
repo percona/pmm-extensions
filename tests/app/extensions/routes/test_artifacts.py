@@ -36,6 +36,7 @@ from app.extensions.artifact_constants import (
 )
 from app.extensions.routes.artifacts import (
     _claim_single_use_artifact,
+    _SingleUseFileResponse,
     collect_base_dirs,
     collect_single_use_types,
 )
@@ -340,6 +341,29 @@ class TestClaimSingleUseArtifact:
         assert script.read_bytes() == _STEP_SCRIPT
 
 
+class TestSingleUseFileResponse:
+    """Cover the response that deletes a claimed single-use file once it is sent."""
+
+    pytestmark = pytest.mark.asyncio
+
+    async def test_a_send_that_raises_still_deletes_the_file(self, tmp_path) -> None:
+        """Delete the claimed file when sending the response fails."""
+        claimed = tmp_path / "run_host_step.claimed-0.sh"
+        claimed.write_bytes(_STEP_SCRIPT)
+
+        async def receive() -> dict[str, str]:
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, object]) -> None:
+            raise OSError("connection reset")
+
+        scope = {"type": "http", "method": "GET", "headers": []}
+        with pytest.raises(OSError, match="connection reset"):
+            await _SingleUseFileResponse(claimed)(scope, receive, send)
+
+        assert not claimed.exists()
+
+
 class TestDownloadArtifact:
     """Tests for the GET /artifacts/download/{token} endpoint."""
 
@@ -398,6 +422,40 @@ class TestDownloadArtifact:
         assert first.content == _STEP_SCRIPT
         assert not list(scripts_dir.iterdir())
         assert second.status_code == status.HTTP_404_NOT_FOUND
+
+    @pytest.mark.parametrize(
+        ("range_header", "expected_status"),
+        [
+            ("bytes=0-3", status.HTTP_206_PARTIAL_CONTENT),
+            ("bytes=999999-", status.HTTP_416_RANGE_NOT_SATISFIABLE),
+            ("items=0-3", status.HTTP_400_BAD_REQUEST),
+        ],
+        ids=["satisfiable", "unsatisfiable", "malformed"],
+    )
+    def test_a_ranged_request_consumes_a_single_use_artifact(
+        self, test_client, tmp_path, range_header, expected_status
+    ):
+        """Keep no copy of a step script after a ranged request, whatever it answers."""
+        with patch(_OM_BOOTSTRAP_TEMPDIR_TARGET, return_value=str(tmp_path)):
+            scripts_dir = step_scripts_dir()
+            script = scripts_dir / "run_host_step.sh"
+            script.write_bytes(_STEP_SCRIPT)
+            token = _make_token(
+                {
+                    "type": ARTIFACT_TYPE,
+                    "filename": script.name,
+                    "md5": _md5(_STEP_SCRIPT),
+                }
+            )
+
+            ranged = test_client.get(
+                f"/artifacts/download/{token}", headers={"Range": range_header}
+            )
+            again = test_client.get(f"/artifacts/download/{token}")
+
+        assert ranged.status_code == expected_status
+        assert not list(scripts_dir.iterdir())
+        assert again.status_code == status.HTTP_404_NOT_FOUND
 
     def test_single_use_artifact_refuses_a_link_for_other_content(
         self, test_client, tmp_path

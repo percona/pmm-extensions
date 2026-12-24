@@ -15,6 +15,7 @@
 
 """Define tests for the app.core.exceptions module."""
 
+import pytest
 from fastapi import FastAPI, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
@@ -26,6 +27,7 @@ from app.core.exceptions import (
     HTTPNotFoundException,
     request_validation_exception_handler,
 )
+from app.core.utils.fields import LogLevel
 
 
 def test_http_not_found_exception():
@@ -77,17 +79,22 @@ def test_http_gone_exception_structured_detail():
     assert exc.headers == {"X-Error-Code": "E1"}
 
 
-def test_request_validation_exception_handler_withholds_the_failing_value():
+@pytest.mark.parametrize("path", ["/int", "/enum"], ids=["int-parsing", "enum-lookup"])
+def test_request_validation_exception_handler_withholds_the_failing_value(path: str):
     """Assert a 422 keeps each error's location and message but not its value."""
     app = FastAPI()
     app.exception_handler(RequestValidationError)(request_validation_exception_handler)
 
-    @app.post("/validate")
-    async def _validate(payload: dict[str, int]) -> None:
+    @app.post("/int")
+    async def _validate_int(payload: dict[str, int]) -> None:
         """Reject a malformed body through FastAPI's own validation."""
 
-    canary = "canary-not-an-int"
-    response = TestClient(app).post("/validate", json={"n": canary})
+    @app.post("/enum")
+    async def _validate_enum(payload: dict[str, LogLevel]) -> None:
+        """Reject a body through a project Enum field's own validator."""
+
+    canary = "canary-not-a-value"
+    response = TestClient(app).post(path, json={"n": canary})
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
     detail = response.json()["detail"]
