@@ -28,6 +28,7 @@ from aioresponses import aioresponses
 
 from app.core.encryption import decrypt, is_encrypted
 from app.core.requests.remote_api import RemoteAPI
+from app.core.security import crypto_timestamp_serializer
 from app.tasks.execution_request_secrets import (
     ARGS_LEAF,
     CONFIG_LEAF,
@@ -464,6 +465,7 @@ class TestWithholdDownloadReference:
     """Cover the response-side removal of a run's script download reference."""
 
     _DIGEST = "0" * 32
+    _TOKEN = crypto_timestamp_serializer.dumps({"filename": "step.sh"}, salt="test")
 
     @staticmethod
     def _document() -> dict[str, Any]:
@@ -475,7 +477,8 @@ class TestWithholdDownloadReference:
         document["meta"].update(
             {
                 "snippet_source": (
-                    "https://pmm/extensions/artifacts/download/eyJ0eXBlIjoic3RlcCJ9.aB3x.c2ln"
+                    "https://pmm/extensions/artifacts/download/"
+                    f"{TestWithholdDownloadReference._TOKEN}"
                 ),
                 "md5_checksum": TestWithholdDownloadReference._DIGEST,
                 "_snippet_filename": "step.sh",
@@ -587,12 +590,20 @@ class TestWithholdDownloadReference:
             ),
             (
                 {
-                    "snippet_source": "https://u/artifacts/download/t.k",
+                    "snippet_source": f"https://u/artifacts/download/{_TOKEN}",
                     "md5_checksum": _DIGEST,
                 },
-                ("https://u/artifacts/download/t.k", _DIGEST, "t.k"),
+                (f"https://u/artifacts/download/{_TOKEN}", _DIGEST, _TOKEN),
             ),
             ({"snippet_source": "https://u/step.sh"}, ("https://u/step.sh",)),
+            (
+                {"snippet_source": "https://u/artifacts/download/e"},
+                ("https://u/artifacts/download/e",),
+            ),
+            (
+                {"snippet_source": "https://u/artifacts/download/t.k.signature"},
+                ("https://u/artifacts/download/t.k.signature",),
+            ),
             ({"snippet_source": "https://[u/artifacts/download/t.k"}, ()),
             ({"snippet_source": "u/artifacts/download/t.k"}, ()),
             ({"md5_checksum": "d"}, ()),
@@ -603,6 +614,8 @@ class TestWithholdDownloadReference:
             "no-path",
             "with-token",
             "other-url",
+            "short-download-segment",
+            "short-signature",
             "unparseable-url",
             "relative-url",
             "malformed-checksum",
@@ -622,8 +635,9 @@ class TestWithholdDownloadReference:
             {"snippet_source": "https://example/step.sh"},
             {"md5_checksum": "e"},
             {"snippet_source": "e"},
+            {"snippet_source": "https://example/artifacts/download/e"},
         ],
-        ids=["other-url", "malformed-checksum", "relative-url"],
+        ids=["other-url", "malformed-checksum", "relative-url", "short-token"],
     )
     def test_a_value_of_another_form_is_dropped_and_rewrites_no_text(self, reference):
         """Assert such a value leaves ``meta`` but stays quoted where it occurs.
@@ -640,6 +654,29 @@ class TestWithholdDownloadReference:
         assert published["meta"]["_snippet_filename"] == "step.sh"
         assert published["target"] == "node-1"
         assert published["tracking"] == document["tracking"]
+
+    def test_replaces_a_quote_in_a_mapping_key(self):
+        """Assert a reference used as a key in nested ``meta`` is withheld too."""
+        document = self._document()
+        source = document["meta"]["snippet_source"]
+        document["meta"]["downloads"] = {source: "failed", "other": "ok"}
+
+        published = withhold_download_reference(document)
+
+        assert published["meta"]["downloads"] == {
+            WITHHELD_PLACEHOLDER: "failed",
+            "other": "ok",
+        }
+        assert source not in json.dumps(published)
+
+    def test_keys_that_read_the_same_once_rewritten_keep_the_later_value(self):
+        """Assert a rewritten key colliding with another keeps the later value."""
+        value = {"x-secret": 1, f"x-{WITHHELD_PLACEHOLDER}": 2, 3: "secret"}
+
+        assert withhold_quoted_values(value, ("secret",)) == {
+            f"x-{WITHHELD_PLACEHOLDER}": 2,
+            3: WITHHELD_PLACEHOLDER,
+        }
 
     def test_leaves_values_other_than_strings_alone(self):
         """Assert numbers, booleans and ``None`` survive the replacement."""

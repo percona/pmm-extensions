@@ -165,6 +165,11 @@ _ARTIFACT_DOWNLOAD_PARENT: Final = ("artifacts", "download")
 #: An MD5 hex digest, the form a script checksum takes in ``meta``.
 _MD5_HEX_DIGEST: Final = re.compile(r"[0-9a-fA-F]{32}")
 
+#: The form of a token ``crypto_timestamp_serializer`` signs: three base64url
+#: segments joined by dots, the first optionally led by a dot, the last a
+#: signature of at least the 27 characters an HMAC-SHA1 digest encodes to.
+_SIGNED_TOKEN: Final = re.compile(r"\.?[\w-]+\.[\w-]+\.[\w-]{27,}", re.ASCII)
+
 #: What a log line shows in place of a protected leaf's value.
 REDACTED_LEAF: Final = "<redacted>"
 
@@ -334,9 +339,10 @@ def withheld_download_values(meta: Mapping[str, Any] | None) -> tuple[str, ...]:
     of another form, such as a one-letter checksum, never rewrites text that
     merely contains it: the URL under :data:`SNIPPET_SOURCE_META_KEY` when it is
     absolute, the checksum under :data:`MD5_CHECKSUM_META_KEY` when it is an MD5
-    hex digest, and the signed token ending an artifact download URL. The token
-    is returned on its own so a quote of the URL in another form, such as under
-    another host after a redirect, still withholds it.
+    hex digest, and the token ending an artifact download URL when it has the
+    form of a signed token. The token is returned on its own so a quote of the
+    URL in another form, such as under another host after a redirect, still
+    withholds it.
 
     :param meta: The run's execution-request ``meta``, or ``None`` when it has none.
     :return: The URL, the checksum and the token, in that order, each only when
@@ -355,9 +361,10 @@ def withheld_download_values(meta: Mapping[str, Any] | None) -> tuple[str, ...]:
 def withhold_quoted_values(value: Any, withheld: Sequence[str]) -> Any:
     """Return ``value`` with every quote of a withheld string replaced.
 
-    Strings nested in mappings and lists are rewritten too, so the text an
-    executor recorded about a run, such as an event naming the URL a download
-    failed from, quotes none of them.
+    Strings nested in mappings and lists, a mapping's keys included, are
+    rewritten too, so the text an executor recorded about a run, such as an
+    event naming the URL a download failed from, quotes none of them. Two keys
+    that read the same once rewritten keep the later one's value.
 
     :param value: A JSON-shaped value: a string, a mapping, a list or a scalar.
     :param withheld: The strings to replace with :data:`WITHHELD_PLACEHOLDER`.
@@ -371,7 +378,9 @@ def withhold_quoted_values(value: Any, withheld: Sequence[str]) -> Any:
             return value
         case Mapping():
             return {
-                key: withhold_quoted_values(item, withheld)
+                withhold_quoted_values(key, withheld): withhold_quoted_values(
+                    item, withheld
+                )
                 for key, item in value.items()
             }
         case list():
@@ -426,7 +435,7 @@ def _download_url_parts(url: str) -> tuple[str, str]:
 
     :param url: The value under :data:`SNIPPET_SOURCE_META_KEY`.
     :return: ``url`` when it is an absolute URL, and its last path segment when it
-        is an artifact download URL.
+        is an artifact download URL ending in a signed token.
     """
     try:
         parts = urlsplit(url)
@@ -435,8 +444,10 @@ def _download_url_parts(url: str) -> tuple[str, str]:
     if not (parts.scheme and parts.netloc):
         return "", ""
     path = PurePosixPath(parts.path)
-    is_download = path.parent.parts[-2:] == _ARTIFACT_DOWNLOAD_PARENT
-    return url, path.name if is_download else ""
+    is_token = path.parent.parts[-2:] == _ARTIFACT_DOWNLOAD_PARENT and bool(
+        _SIGNED_TOKEN.fullmatch(path.name)
+    )
+    return url, path.name if is_token else ""
 
 
 def _copy_with_leaf_sites(
