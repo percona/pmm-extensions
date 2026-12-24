@@ -22,6 +22,7 @@ under the test's temp directory, so file modes are read from disk, and the dispa
 receipt lives in the real in-memory session.
 """
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -30,18 +31,23 @@ import shutil
 import subprocess
 import time
 from collections.abc import AsyncIterator, Iterator
+from datetime import timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 from fastapi import status
 from pydantic import SecretStr
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.testclient import TestClient
 
 from app.api.deps import get_current_user, require_minimum_role_for_unsafe_methods
 from app.core.auth.providers.casdoor.models import CasdoorUser
+from app.core.db.utils import advisory_lock_key, pg_advisory_xact_lock
 from app.core.exceptions import (
     HTTPBadGatewayException,
     HTTPBadRequestException,
@@ -59,6 +65,7 @@ from app.extensions.apps.shared.om.exec_artifact import (
     ROOT_INTERPRETER,
     ScriptScratch,
     step_stdout,
+    SUBMIT_LOCK_NAMESPACE,
     SWEEP_SLACK_S,
     TargetUnavailableError,
     TIMEOUT_GUARD_VAR,
@@ -87,6 +94,10 @@ _SUBMISSION = "5"
 _PRIVATE_FILE = 0o600
 _PRIVATE_DIR = 0o700
 _TIMEOUT_S = 90
+#: The most a race between two submits may take before the test gives up on it.
+_RACE_TIMEOUT_S = 60
+#: How long the first submit of a race is held, for the second to reach the lock.
+_OVERLAP_S = 0.5
 _TARGET = ExecutorTarget(identifier="node00")
 _URL = "https://extensions.test/artifacts/download/t"
 _DIGEST = hashlib.md5(b"script", usedforsecurity=False).hexdigest()
@@ -878,6 +889,27 @@ class TestSubmit:
         assert receipt.submission_id == str(_HISTORY_ID)
 
     @pytest.mark.asyncio
+    async def test_a_submission_recorded_meanwhile_is_read_again(
+        self, scratch: ScriptScratch, session: AsyncSession
+    ) -> None:
+        """Return the submission stored now, not the one the session loaded before."""
+        receipt = await _receipt(session)
+        await session.connection()
+        async with AsyncSession(session.bind, expire_on_commit=False) as other:
+            stored = await other.get_one(OmDispatchReceipt, receipt.id)
+            stored.submission_id = _SUBMISSION
+            await other.commit()
+        assert receipt.submission_id is None
+
+        with patch.object(exec_artifact, "post_task_execution", _post(1)) as post:
+            submission_id = await ExecArtifactRunner(
+                session, history_lookup_api(), None, scratch
+            ).submit(receipt.executor_token, _TARGET, ["true"])
+
+        assert submission_id == _SUBMISSION
+        post.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_an_adopted_job_posts_and_writes_nothing(
         self, scratch: ScriptScratch, session: AsyncSession
     ) -> None:
@@ -926,6 +958,201 @@ class TestSubmit:
         await runner.cleanup_submission("999")
 
         assert (scratch.directory() / scratch.filename(receipt.executor_token)).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_lock_that_cannot_be_taken_is_unavailable(
+    scratch: ScriptScratch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Answer 503, log the failure and ask nothing of the Tasks API."""
+    tasks_api = history_lookup_api()
+    engine = create_async_engine("postgresql+asyncpg://user@127.0.0.1:1/none")
+    async with AsyncSession(engine) as session:
+        with pytest.raises(HTTPServiceUnavailableException):
+            await ExecArtifactRunner(session, tasks_api, None, scratch).submit(
+                str(uuid4()), _TARGET, ["true"]
+            )
+    await engine.dispose()
+
+    assert "The submission lock could not be taken" in caplog.text
+    tasks_api.get.assert_not_awaited()
+
+
+@pytest.mark.postgres
+@pytest.mark.xdist_group("shared_postgres_db")
+class TestOverlappingSubmits:
+    """Submit one token from two sessions at once, on real PostgreSQL."""
+
+    @pytest.mark.asyncio
+    async def test_two_calls_dispatch_one_job(
+        self,
+        scratch: ScriptScratch,
+        postgres_session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Return the first call's submission from the second, which posts nothing."""
+        tasks = _QueueingTasks(lose_answers=0)
+        posting, answer = asyncio.Event(), asyncio.Event()
+
+        async def slow_execute(*args: Any) -> int:
+            """Queue the job only once the test lets the Tasks API answer."""
+            posting.set()
+            await answer.wait()
+            return await tasks.execute(*args)
+
+        async with (
+            postgres_session_maker() as first,
+            postgres_session_maker() as second,
+        ):
+            token = (await _receipt(first)).executor_token
+            with (
+                patch.object(
+                    exec_artifact, "build_artifact_download_url", return_value=_URL
+                ),
+                patch.object(exec_artifact, "post_task_execution", slow_execute),
+            ):
+                submits = [
+                    asyncio.create_task(
+                        ExecArtifactRunner(session, tasks.client, None, scratch).submit(
+                            token, _TARGET, ["true"]
+                        )
+                    )
+                    for session in (first, second)
+                ]
+                await asyncio.wait_for(posting.wait(), _RACE_TIMEOUT_S)
+                await asyncio.sleep(_OVERLAP_S)
+                answer.set()
+                submissions = await asyncio.wait_for(
+                    asyncio.gather(*submits), _RACE_TIMEOUT_S
+                )
+
+        assert list(tasks.jobs) == [_HISTORY_ID]
+        assert submissions == [str(_HISTORY_ID)] * 2
+
+    @pytest.mark.asyncio
+    async def test_a_wait_past_the_bound_is_unavailable(
+        self,
+        scratch: ScriptScratch,
+        postgres_session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Answer 503 and dispatch nothing while the lock stays held, then submit."""
+        async with (
+            postgres_session_maker() as holder,
+            postgres_session_maker() as session,
+        ):
+            token = (await _receipt(session)).executor_token
+            runner = ExecArtifactRunner(session, history_lookup_api(), None, scratch)
+            with (
+                patch.object(
+                    exec_artifact, "build_artifact_download_url", return_value=_URL
+                ),
+                patch.object(
+                    exec_artifact, "post_task_execution", _post(_HISTORY_ID)
+                ) as post,
+                patch.object(
+                    exec_artifact, "_SUBMIT_MAX_WAIT", timedelta(milliseconds=100)
+                ),
+            ):
+                async with pg_advisory_xact_lock(
+                    holder,
+                    SUBMIT_LOCK_NAMESPACE,
+                    advisory_lock_key(token),
+                    max_wait=timedelta(seconds=5),
+                ):
+                    with pytest.raises(HTTPServiceUnavailableException):
+                        await runner.submit(token, _TARGET, ["true"])
+                    post.assert_not_awaited()
+                assert await runner.submit(token, _TARGET, ["true"]) == str(_HISTORY_ID)
+
+    @pytest.mark.asyncio
+    async def test_a_lock_lost_before_the_dispatch_dispatches_nothing(
+        self,
+        scratch: ScriptScratch,
+        postgres_session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Answer 503 when the lock's connection ends during the job lookup."""
+        tasks_api = history_lookup_api()
+        lookup = tasks_api.get.return_value
+
+        async with (
+            postgres_session_maker() as session,
+            postgres_session_maker() as admin,
+        ):
+            token = (await _receipt(session)).executor_token
+
+            async def end_the_lock(*_args: Any, **_kwargs: Any) -> Any:
+                """End every backend holding an advisory lock, then answer."""
+                ended = await admin.exec(
+                    text(
+                        "SELECT pg_terminate_backend(pid) FROM pg_locks "
+                        "WHERE locktype = 'advisory' AND classid = :namespace"
+                    ),
+                    params={"namespace": SUBMIT_LOCK_NAMESPACE},
+                )
+                assert ended.all() == [(True,)]
+                return lookup
+
+            tasks_api.get = AsyncMock(side_effect=end_the_lock)
+            with (
+                patch.object(
+                    exec_artifact, "build_artifact_download_url", return_value=_URL
+                ),
+                patch.object(
+                    exec_artifact, "post_task_execution", _post(_HISTORY_ID)
+                ) as post,
+                pytest.raises(HTTPServiceUnavailableException),
+            ):
+                await ExecArtifactRunner(session, tasks_api, None, scratch).submit(
+                    token, _TARGET, ["true"]
+                )
+
+        tasks_api.get.assert_awaited_once()
+        post.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_job_queued_by_a_cancelled_call_is_adopted_by_the_next(
+        self,
+        scratch: ScriptScratch,
+        postgres_session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Adopt the job of a call cancelled before it recorded the submission."""
+        tasks = _QueueingTasks(lose_answers=0)
+        queued = asyncio.Event()
+
+        async def hang_after_queueing(*args: Any) -> int:
+            """Queue the job and never answer."""
+            await tasks.execute(*args)
+            queued.set()
+            return await asyncio.get_running_loop().create_future()
+
+        async with (
+            postgres_session_maker() as first,
+            postgres_session_maker() as second,
+        ):
+            token = (await _receipt(first)).executor_token
+            with (
+                patch.object(
+                    exec_artifact, "build_artifact_download_url", return_value=_URL
+                ),
+                patch.object(exec_artifact, "post_task_execution", hang_after_queueing),
+            ):
+                dying = asyncio.create_task(
+                    ExecArtifactRunner(first, tasks.client, None, scratch).submit(
+                        token, _TARGET, ["true"]
+                    )
+                )
+                await asyncio.wait_for(queued.wait(), _RACE_TIMEOUT_S)
+                dying.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await dying
+                submission_id = await asyncio.wait_for(
+                    ExecArtifactRunner(second, tasks.client, None, scratch).submit(
+                        token, _TARGET, ["true"]
+                    ),
+                    _RACE_TIMEOUT_S,
+                )
+
+        assert list(tasks.jobs) == [_HISTORY_ID]
+        assert submission_id == str(_HISTORY_ID)
 
 
 def _tasks_api(payload: dict[str, object] | Exception) -> AsyncMock:

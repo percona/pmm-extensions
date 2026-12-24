@@ -145,6 +145,9 @@ async def dispatch_backup_host_step(
         descriptor, or a cancelled key.
     :raises HTTPBadGatewayException: When the Tasks API's history lookup answers out
         of contract.
+    :raises HTTPServiceUnavailableException: When another request under the same key
+        still submits the step, or the lock that orders them cannot be taken or was
+        lost; this request dispatched nothing.
     :raises HTTPException: Propagated from the Tasks API when it refuses the history
         lookup, or the dispatch for any other reason, or from the URL signer when no
         base URL is configured.

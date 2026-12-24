@@ -33,7 +33,7 @@ import pytest
 from fastapi import status
 from fastapi.routing import APIRoute
 from pydantic import SecretStr
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.deps import (
@@ -43,6 +43,7 @@ from app.api.deps import (
 )
 from app.core.auth.models import UserRole
 from app.core.auth.providers.casdoor.models import CasdoorUser
+from app.core.db.utils import AdvisoryLockTimeoutError
 from app.core.exceptions import HTTPBadRequestException, HTTPNotFoundException
 from app.extensions.apps.om_backup.api_routes import (
     dispatch_backup_host_step,
@@ -58,12 +59,14 @@ from app.extensions.apps.om_backup.models import (
 )
 from app.extensions.apps.om_backup.scripts import connection_uri, REPORT_PREFIX
 from app.extensions.apps.shared.om import exec_artifact
-from app.extensions.apps.shared.om.dispatch import HostStepDispatch
+from app.extensions.apps.shared.om.dispatch import HostStepDispatch, HostStepRequest
 from app.extensions.apps.shared.om.exec_artifact import (
+    ExecArtifactRunner,
     STDOUT_STREAM,
     SWEEP_SLACK_S,
     TargetUnavailableError,
 )
+from app.extensions.apps.shared.om.executor_adapter import ExecutorTarget
 from app.extensions.apps.shared.om.host_step import (
     HostStepRefusalReason,
     HostStepStatus,
@@ -360,6 +363,47 @@ class TestDispatch:
         assert body["submission_id"] is None
         assert body["refusal"]["kind"] == StepResultKind.BLOCKED.value
         assert body["refusal"]["reason"] == HostStepRefusalReason.PRIVILEGE.value
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            AdvisoryLockTimeoutError("busy"),
+            OperationalError("SELECT 1", {}, Exception("gone")),
+            ConnectionRefusedError("refused"),
+        ],
+        ids=["held", "database-error", "no-connection"],
+    )
+    def test_a_submission_that_cannot_be_locked_is_unavailable(
+        self, admin_user: CasdoorUser, session: AsyncSession, failure: Exception
+    ) -> None:
+        """Answer 503, not the refused dispatch's 409, and post no job."""
+        tasks_api = fake_tasks_api()
+
+        async def submit_through(
+            _session: AsyncSession,
+            runner: ExecArtifactRunner,
+            request: HostStepRequest,
+            *,
+            target: ExecutorTarget,
+            **_recorded: Any,
+        ) -> HostStepDispatch:
+            """Submit the recorded step through the route's own runner."""
+            submission_id = await runner.submit(str(uuid4()), target, request.argv)
+            return HostStepDispatch(submission_id=submission_id, refusal=None)
+
+        with (
+            patch(_DISPATCH, submit_through),
+            patch.object(
+                exec_artifact, "pg_advisory_xact_lock", side_effect=failure
+            ) as lock,
+        ):
+            response = _client(admin_user, session, tasks_api).post(
+                f"{BASE}/host-steps", json=plain_body(BackupStepKind.PBM_AGENTS)
+            )
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        lock.assert_called_once()
+        tasks_api.post.assert_not_called()
 
     @pytest.mark.parametrize(
         "body",

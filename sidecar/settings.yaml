@@ -132,7 +132,8 @@ default:
   #   fence writes REFERENCE_FENCE_MAX_WRITERS in tasks     5
   #   fence batches  1 per child running collection         4
   #   override refresh  1 each in standalone tasks and inventory   2
-  #                                                total  193 of 200
+  #   step submits  1 per step being dispatched in extensions       5
+  #                                                total  198 of 200
   # Both extensions and beat reach a service-DB engine they do not own: extensions imports the
   # tasks one through periodic_tasks, and beat loads the worker's task modules
   # because celery beat runs init_worker() before starting the scheduler.
@@ -142,10 +143,14 @@ default:
   # the tasks process admits at most REFERENCE_FENCE_MAX_WRITERS of them at once.
   # The two override-refresh engines are capped at POOL_SIZE 1 + MAX_OVERFLOW 0
   # by code, not by this profile.
+  # A dispatched om_backup step holds its submission-lock connection beside its
+  # pooled one, so the pool bounds how many dispatch at once.
   # Not in the total: the four schema one-shots add 4 at boot, and every sync
-  # claim that arrives while another holds the lock briefly opens one more.
+  # claim that arrives while another holds the lock briefly opens one more. A step
+  # submission that waits for its lock or for a pooled connection opens one too, for
+  # at most 5 s and 10 s.
   # Each worker child above WORKER_CONCURRENCY: 4 costs another 27, so a fifth
-  # child (220) would not fit and 4 is the most the 10% policy allows.
+  # child (225) would not fit and 4 is the most the 10% policy allows.
   DATABASE: &shared_database
     ENGINE: postgresql
     HOST: pmm-server
