@@ -49,6 +49,7 @@ from app.core.encryption import decrypt, is_encrypted
 from app.core.exceptions import HTTPBadRequestException, HTTPConflictException
 from app.core.pagination import DEFAULT_PAGINATION_LIMIT
 from app.core.pmm import _background_tasks
+from app.core.security import crypto_timestamp_serializer
 from app.core.settings_override.lifecycle import publish_snapshot
 from app.core.utils import utc_now
 from app.core.utils.date_time import make_datetime_utc
@@ -4081,7 +4082,9 @@ class TestExecutionRequestEncryptionOverHTTP:
         assert body["execution_request"]["meta"]["args"] == WITHHELD_ARGS_PLACEHOLDER
         assert body["execution_request"]["meta"]["config"] == self._CONFIG
 
-    _SOURCE = "https://pmm/extensions/artifacts/download/eyJmaWxlIjoic3RlcCJ9.Qw9z.c2ln"
+    _SOURCE = "https://pmm/extensions/artifacts/download/" + (
+        crypto_timestamp_serializer.dumps({"filename": "step.sh"}, salt="test")
+    )
     _MD5 = "0123456789abcdef0123456789abcdef"
     _SCRIPT = "step.sh"
 
