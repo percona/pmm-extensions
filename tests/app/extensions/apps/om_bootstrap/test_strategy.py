@@ -13,9 +13,14 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Assert the strategy module's own derived values: host status and the seed host."""
+"""Assert the strategy module's derived values and BootstrapSpec's path shape.
+
+A host's status comes from its steps, not a stored field; the seed host follows the
+member settings; a spec refuses a data or log path that rollback could misread.
+"""
 
 import pytest
+from pydantic import ValidationError
 
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
@@ -27,6 +32,7 @@ from app.extensions.apps.om_bootstrap.strategy import (
     StepRecord,
     StepStatus,
 )
+from tests.app.extensions.apps.om_bootstrap.factories import BootstrapSpecFactory
 
 
 def _state(*statuses: StepStatus) -> HostBootstrapState:
@@ -167,3 +173,14 @@ class TestBootstrapSpecSeedHost:
         assert spec.seed_host == "node01"
         assert spec.member_config("node00").priority == 0
         assert spec.member_config("node01") == MemberConfig()
+
+
+class TestBootstrapSpecPaths:
+    """Hold a spec rebuilt from a stored run to the shape a new run's request has."""
+
+    @pytest.mark.parametrize("field", ["data_path", "log_path"])
+    @pytest.mark.parametrize("path", ["/var", "/srv/db/..", "/var/lib/./mongo"])
+    def test_rejects_a_path_rollback_could_misread(self, field: str, path: str) -> None:
+        """Refuse a path of one segment, or one with a ``.`` or ``..`` segment."""
+        with pytest.raises(ValidationError, match=field):
+            BootstrapSpecFactory.build(**{field: path})
