@@ -65,7 +65,11 @@ from app.core.utils.fields import UTCDatetime
 from app.extensions.apps.framework.api import schema_endpoint
 from app.extensions.apps.om_bootstrap.crud import BootstrapRunManager
 from app.extensions.apps.om_bootstrap.deps import LockedRun
-from app.extensions.apps.om_bootstrap.dispatch import cleanup_run_scripts, dispatch_step
+from app.extensions.apps.om_bootstrap.dispatch import (
+    cleanup_run_scripts,
+    dispatch_step,
+    sweep_expired_step_scripts,
+)
 from app.extensions.apps.om_bootstrap.models import BootstrapRun, BootstrapRunStatus
 from app.extensions.apps.om_bootstrap.persistence import (
     dump_host_states,
@@ -428,10 +432,17 @@ async def _dispatch_and_record(
         attempt, and the stepper retries indefinitely with no failure ever
         reaching a caller.
     """
+    attempt = step.attempt_count + 1
     try:
         with tasks_api.auth(get_internal_token()):
             task_history_id = await dispatch_step(
-                tasks_api, request, str(run.id), target_host, step.name, action
+                tasks_api,
+                request,
+                str(run.id),
+                target_host,
+                step.name,
+                action,
+                attempt=attempt,
             )
     except (HTTPException, RuntimeError, aiohttp.ClientError, OSError) as exc:
         detail = exc.detail if isinstance(exc, HTTPException) else str(exc) or repr(exc)
@@ -442,7 +453,7 @@ async def _dispatch_and_record(
                 "finished_at": utc_now(),
                 "detail": f"Failed to dispatch: {detail}",
                 "task_history_id": None,
-                "attempt_count": step.attempt_count + 1,
+                "attempt_count": attempt,
             }
         )
     return step.model_copy(
@@ -452,7 +463,7 @@ async def _dispatch_and_record(
             "finished_at": None,
             "detail": None,
             "task_history_id": task_history_id,
-            "attempt_count": step.attempt_count + 1,
+            "attempt_count": attempt,
         }
     )
 
@@ -621,7 +632,10 @@ async def get_bootstrap_run(
     means PMM's driver always sees a step's real outcome on its very next poll,
     not after waiting for a separate schedule to catch up. The run is read under
     its row lock, like every writing route (see the module docstring), since a
-    reconcile may write it back.
+    reconcile may write it back. Every read also sweeps expired step scripts
+    (:func:`~app.extensions.apps.om_bootstrap.dispatch.sweep_expired_step_scripts`),
+    so a script left by a run that stopped making progress goes once PMM's driver
+    polls again, without waiting for another dispatch.
 
     :param run: The path's run, read under its row lock.
     :param session: The database session.
@@ -630,6 +644,7 @@ async def get_bootstrap_run(
     :raises HTTPNotFoundException: When there is no such run.
     :return: The run, with current step status.
     """
+    await asyncio.to_thread(sweep_expired_step_scripts)
     with tasks_client.auth(get_internal_token()):
         changed = await reconcile_run(tasks_client, run)
     if changed:
