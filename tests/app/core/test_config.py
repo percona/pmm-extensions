@@ -1143,6 +1143,24 @@ def test_shipped_profile_resolves_the_bounded_pool_defaults():
         assert database.pool_engine_kwargs == {"pool_pre_ping": True}
 
 
+def test_internal_token_refusal_through_a_proxy_is_on_by_default():
+    """Assert the declared default refuses the internal token on a forwarded request."""
+    field = Settings.model_fields["EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED"]
+
+    assert field.default is False
+
+
+@pytest.mark.parametrize("profile", ["default", "development", "production_docker"])
+def test_repository_profiles_keep_the_internal_token_refusal_on(profile: str):
+    """Assert every ``settings.yaml`` profile resolves the refusal on.
+
+    :param profile: The profile block, which inherits ``default``.
+    """
+    source = YamlPrefixConfigSettingsSource(Settings, prefixes=(profile,))
+
+    assert source.yaml_data["EXTENSIONS_INTERNAL_TOKEN_ALLOW_FORWARDED"] is False
+
+
 @pytest.mark.parametrize(
     "dotenv_lines",
     [
