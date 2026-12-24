@@ -83,6 +83,10 @@ from app.tasks.deps import (
     validate_chain_task_names,
 )
 from app.tasks.execution.exceptions import TaskNotStartedInExecutorError
+from app.tasks.execution_request_secrets import (
+    withheld_download_values,
+    withhold_quoted_values,
+)
 from app.tasks.logs.log_reader import has_legacy_logs, iter_task_history_logs
 from app.tasks.models import (
     ExecutionEvent,
@@ -536,9 +540,24 @@ async def list_task_history_events(
     executor: TaskExecutor,
     task_history: TaskHistoryWithTaskDep,
 ) -> list[ExecutionEvent]:
-    """Return structured execution events from executor tracking (oldest first)."""
+    """Return structured execution events from executor tracking (oldest first).
+
+    An event's description never quotes the run's script download URL, the token
+    in it, or the script's checksum, which the history responses withhold too:
+    ``<withheld>`` stands in.
+
+    :param executor: Executor whose tracking the events are read from.
+    :param task_history: The task history whose events to return.
+    :return: The run's events, oldest first.
+    """
     logger.debug("Requesting execution events for task history %s", task_history.id)
-    return executor.get_events(task_history)
+    withheld = withheld_download_values(task_history.execution_request.meta)
+    return [
+        event.model_copy(
+            update={"description": withhold_quoted_values(event.description, withheld)}
+        )
+        for event in executor.get_events(task_history)
+    ]
 
 
 @router.get(
