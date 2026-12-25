@@ -402,6 +402,38 @@ class TestTriggerRunValidation:
 
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
+    @pytest.mark.parametrize("field", ["data_path", "log_path"])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/var",
+            "/srv/db/..",
+            "/var/lib/./mongo",
+            "/srv/../var/lib",
+            "/var/lib/mongo/",
+        ],
+    )
+    def test_rejects_a_path_rollback_could_misread(
+        self, regular_user: CasdoorUser, session: AsyncSession, field: str, path: str
+    ) -> None:
+        """Reject a path of one segment, or one with a ``.`` or ``..`` segment."""
+        response = api_client(regular_user, session).post(
+            f"{BASE}/runs", json=self._payload(**{field: path})
+        )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    @pytest.mark.parametrize("path", ["/srv/.mongo", "/srv/..mongo", "/srv/mongo.."])
+    def test_accepts_a_segment_that_only_starts_or_ends_with_dots(
+        self, regular_user: CasdoorUser, session: AsyncSession, path: str
+    ) -> None:
+        """Accept a directory name with dots that is neither ``.`` nor ``..``."""
+        response = api_client(regular_user, session).post(
+            f"{BASE}/runs", json=self._payload(data_path=path)
+        )
+
+        assert response.status_code == status.HTTP_201_CREATED
+
     def test_accepts_a_full_patch_version(
         self, regular_user: CasdoorUser, session: AsyncSession
     ) -> None:
@@ -682,6 +714,28 @@ class TestDispatchRunStep:
         step = next(s for s in body["hosts"][0]["steps"] if s["name"] == "pre_check")
         assert step["status"] == "running"
         assert step["task_history_id"] == FAKE_TASK_HISTORY_ID
+
+    @pytest.mark.asyncio
+    async def test_refuses_a_run_stored_with_a_path_new_runs_reject(
+        self, regular_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Answer 409 naming the path, and post nothing to Tasks, for a run made before the rule.
+
+        :class:`TestCancelRun` sees a stop posted through the same client.
+        """
+        run = await self._seed_run(session)
+        run.data_path = "/srv/db/.."
+        run = await BootstrapRunManager.save(session, run)
+        tasks_api = _fake_tasks_api()
+        tasks_api.post = AsyncMock(return_value=None)
+
+        response = api_client(regular_user, session, tasks_api).post(
+            f"{BASE}/runs/{run.id}/hosts/node00/steps/pre_check:dispatch"
+        )
+
+        assert response.status_code == status.HTTP_409_CONFLICT
+        assert "data_path" in response.json()["detail"]
+        tasks_api.post.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_pre_check_resolves_every_member_of_the_run(
@@ -1144,7 +1198,8 @@ class TestDispatchRollbackStep:
                             host="node00",
                             steps=[
                                 StepRecord(
-                                    name="install_package", status=StepStatus.FAILED
+                                    name="configure_repository",
+                                    status=StepStatus.FAILED,
                                 )
                             ],
                             rollback_steps=[StepRecord(name="stop_service")],
@@ -1180,7 +1235,7 @@ class TestDispatchRollbackStep:
     async def test_skips_a_rollback_step_on_a_host_the_run_never_touched(
         self, regular_user: CasdoorUser, session: AsyncSession
     ) -> None:
-        """Record skipped, without dispatching, when install_package never ran."""
+        """Record skipped, without dispatching, when configure_repository never ran."""
         run = await BootstrapRunManager.save(
             session,
             BootstrapRunFactory.build(
@@ -1194,7 +1249,7 @@ class TestDispatchRollbackStep:
                                     status=StepStatus.FAILED,
                                     attempt_count=1,
                                 ),
-                                StepRecord(name="install_package"),
+                                StepRecord(name="configure_repository"),
                             ],
                             rollback_steps=[StepRecord(name="stop_service")],
                         )

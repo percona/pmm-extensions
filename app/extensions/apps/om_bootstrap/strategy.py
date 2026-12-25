@@ -98,6 +98,16 @@ class OperatingSystem(StrEnum):
 #: create time with a 422 rather than written to the file escaped.
 NO_CONTROL_CHARS_PATTERN = r"^[^\s\x00-\x1f]+$"
 
+#: An absolute path of at least two segments, none of them ``.`` or ``..``, without
+#: whitespace or NUL, for ``data_path`` and ``log_path``. Rollback removes what a run
+#: created on them and empties a data directory the host already had: one segment is
+#: a typo away from a load-bearing directory such as ``/var``, and a ``..`` names a
+#: directory other than the one ``pre_check`` looked at. This bounds the shape;
+#: :func:`shlex.quote` keeps the value one word in a shell command.
+ABSOLUTE_PATH_PATTERN = (
+    r"^(?:/(?:[^/\s\x00.][^/\s\x00]*|\.[^/\s\x00.][^/\s\x00]*|\.\.[^/\s\x00]+)){2,}$"
+)
+
 
 class MemberConfig(BaseModel):
     """Hold one host's replica-set member settings: its election settings and its bind address.
@@ -177,10 +187,12 @@ class BootstrapSpec(BaseModel):
         single host's — this field is what one host's own config file needs to
         name.
     :param run_id: The bootstrap run dispatching this host's steps. Required to
-        build ``install_package`` and every rollback step, which scope the host's
+        build ``configure_repository`` and every rollback step, which scope the host's
         ownership marker to this run. ``None`` while only planning a run's steps.
-    :param data_path: Where mongod stores its data, e.g. ``/var/lib/mongo``.
-    :param log_path: Where mongod writes its log file.
+    :param data_path: Where mongod stores its data, e.g. ``/var/lib/mongo``, as
+        :data:`ABSOLUTE_PATH_PATTERN` allows.
+    :param log_path: Where mongod writes its log file, as
+        :data:`ABSOLUTE_PATH_PATTERN` allows.
     :param port: The port mongod listens on. ``rs.initiate``'s member list and
         every ``mongosh`` dispatch need this alongside ``mongod.conf`` itself,
         since none of them assume the package's own unconfigured default.
@@ -201,8 +213,8 @@ class BootstrapSpec(BaseModel):
     mongodb_version: str
     replica_set_name: str
     run_id: UUID | None = None
-    data_path: str
-    log_path: str
+    data_path: str = Field(pattern=ABSOLUTE_PATH_PATTERN)
+    log_path: str = Field(pattern=ABSOLUTE_PATH_PATTERN)
     port: int
     bind_ip: str
     member_configs: dict[str, MemberConfig] = {}
