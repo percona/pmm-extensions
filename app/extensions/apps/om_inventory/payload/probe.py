@@ -160,6 +160,7 @@ PBM_CALL_TIMEOUT_SEC = 15
 PBM_BUDGET_SEC = 60
 #: The status sections read one per call, because ``pbm status`` stops at the first section
 #: that fails and the ``pitr`` section reads the config.
+#: ``running`` is before ``backups``, so the list is never older than the operation.
 PBM_STATUS_SECTIONS = ("cluster", "running", "pitr", "backups")
 #: The ``pbm logs`` read of the storage resyncs at info level and above. A resync logs its
 #: outcome last, so the newest 100 entries hold the newest resync's outcome once it has one.
