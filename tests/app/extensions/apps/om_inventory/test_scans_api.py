@@ -123,6 +123,7 @@ class TestRequestScan:
             ScanProfile.PBM_CONFIGURE_CHECK,
             ScanProfile.BACKUP_RUN_CHECK,
             ScanProfile.BACKUP_DELETE_CHECK,
+            ScanProfile.RESTORE_CHECK_CHECK,
         ],
     )
     async def test_queues_a_pbm_check_by_its_dotted_name(
