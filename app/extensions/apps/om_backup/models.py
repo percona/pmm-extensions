@@ -131,9 +131,9 @@ __all__ = [
 #: without the package ``__init__``.
 OM_SCHEMA = "om_schema"
 
-#: The oldest PBM release the install accepts: the agents step reads
-#: ``admin.pbmAgents`` in the shape recorded from it, and no older release has one.
-MIN_INSTALL_RELEASE = (2, 17, 0)
+#: The oldest PBM release the install accepts, as PMM restores with no older one. Only
+#: the install is held to it: a member that runs an older one is still backed up.
+MIN_INSTALL_RELEASE = (2, 18, 0)
 #: The longest text a step may report for one field PBM names.
 _MAX_PBM_TEXT = 512
 #: The latest time a BSON timestamp's seconds hold.
@@ -265,7 +265,7 @@ CONNECTION_FILE_PATHS: Mapping[ConnectionFileForm, str] = {
 def _installable_release(version: str) -> str:
     """Accept a PBM release this app can install and parse.
 
-    :param version: The release, such as ``2.17.0``.
+    :param version: The release, such as ``2.18.0``.
     :return: The release, unchanged.
     :raises ValueError: When the parser does not support the release, or it is older
         than :data:`MIN_INSTALL_RELEASE`.
@@ -384,7 +384,7 @@ class PbmStepParams(BaseModel):
 class PbmInstallParams(PbmStepParams):
     """Carry what an install step needs beyond the member's OS.
 
-    :param pbm_version: The PBM release to install, such as ``2.17.0``: 2.17.0 or
+    :param pbm_version: The PBM release to install, such as ``2.18.0``: 2.18.0 or
         later.
     :param mongod_port: The port the member's mongod listens on; the agent connects
         to it on ``localhost``.

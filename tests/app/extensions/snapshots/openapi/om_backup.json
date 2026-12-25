@@ -5533,7 +5533,7 @@
         "type": "object"
       },
       "om_backup__PbmInstallParams": {
-        "description": "Carry what an install step needs beyond the member's OS.\n\n:param pbm_version: The PBM release to install, such as ``2.17.0``: 2.17.0 or\n    later.\n:param mongod_port: The port the member's mongod listens on; the agent connects\n    to it on ``localhost``.",
+        "description": "Carry what an install step needs beyond the member's OS.\n\n:param pbm_version: The PBM release to install, such as ``2.18.0``: 2.18.0 or\n    later.\n:param mongod_port: The port the member's mongod listens on; the agent connects\n    to it on ``localhost``.",
         "properties": {
           "mongod_port": {
             "exclusiveMinimum": 0.0,

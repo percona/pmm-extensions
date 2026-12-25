@@ -141,7 +141,7 @@ def install_body(**overrides: Any) -> dict[str, Any]:
         "target": "node01",
         "measured": "root",
         "step_kind": BackupStepKind.PBM_INSTALL_MEMBER.value,
-        "params": {"os": "ubuntu", "pbm_version": "2.17.0", "mongod_port": 27017},
+        "params": {"os": "ubuntu", "pbm_version": "2.18.0", "mongod_port": 27017},
         "secret": PASSWORD,
     } | overrides
 

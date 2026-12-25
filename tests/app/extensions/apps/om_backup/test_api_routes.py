@@ -201,7 +201,7 @@ class TestDispatch:
         assert host_request.params == {
             "step_kind": "pbm_install_member",
             "os": "ubuntu",
-            "pbm_version": "2.17.0",
+            "pbm_version": "2.18.0",
             "mongod_port": 27017,
         }
         recorded = repr(host_request) + repr(dispatched.await_args.kwargs)
@@ -476,7 +476,7 @@ class TestDispatch:
         "change",
         [
             {"params": {"os": "ubuntu", "pbm_version": "2.8.0", "mongod_port": 27017}},
-            {"params": {"os": "ubuntu", "pbm_version": "2.17.0", "mongod_port": 0}},
+            {"params": {"os": "ubuntu", "pbm_version": "2.18.0", "mongod_port": 0}},
             {"target": "node01; id"},
             {"kind": "pbm.uninstall"},
             {"secret": 12345},

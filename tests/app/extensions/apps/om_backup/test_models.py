@@ -127,9 +127,9 @@ class TestHostStepWrite:
                 install_body(kind=PbmOperationKind.UNINSTALL.value)
             )
 
-    @pytest.mark.parametrize("version", ["2.17.0", "2.18.0"])
+    @pytest.mark.parametrize("version", ["2.18.0", "2.18.1", "2.19.0"])
     def test_a_supported_release_is_accepted(self, version: str) -> None:
-        """Accept 2.17.0 and any later release."""
+        """Accept 2.18.0 and any later release."""
         params = {"os": "ubuntu", "pbm_version": version, "mongod_port": 27017}
 
         body = _ADAPTER.validate_python(install_body(params=params))
@@ -140,16 +140,16 @@ class TestHostStepWrite:
     @pytest.mark.parametrize(
         ("version", "message"),
         [
-            ("2.16.1", "PBM 2.16.1 is older than 2.17.0"),
-            ("2.9.0", "PBM 2.9.0 is older than 2.17.0"),
+            ("2.17.0", "PBM 2.17.0 is older than 2.18.0"),
+            ("2.9.0", "PBM 2.9.0 is older than 2.18.0"),
             ("2.5.0", "not a supported release"),
-            ("2.17", "pattern"),
-            ("v2.17.0", "pattern"),
-            ("2.17.0; rm -rf /", "pattern"),
+            ("2.18", "pattern"),
+            ("v2.18.0", "pattern"),
+            ("2.18.0; rm -rf /", "pattern"),
         ],
     )
     def test_an_unusable_release_is_refused(self, version: str, message: str) -> None:
-        """Refuse a release older than 2.17.0, one the parser rejects, or no release."""
+        """Refuse a release older than 2.18.0, one the parser rejects, or no release."""
         params = {"os": "ubuntu", "pbm_version": version, "mongod_port": 27017}
 
         with pytest.raises(ValidationError, match=message):
@@ -158,7 +158,7 @@ class TestHostStepWrite:
     @pytest.mark.parametrize("port", [0, 65536, -1])
     def test_a_port_out_of_range_is_refused(self, port: int) -> None:
         """Refuse a mongod port no TCP socket listens on."""
-        params = {"os": "ubuntu", "pbm_version": "2.17.0", "mongod_port": port}
+        params = {"os": "ubuntu", "pbm_version": "2.18.0", "mongod_port": port}
 
         with pytest.raises(ValidationError, match="mongod_port"):
             _ADAPTER.validate_python(install_body(params=params))
