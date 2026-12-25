@@ -23,12 +23,16 @@ pin the release, and pin the two ways it must not misfire — releasing a run th
 already finished, and failing a sweep because its own cleanup failed.
 """
 
+import asyncio
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from app.extensions.apps.om_inventory.dispatch import probe_host
+from app.extensions.apps.om_inventory import dispatch as dispatch_module
+from app.extensions.apps.om_inventory.config import om_inventory_settings
+from app.extensions.apps.om_inventory.dispatch import probe_all, probe_host
 from app.extensions.apps.om_inventory.inventory import InventoryService
 from app.extensions.apps.om_inventory.mapping import MappedService
 from app.extensions.apps.om_inventory.models import NodeResolution, ScanFailure
@@ -106,13 +110,28 @@ def stop_calls(api: MagicMock) -> list[str]:
     ]
 
 
+async def _polled(api: MagicMock, *, times: int = 1) -> None:
+    """Wait until the dispatched probes are polled.
+
+    :param api: The tasks API stub.
+    :param times: How many polls to wait for.
+    """
+    answer = api.get.side_effect
+    polls = asyncio.Semaphore(0)
+
+    async def get(path: str, **kwargs: Any) -> dict[str, Any]:
+        polls.release()
+        return await answer(path, **kwargs)
+
+    api.get.side_effect = get
+    async with asyncio.timeout(5):
+        for _ in range(times):
+            await polls.acquire()
+
+
 @pytest.fixture(autouse=True)
 def _fast_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """Shorten the wait so a timeout case takes a test's worth of time, not minutes."""
-    from app.extensions.apps.om_inventory.config import (  # noqa: PLC0415
-        om_inventory_settings,
-    )
-
     monkeypatch.setattr(om_inventory_settings, "TASK_TIMEOUT", 1)
     monkeypatch.setattr(om_inventory_settings, "POLL_INTERVAL", 1)
 
@@ -195,3 +214,86 @@ class TestReleaseOnAbandonedDispatch:
         await probe_host(api, HOST, entries())
 
         assert stop_calls(api) == [f"/history/{HISTORY_ID}/stop/"]
+
+
+class TestReleaseOnCancelledDispatch:
+    """Pin the release of the probes a cancelled scan leaves behind."""
+
+    @pytest.fixture(autouse=True)
+    def _poll_until_cancelled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Keep a probe polling, without a pause, for as long as the test needs it.
+
+        :param monkeypatch: Restores the real settings after the test.
+        """
+        monkeypatch.setattr(om_inventory_settings, "POLL_INTERVAL", 0)
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_probe_is_released(self) -> None:
+        """Stop the dispatch, and let the cancellation through."""
+        api = make_api(["running"])
+        probe = asyncio.create_task(probe_host(api, HOST, entries()))
+        await _polled(api)
+
+        probe.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(probe, timeout=5)
+
+        assert stop_calls(api) == [f"/history/{HISTORY_ID}/stop/"]
+
+    @pytest.mark.asyncio
+    async def test_a_release_that_hangs_is_given_up(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Bound the release, so a tasks API that is away does not hold the worker.
+
+        :param monkeypatch: Shortens the time a release may take.
+        :param caplog: Captures the warning that names the run left behind.
+        """
+        monkeypatch.setattr(dispatch_module, "CANCELLED_RELEASE_SECONDS", 0.01)
+        api = make_api(["running"])
+        probe = asyncio.create_task(probe_host(api, HOST, entries()))
+        await _polled(api)
+
+        async def hang(_path: str, **_: Any) -> None:
+            await asyncio.sleep(60)
+
+        api.post.side_effect = hang
+        probe.cancel()
+        with (
+            caplog.at_level(logging.WARNING, logger=dispatch_module.__name__),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await asyncio.wait_for(probe, timeout=5)
+
+        assert [record.getMessage() for record in caplog.records] == [
+            f"OM inventory: gave up releasing probe task history {HISTORY_ID} of a cancelled scan"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_sweep_waits_for_every_release(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Release every running probe before the caller closes its client.
+
+        :param monkeypatch: Leaves one host waiting for its turn.
+        """
+        monkeypatch.setattr(om_inventory_settings, "MAX_CONCURRENT_PROBES", 2)
+        api = make_api(["running"])
+        dispatch = api.post.side_effect
+        released: list[str] = []
+
+        async def post(path: str, **kwargs: Any) -> dict[str, Any]:
+            if path.endswith("/stop/"):
+                await asyncio.sleep(0.01)
+                released.append(path)
+            return await dispatch(path, **kwargs)
+
+        api.post.side_effect = post
+        sweep = asyncio.create_task(probe_all(api, [], ["db00", "db01", "db02"]))
+        await _polled(api, times=2)
+
+        sweep.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(sweep, timeout=5)
+
+        assert released == [f"/history/{HISTORY_ID}/stop/"] * 2

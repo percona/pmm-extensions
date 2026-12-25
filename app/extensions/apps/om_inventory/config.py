@@ -116,10 +116,11 @@ class OmInventorySettings(BaseYamlSettings):
         connections available to serve it.
     :param RUN_RETENTION: How many runs to keep. Each carries a per-host receipt, so
         this bounds the table rather than an operator having to.
-    :param STALE_RUN_AFTER: How long a run may stay ``running`` before the trigger
-        endpoint concludes its worker is gone. A run whose sweep is lost is failed
-        sooner, once it goes ``crud.RUN_LEASE`` without a write, so this bounds a
-        sweep that is still alive. Must comfortably exceed the slowest
+    :param STALE_RUN_AFTER: How long a run may stay ``running`` before the next sweep or
+        yielding scan concludes its worker is gone. A run whose sweep is lost is failed
+        sooner, once it goes ``crud.RUN_LEASE`` without a write, and a scan of a
+        profile whose scans yield once it passes ``crud.scan_time_limit``, so this
+        bounds a sweep that is still alive. Must comfortably exceed the slowest
         legitimate sweep, which dispatches ``MAX_CONCURRENT_PROBES`` hosts at a time
         and can take up to ``TASK_TIMEOUT`` per batch: for an estate of ``N`` hosts
         that is roughly ``ceil(N / MAX_CONCURRENT_PROBES) * TASK_TIMEOUT``. Only
@@ -128,7 +129,7 @@ class OmInventorySettings(BaseYamlSettings):
         bound stays advisory because ``N`` is unknown here. The
         default covers estates up to a few hundred hosts at the defaults above;
         raising ``MAX_CONCURRENT_PROBES`` or targeting a much larger estate should
-        raise this too, or the trigger endpoint reaps a sweep that is still running
+        raise this too, or the next request reaps a sweep that is still running
         and reopens the single-flight race this check exists to close.
     """
 

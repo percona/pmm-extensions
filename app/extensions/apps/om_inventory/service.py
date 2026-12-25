@@ -1259,12 +1259,13 @@ class RunLostError(Exception):
 async def _heartbeat(run_id: UUID) -> AsyncGenerator[None]:
     """Write the run every :data:`HEARTBEAT_INTERVAL`, and stop the block if it is lost.
 
-    :func:`conflicting_run` fails a running run that goes :data:`RUN_LEASE` without a
-    write, so this is what tells a live sweep from one whose worker is gone. A write
-    that fails is logged and the next one still made, like :class:`RunProgress`'s.
-    A write that finds the run no longer running means the lease ran out while the
-    database was away and a newer scan may hold its hosts, so the block is cancelled
-    and :class:`RunLostError` raised in its place.
+    :func:`~app.extensions.apps.om_inventory.crud.fail_expired_runs` fails a running run
+    that goes :data:`RUN_LEASE` without a write, so this is what tells a live sweep from
+    one whose worker is gone. A write that fails is logged and the next one still made,
+    like :class:`RunProgress`'s. A write that finds the run no longer running means the
+    lease ran out while the database was away, or the run took too long, and a newer
+    scan may hold its hosts, so the block is cancelled and :class:`RunLostError` raised
+    in its place.
 
     :param run_id: The run being swept.
     :raises RunLostError: When the run was failed while the block ran.
@@ -1339,8 +1340,9 @@ async def run_probe(
 
     The run row is created before the work starts so a caller can be answered with an
     id immediately. Its terminal status is written here, unless its sweep is lost:
-    :func:`conflicting_run` then fails it once the run's lease runs out. A run that
-    is no longer running when its message arrives is left as it is.
+    :func:`~app.extensions.apps.om_inventory.crud.fail_expired_runs` then fails it once
+    the run's lease runs out. A run that is no longer running when its message arrives
+    is left as it is.
 
     ``ENABLED`` is re-checked here rather than only at the trigger endpoint because
     beat calls this task directly. A sweep refused for either that or the

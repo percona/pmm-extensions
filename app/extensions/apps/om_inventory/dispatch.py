@@ -84,6 +84,9 @@ JOB_ID_PREFIX = "om"
 #: a probe left running by a run that did not finish. Nomad drops underscore keys.
 RUN_META_KEY = "_om_run"
 PROBE_PAYLOAD_PATH = Path(payload_pkg.__file__).parent / "probe.py"
+#: How long a cancelled probe may take to release its dispatch. Short, since the run is
+#: over by then and its worker is wanted for the next one.
+CANCELLED_RELEASE_SECONDS = 10.0
 #: Marks where a failure detail was cut to ``MAX_ERROR_DETAIL``.
 TRUNCATION_MARK = "..."
 
@@ -638,6 +641,24 @@ async def _release_abandoned(tasks_api: RemoteAPI, result: HostProbeResult) -> N
         )
 
 
+async def _release_cancelled(tasks_api: RemoteAPI, result: HostProbeResult) -> None:
+    """Release the dispatch of a cancelled probe, within :data:`CANCELLED_RELEASE_SECONDS`.
+
+    :param tasks_api: The tasks API client.
+    :param result: The host's outcome so far.
+    """
+    if result.task_history_id is None:
+        return
+    try:
+        async with asyncio.timeout(CANCELLED_RELEASE_SECONDS):
+            await _release(tasks_api, result.task_history_id)
+    except TimeoutError:
+        logger.warning(
+            "OM inventory: gave up releasing probe task history %s of a cancelled scan",
+            result.task_history_id,
+        )
+
+
 async def probe_host(
     tasks_api: RemoteAPI,
     executor_host: str,
@@ -653,7 +674,8 @@ async def probe_host(
     """Dispatch the probe to one executor host and collect its records.
 
     A failure here is scoped to this host: it is recorded on the result and the
-    other hosts' probes are unaffected.
+    other hosts' probes are unaffected. A cancellation releases the dispatch, if its id
+    is known, and propagates.
 
     :param tasks_api: The tasks API client.
     :param executor_host: The host to run on.
@@ -669,6 +691,7 @@ async def probe_host(
     :param pbm_read: Whether this host reads the cluster's PBM state; ``True`` only on the
         host a cluster subject names.
     :return: The host's probe outcome.
+    :raises asyncio.CancelledError: When the probe is cancelled.
     """
     # PyYAML resolves a PBM agent whose connection string is in a config file; it is
     # imported lazily, so the monitored sweep that reads no PBM facts does not carry it.
@@ -754,6 +777,9 @@ async def probe_host(
                 describe_terminal_failure(executor_host, status, failure_reason, logs),
                 classify_terminal_failure(status, failure_reason),
             )
+    except asyncio.CancelledError:
+        await _release_cancelled(tasks_api, result)
+        raise
     except ScanTimeoutError as err:
         logger.warning("OM inventory: probe of %s timed out: %s", executor_host, err)
         never_started = err.status == TaskHistoryStatusEnum.PENDING.value
@@ -834,6 +860,8 @@ async def probe_all(
     :param pbm_read_hosts: The hosts a cluster subject named, which read the cluster's PBM
         state; empty on a scan with no cluster subject.
     :return: One result per executor host, keyed by host.
+    :raises asyncio.CancelledError: When the sweep is cancelled, once every probe has
+        ended.
     """
     grouped = group_by_executor(mapped)
     # ``setdefault`` rather than a union: a host that serves services must keep them
@@ -864,7 +892,14 @@ async def probe_all(
             await on_host_done(result)
         return result
 
-    results = await asyncio.gather(
-        *(guarded(host, entries) for host, entries in grouped.items())
-    )
+    probes = [
+        asyncio.create_task(guarded(host, entries)) for host, entries in grouped.items()
+    ]
+    try:
+        results = await asyncio.gather(*probes)
+    except asyncio.CancelledError:
+        # gather raises at the first probe that ends; the others still need the client
+        # to release their dispatches.
+        await asyncio.wait(probes)
+        raise
     return {result.executor_host: result for result in results}

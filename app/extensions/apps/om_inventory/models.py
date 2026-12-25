@@ -1003,6 +1003,9 @@ class ScanWrite(BaseModel):
         cluster.
     :param subjects: The members to collect facts on, each with the key its
         observation lands under; empty when the subject resolves to none.
+    :param skip_if_open: Whether to answer ``409`` instead of starting the scan while
+        one of the same subjects is open, or while open scans leave too few workers.
+        Defaults to ``false``, which always starts it.
     """
 
     profile: ScanProfile
@@ -1010,6 +1013,7 @@ class ScanWrite(BaseModel):
     operation_id: str | None = None
     cluster_id: str | None = None
     subjects: list[ScanSubject] = Field(default_factory=list)
+    skip_if_open: bool = False
 
     @model_validator(mode="after")
     def _check_subject_and_profile(self) -> ScanWrite:

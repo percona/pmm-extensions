@@ -46,7 +46,9 @@ so it has a route of its own that only the service principal may use.
 """
 
 import logging
+import os
 from collections.abc import Iterable
+from datetime import timedelta
 from typing import Annotated
 from uuid import UUID
 
@@ -62,7 +64,9 @@ from app.api.deps import (
     IsServicePrincipalDep,
     require_minimum_role,
 )
+from app.celery import celery
 from app.core.auth.models import BaseUser, UserRole
+from app.core.db.utils import try_pg_advisory_xact_lock
 from app.core.exceptions import (
     HTTPConflictException,
     HTTPNotFoundException,
@@ -76,7 +80,6 @@ from app.core.settings_override.api import (
     SettingResponse,
     SettingsPatch,
 )
-from app.core.utils.date_time import utc_now
 from app.core.utils.fields import UTCDatetime
 from app.extensions.apps.framework.api import schema_endpoint
 from app.extensions.apps.om_inventory.celery import run_om_probe, run_om_scan
@@ -100,6 +103,8 @@ from app.extensions.apps.om_inventory.crud import (
     ProbeRunManager,
     recent_runs,
     run_by_idempotency_key,
+    SCAN_LOCK_NAMESPACE,
+    scan_refusal,
 )
 from app.extensions.apps.om_inventory.models import (
     EnabledWrite,
@@ -613,12 +618,7 @@ async def trigger_probe(
         )
 
     run = await _queue_sweep(session, node_ids)
-    return ProbeRunAccepted(
-        run_id=run.id,
-        status=str(run.status),
-        started_at=run.started_at,
-        scope=run.scope,
-    )
+    return _accepted(run)
 
 
 async def _queue_sweep(
@@ -644,6 +644,20 @@ async def _queue_sweep(
     return run
 
 
+def _accepted(run: ProbeRun) -> ProbeRunAccepted:
+    """Return a run's acceptance, new or already recorded.
+
+    :param run: The run to report.
+    :return: The run's id, status, start and scope, as a ``202`` acceptance.
+    """
+    return ProbeRunAccepted(
+        run_id=run.id,
+        status=str(run.status),
+        started_at=run.started_at,
+        scope=run.scope,
+    )
+
+
 def _operation_uuid(operation_id: str | None) -> UUID | None:
     """Read a scan request's operation id as a UUID for the run's trace link.
 
@@ -662,6 +676,73 @@ def _operation_uuid(operation_id: str | None) -> UUID | None:
         return None
 
 
+async def _record_scan(session: AsyncSession, body: ScanWrite) -> tuple[ProbeRun, bool]:
+    """Record a scan request's run, or find the one a request under its key recorded.
+
+    ``updated_at`` stays unset until a worker starts the scan, so a queued one is given
+    the wait for a worker rather than the lease of a started run.
+
+    :param session: The database session.
+    :param body: The scan request.
+    :raises HTTPConflictException: When the write is refused for anything but the key.
+    :return: The run, and whether this call recorded it.
+    """
+    try:
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=body.profile,
+                idempotency_key=body.idempotency_key,
+                requested_by_operation=_operation_uuid(body.operation_id),
+                subjects=[subject.model_dump(mode="json") for subject in body.subjects],
+            ),
+        )
+    except HTTPConflictException:
+        # A request under the same key won the unique index between the caller's read
+        # and this write; return the run it recorded rather than a conflict.
+        won = await run_by_idempotency_key(session, body.idempotency_key)
+        if won is None:
+            raise
+        return won, False
+    return run, True
+
+
+async def _record_scan_unless_open(
+    session: AsyncSession, body: ScanWrite
+) -> tuple[ProbeRun, bool]:
+    """Record a scan request's run, unless :func:`scan_refusal` says to skip it.
+
+    The check and the write run under one advisory lock on PostgreSQL, so two requests
+    arriving together cannot both find nothing open. The one that finds the lock taken
+    is refused. A repeat of a recorded request is given its run in either case, since
+    that run may have been recorded after the caller looked for it.
+
+    :param session: The database session.
+    :param body: The scan request.
+    :raises HTTPConflictException: When the scan is skipped.
+    :raises sqlalchemy.exc.SQLAlchemyError: When the lock connection cannot be opened.
+    :return: The run, and whether this call recorded it.
+    """
+    async with try_pg_advisory_xact_lock(session, SCAN_LOCK_NAMESPACE, 0) as alone:
+        existing = await run_by_idempotency_key(session, body.idempotency_key)
+        if existing is not None:
+            return existing, False
+        if not alone:
+            raise HTTPConflictException(detail="Another scan is being requested")
+        refusal = await scan_refusal(
+            session,
+            body.profile,
+            {subject.subject_key for subject in body.subjects},
+            workers=celery.conf.worker_concurrency or os.cpu_count() or 1,
+            stale_after=om_inventory_settings.STALE_RUN_AFTER,
+            probe_timeout=timedelta(seconds=om_inventory_settings.TASK_TIMEOUT),
+            probes_at_once=om_inventory_settings.MAX_CONCURRENT_PROBES,
+        )
+        if refusal is not None:
+            raise HTTPConflictException(detail=refusal)
+        return await _record_scan(session, body)
+
+
 @router.post("/scans", status_code=http_status.HTTP_202_ACCEPTED)
 @require_minimum_role(UserRole.ADMIN)
 @admit_service_principal
@@ -672,9 +753,10 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
     cadence, or an operation's subject before a step runs. A repeat carrying the same
     idempotency key finds the run already recorded under it rather than starting a
     second, so a retried request fulfils once; the unique key settles a race between
-    two requests arriving together. Admins act in Operations for MongoDB, so the route
-    is admin-gated, and it also admits the service principal, which is how the
-    scheduler and the driver call it.
+    two requests arriving together. The cadence asks under a fresh key each time, so it
+    sets ``skip_if_open``: its scan is then refused, not queued, behind an open one.
+    Admins act in Operations for MongoDB, so the route is admin-gated, and it also
+    admits the service principal, which is how the scheduler and the driver call it.
 
     Answered with ``202``: a scan dispatches host work and is never performed on the
     request path. The subjects the scan collects on are persisted with the run so
@@ -686,6 +768,10 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
     :param session: The database session.
     :raises HTTPServiceUnavailableException: When ``ENABLED`` is off, or the scan
         could not be queued, in which case its run is recorded failed.
+    :raises HTTPConflictException: When ``skip_if_open`` is set and the scan is
+        skipped, in which case nothing is recorded.
+    :raises sqlalchemy.exc.SQLAlchemyError: When ``skip_if_open`` is set and its lock
+        connection cannot be opened.
     :return: The queued, or already-recorded, scan run.
     """
     if not om_inventory_settings.ENABLED:
@@ -693,36 +779,12 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
 
     existing = await run_by_idempotency_key(session, body.idempotency_key)
     if existing is not None:
-        return ProbeRunAccepted(
-            run_id=existing.id,
-            status=str(existing.status),
-            started_at=existing.started_at,
-            scope=existing.scope,
-        )
+        return _accepted(existing)
 
-    try:
-        run = await ProbeRunManager.save(
-            session,
-            ProbeRun(
-                profile=body.profile,
-                idempotency_key=body.idempotency_key,
-                requested_by_operation=_operation_uuid(body.operation_id),
-                subjects=[subject.model_dump(mode="json") for subject in body.subjects],
-                updated_at=utc_now(),
-            ),
-        )
-    except HTTPConflictException:
-        # A request under the same key won the unique index between the read above
-        # and this write; return the run it recorded rather than a conflict.
-        won = await run_by_idempotency_key(session, body.idempotency_key)
-        if won is None:
-            raise
-        return ProbeRunAccepted(
-            run_id=won.id,
-            status=str(won.status),
-            started_at=won.started_at,
-            scope=won.scope,
-        )
+    record = _record_scan_unless_open if body.skip_if_open else _record_scan
+    run, recorded = await record(session, body)
+    if not recorded:
+        return _accepted(run)
 
     try:
         run_om_scan.delay(str(run.id))
@@ -730,12 +792,7 @@ async def request_scan(body: ScanWrite, session: SessionDep) -> ProbeRunAccepted
         logger.exception("OM inventory: could not queue scan %s", run.id)
         await fail_running_run(session, run.id, QUEUE_UNAVAILABLE_DETAIL)
         raise HTTPServiceUnavailableException(detail=QUEUE_UNAVAILABLE_DETAIL) from exc
-    return ProbeRunAccepted(
-        run_id=run.id,
-        status=str(run.status),
-        started_at=run.started_at,
-        scope=run.scope,
-    )
+    return _accepted(run)
 
 
 @router.get("/observations/{subject_key}")
