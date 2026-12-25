@@ -339,7 +339,8 @@ export interface paths {
      *     :return: A streaming response of the file's bytes, or of a tar.gz archive
      *         when the path is a directory.
      *     :raises HTTPConflictException: When the history is not finished.
-     *     :raises HTTPBadRequestException: When the task has no ``output_files_path``.
+     *     :raises HTTPBadRequestException: When the task has no ``output_files_path``,
+     *         or ``path`` resolves outside it.
      */
     get: operations['tasks_stream_task_history_file_history__task_history_id__file__get'];
     put?: never;

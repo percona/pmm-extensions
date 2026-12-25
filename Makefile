@@ -428,7 +428,7 @@ endif
 	esac; \
 	echo "==> Triggering Jenkins $${jenkins_job} build for $${tag}..."; \
 	if printf 'user = "%s:%s"\n' "$${JENKINS_USER}" "$${JENKINS_API_TOKEN}" \
-		| curl -sSf -k --config - \
+		| curl -sSf --config - \
 			-X POST "$${JENKINS_URL}/job/PMM-Extensions/job/$${jenkins_job}/buildWithParameters" \
 			--data-urlencode "releaseTag=$${tag}" \
 			--data-urlencode "pushImageDocker=$(PUSH_IMAGE_DOCKER)" 2>&1; then \
@@ -466,13 +466,13 @@ lint-pipelines:
 		exit 1; \
 	fi; \
 	crumb="$$(printf 'user = "%s:%s"\n' "$${JENKINS_USER}" "$${JENKINS_API_TOKEN}" \
-		| curl -sSf -k --config - \
+		| curl -sSf --config - \
 			"$${JENKINS_URL}/crumbIssuer/api/xml?xpath=concat(//crumbRequestField,\":\",//crumb)")"; \
 	failures=0; \
 	for f in "$${files[@]}"; do \
 		echo "==> Declarative-lint $${f}..."; \
 		if ! resp="$$(printf 'user = "%s:%s"\n' "$${JENKINS_USER}" "$${JENKINS_API_TOKEN}" \
-			| curl -sS -k --config - --fail-with-body \
+			| curl -sS --config - --fail-with-body \
 				-H "$${crumb}" \
 				-F "jenkinsfile=<$${f}" \
 				"$${JENKINS_URL}/pipeline-model-converter/validate")"; then \

@@ -278,8 +278,10 @@ PMM's UI has a route and a menu item for each app, in its own repository. You ad
 2. In `lib/constants.ts`, add a line below the one that starts with `export const EXTENSIONS_MYSQL_BACKUPS_PATH`:
 
    ```ts
-   export const EXTENSIONS_DISKFREE_PATH = `${PMM_NEW_NAV_PATH}/extensions/disk-free`;
+   export const EXTENSIONS_DISKFREE_PATH = `${PMM_NEW_NAV_PATH}/extensions/diskfree`;
    ```
+
+   The path is the app's key with every `_` turned into `-`, so `diskfree` stays `diskfree`.
 
 3. In `router.tsx`, add a line to the import from `'lib/constants'`, below `EXTENSIONS_MYSQL_BACKUPS_PATH,`:
 

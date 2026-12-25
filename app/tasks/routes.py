@@ -17,7 +17,7 @@
 
 import json
 import logging
-import os
+import posixpath
 from collections.abc import AsyncGenerator, Sequence
 from datetime import timedelta
 from typing import Annotated, cast
@@ -634,6 +634,28 @@ async def list_task_history_files(
     return await executor.list_files(task_history, task_history.task.output_files_path)
 
 
+def _output_file_path(output_files_path: str, path: str) -> str:
+    """Join ``path`` onto ``output_files_path``, refusing a path that leaves it.
+
+    Executors read the joined path from the whole job's file system, so the
+    containment is checked here, on ``path`` lexically normalized as a POSIX path
+    of its own. A leading ``/`` in ``path`` is read as relative to
+    ``output_files_path``, and an empty ``path`` names the folder itself.
+
+    :param output_files_path: The task's output folder, as the executor names it.
+    :param path: The caller's path inside that folder.
+    :return: The normalized path to hand the executor.
+    :raises HTTPBadRequestException: When ``path`` resolves outside
+        ``output_files_path``.
+    """
+    relative = posixpath.normpath(path.lstrip("/"))
+    if relative == ".." or relative.startswith("../"):
+        raise HTTPBadRequestException(
+            "The path is outside the task's output files folder."
+        )
+    return posixpath.normpath(posixpath.join(output_files_path, relative))
+
+
 @router.get(
     "/history/{task_history_id}/file/",
     dependencies=[IsAuthenticatedDep],
@@ -658,7 +680,8 @@ async def stream_task_history_file(
     :return: A streaming response of the file's bytes, or of a tar.gz archive
         when the path is a directory.
     :raises HTTPConflictException: When the history is not finished.
-    :raises HTTPBadRequestException: When the task has no ``output_files_path``.
+    :raises HTTPBadRequestException: When the task has no ``output_files_path``,
+        or ``path`` resolves outside it.
     """
     logger.debug("Requesting file %s for task history %s", path, task_history.id)
     if not task_history.status.is_finished():
@@ -667,12 +690,10 @@ async def stream_task_history_file(
         raise HTTPBadRequestException(
             f"Task {task_history.task.name} does not have output_files_path set."
         )
+    file_path = _output_file_path(task_history.task.output_files_path, path)
     await session.close()
     return StreamingResponse(
-        executor.stream_file(
-            task_history,
-            os.path.join(task_history.task.output_files_path, path.lstrip("/")),  # noqa: PTH118
-        ),
+        executor.stream_file(task_history, file_path),
         media_type="application/octet-stream",
     )
 
