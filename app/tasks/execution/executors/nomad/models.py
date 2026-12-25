@@ -28,7 +28,7 @@ from binascii import b2a_base64
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
 from contextlib import aclosing, asynccontextmanager
-from datetime import datetime, UTC
+from datetime import datetime, timedelta, UTC
 from enum import StrEnum
 from functools import cached_property, partial
 from itertools import product
@@ -76,6 +76,7 @@ from app.tasks.anonymizer import anonymize_text
 from app.tasks.anonymizer.entities import PIIEntity
 from app.tasks.crud import TaskHistoryLogStateManager, TaskHistoryManager
 from app.tasks.execution.exceptions import TaskNotStartedInExecutorError
+from app.tasks.execution.executors.nomad.constants import ALLOCATION_LOST_AFTER
 from app.tasks.execution.executors.nomad.exceptions import (
     AllocationNotFoundError,
     JobNotFoundError,
@@ -412,6 +413,41 @@ def _alloc_task_states(alloc: dict[str, Any]) -> dict[str, Any]:
         )
         return {}
     return task_states or {}
+
+
+def _is_job_over(job: dict[str, Any], alloc: dict[str, Any]) -> bool:
+    """Return whether nothing will advance a run's job any more.
+
+    A stopped job whose allocation ended is over even while Nomad does not call it
+    ``dead``: the timer evaluation of an outage keeps it ``pending`` for days.
+
+    :param job: The Nomad job dict backing the allocation.
+    :param alloc: The allocation details from Nomad.
+    :return: ``True`` when the job is dead, or stopped with its allocation ended.
+    """
+    return job["Status"] == NOMAD_DEAD_JOB_STATUS or (
+        bool(job.get("Stop")) and alloc.get("ClientStatus") in _ENDED_ALLOC_STATUSES
+    )
+
+
+def _unknown_since(alloc: dict[str, Any]) -> datetime | None:
+    """Return when Nomad last lost contact with an allocation's host.
+
+    The newest ``unknown`` entry of ``AllocStates`` says so. ``ModifyTime`` stands in
+    when there is none, as it moves whenever anything about the allocation changes.
+
+    :param alloc: The allocation details from Nomad.
+    :return: The time in UTC, or ``None`` when the allocation does not say.
+    """
+    for state in reversed(alloc.get("AllocStates") or []):
+        if state.get("Value") == NomadAllocStatusEnum.UNKNOWN:
+            try:
+                return make_datetime_utc(datetime.fromisoformat(state["Time"]))
+            except KeyError, TypeError, ValueError:
+                logger.warning("Unreadable allocation state time: %r", state)
+                break
+    modify_time = alloc.get("ModifyTime")
+    return NomadExecutor.timestamp_to_datetime(modify_time) if modify_time else None
 
 
 def _evaluations_by_id(evaluations: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -809,6 +845,28 @@ class NomadEvalStatusEnum(StrEnum):
     COMPLETE = "complete"
     FAILED = "failed"
     CANCELED = "canceled"
+
+
+_ABSENT_HOST_REASON = (
+    "The host did not reconnect in time, so the outcome of the run is unknown."
+)
+
+
+# Allocation statuses Nomad may answer with a replacement allocation.
+_REPLACED_ALLOC_STATUSES = frozenset(
+    {NomadAllocStatusEnum.FAILED, NomadAllocStatusEnum.LOST}
+)
+
+# What Nomad names as the cause of the evaluation that ends ``LostAfter``.
+_DISCONNECT_TIMER_TRIGGER = "max-disconnect-timeout"
+
+# Allocation statuses after which the host runs nothing more of the allocation.
+_ENDED_ALLOC_STATUSES = _REPLACED_ALLOC_STATUSES | {NomadAllocStatusEnum.COMPLETE}
+
+# The longest wait for a host that stopped answering, whatever the configured bound.
+# The day in between leaves the sync time to withdraw the job before Nomad gives the
+# allocation up and queues another one.
+_MAX_ABSENT_HOST_WAIT = ALLOCATION_LOST_AFTER - timedelta(days=1)
 
 
 # Evaluation statuses under which Nomad may still place the job's work. A
@@ -1919,7 +1977,7 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         ``_LIVE_EVAL_STATUSES``) the work is queued and the row stays RUNNING
         until ``PENDING_ALLOCATION_TIMEOUT_SECONDS`` elapses from ``started_at``,
         after which the row goes LOST. With every evaluation terminal the row
-        goes FAILED. On both paths :meth:`_withdraw_unplaced_job` runs first.
+        goes FAILED. On both paths :meth:`_withdraw_dispatched_job` runs first.
         A job Nomad no longer has goes LOST with nothing to withdraw.
 
         Every terminal outcome mutates ``queue_item`` and returns ``None`` so the
@@ -1964,7 +2022,9 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
                     job["ID"],
                     queue_item.id,
                 )
-                self._withdraw_unplaced_job(job, queue_item, TaskHistoryStatusEnum.LOST)
+                self._withdraw_dispatched_job(
+                    job, queue_item, TaskHistoryStatusEnum.LOST
+                )
                 queue_item.finished_at = utc_now()
                 queue_item.status = TaskHistoryStatusEnum.LOST
                 queue_item.set_failure_reason(
@@ -1975,7 +2035,7 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
             "No allocations or pending evaluations found for task history %s",
             queue_item.id,
         )
-        self._withdraw_unplaced_job(job, queue_item, TaskHistoryStatusEnum.FAILED)
+        self._withdraw_dispatched_job(job, queue_item, TaskHistoryStatusEnum.FAILED)
         queue_item.status = TaskHistoryStatusEnum.FAILED
         queue_item.set_failure_reason(
             "The executor job produced no allocation and has no pending evaluation."
@@ -1995,6 +2055,11 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         through the ``BlockedEval`` it spawned, so each hop is looked up along
         that evaluation's placement chain as ``evaluations_by_id`` records it.
 
+        Only a ``failed`` or ``lost`` allocation has a successor. The timer after
+        which Nomad would give up an ``unknown`` allocation is a follow-up evaluation
+        too, and its id can stay on the allocation whatever becomes of it. It is
+        never followed: the run it leads to is a second one, not a reschedule.
+
         :param queue_item: The running task history record; its tracked task
             states are reset on every hop, since they belonged to the
             superseded allocation.
@@ -2007,12 +2072,36 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         :raises BaseNomadException: If Nomad fails the allocation lookup.
         """
         job_id = alloc["JobID"]
-        while followup_eval_id := alloc.get("FollowupEvalID"):
+        while (followup_eval_id := alloc.get("FollowupEvalID")) and (
+            alloc.get("ClientStatus") in _REPLACED_ALLOC_STATUSES
+            and not self._is_disconnect_timer(followup_eval_id, evaluations_by_id)
+        ):
             alloc = self._last_chain_allocation(
                 job_id, followup_eval_id, evaluations_by_id
             )
             queue_item.execution_request.tracking["task_states"] = {}
         return alloc, job_id
+
+    def _is_disconnect_timer(
+        self, eval_id: str, evaluations_by_id: dict[str, dict[str, Any]]
+    ) -> bool:
+        """Return whether an evaluation is the timer of a disconnected allocation.
+
+        :param eval_id: The evaluation to classify.
+        :param evaluations_by_id: The evaluations the caller has read; one that is
+            missing is read from Nomad.
+        :return: ``True`` for the timer; ``False`` for any other evaluation, and for
+            one Nomad no longer has.
+        :raises BaseNomadException: If Nomad fails the lookup other than by not
+            finding the evaluation.
+        """
+        evaluation = evaluations_by_id.get(eval_id)
+        if evaluation is None:
+            try:
+                evaluation = self.backend.evaluation.get_evaluation(eval_id)
+            except URLNotFoundNomadException:
+                return False
+        return evaluation.get("TriggeredBy") == _DISCONNECT_TIMER_TRIGGER
 
     def _last_chain_allocation(
         self,
@@ -2092,13 +2181,13 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
             )
             return None
 
-    def _withdraw_unplaced_job(
+    def _withdraw_dispatched_job(
         self,
         job: dict[str, Any],
         queue_item: TaskHistory,
         outcome: TaskHistoryStatusEnum,
     ) -> None:
-        """Withdraw a run's own job when escalating before any task has started.
+        """Withdraw a run's own job when its row ends while Nomad may still run it.
 
         Only a job Nomad dispatched for this run alone is withdrawn. A
         non-parameterized task registers one job per task and target, which
@@ -2128,7 +2217,7 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         queue_item: TaskHistory,
         outcome: TaskHistoryStatusEnum,
     ) -> None:
-        """Ask Nomad to deregister the job of a run ending before any task started.
+        """Ask Nomad to deregister the job of a run whose row ends before it does.
 
         The call is best-effort. Withdrawing stops Nomad from still placing work
         the row is about to report terminal. A Nomad error is logged and
@@ -2184,11 +2273,12 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         client status as the only signal. One of ``_DEAD_END_ALLOC_STATUSES``
         moves the row out of RUNNING on that signal alone, because a row left
         RUNNING blocks every later dispatch of the same task, target and payload
-        with a 409. While the job lives, a pending or running allocation is
-        simply still starting and is left alone until
+        with a 409. While the job lives, a pending or running allocation is simply
+        still starting and is left alone until
         ``PENDING_ALLOCATION_TIMEOUT_SECONDS`` elapses from ``started_at``, after
-        which the row escalates to LOST and :meth:`_withdraw_unplaced_job` runs.
-        Once the job is dead nothing will advance it, so any other status
+        which the row escalates to LOST and :meth:`_withdraw_dispatched_job` runs.
+        :meth:`_settle_absent_host` decides on a run whose host stopped answering.
+        Once the job is over nothing will advance it, so any other status
         resolves to LOST: an allocation that started no task produced no exit
         code to have earned SUCCESS.
 
@@ -2231,14 +2321,17 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
                 _terminal_status_reason(TaskHistoryStatusEnum.LOST, alloc)
             )
         else:
-            self._apply_terminal_status(
-                queue_item,
-                alloc,
-                job,
-                stale_skip=stale_skip,
-                unlaunchable=unlaunchable,
-                capture_hold_ready=capture_hold_ready,
-            )
+            if not self._settle_absent_host(
+                queue_item, alloc, job, capture_hold_ready=capture_hold_ready
+            ):
+                self._apply_terminal_status(
+                    queue_item,
+                    alloc,
+                    job,
+                    stale_skip=stale_skip,
+                    unlaunchable=unlaunchable,
+                    capture_hold_ready=capture_hold_ready,
+                )
 
         queue_item.execution_request.tracking.update(
             allocation_id=alloc["ID"],
@@ -2258,6 +2351,76 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
 
         queue_item.execution_request.tracking.pop("task_logs", None)
         return queue_item
+
+    def _settle_absent_host(
+        self,
+        queue_item: TaskHistory,
+        alloc: dict[str, Any],
+        job: dict[str, Any],
+        *,
+        capture_hold_ready: bool,
+    ) -> bool:
+        """Decide on a run whose host stopped answering Nomad.
+
+        An ``unknown`` allocation carries on when its host returns, so nothing is
+        concluded from it before that, not even from steps that ended, whose logs
+        cannot be read. The wait is bounded by ``PENDING_ALLOCATION_TIMEOUT_SECONDS``,
+        and by ``_MAX_ABSENT_HOST_WAIT`` for a longer setting. It ages from the moment
+        Nomad noticed, so a short outage late in a long run does not end it;
+        ``started_at`` stands in when Nomad does not say.
+
+        Nomad has given a ``lost`` allocation up and places another one when the host
+        returns, whatever its steps report, so there is nothing to wait for. An
+        allocation gets there when its host had not reported it running yet, or when
+        its job was registered without a disconnect strategy.
+
+        In both cases the dispatched job is withdrawn, so that nothing starts later
+        and the host ends the script if it does return. The row then goes LOST, unless
+        every producing step had ended and so left its outcome.
+
+        A job that runs share is never withdrawn. Its ``lost`` allocation is left to
+        :meth:`_apply_terminal_status`, since the replacement does run; an ``unknown``
+        one still ends the row at the bound, but the host may carry on with it.
+
+        :param queue_item: The running task history record to stamp.
+        :param alloc: The current Nomad allocation dict.
+        :param job: The Nomad job dict backing the allocation.
+        :param capture_hold_ready: Whether every producing step had stopped behind a
+            live hold step, which leaves the outcome known.
+        :return: ``True`` when the row is settled for this sync, whether left RUNNING
+            or marked LOST; ``False`` to resolve its status from the allocation.
+        """
+        client_status = alloc.get("ClientStatus")
+        if _is_job_over(job, alloc) or client_status not in {
+            NomadAllocStatusEnum.UNKNOWN,
+            NomadAllocStatusEnum.LOST,
+        }:
+            return False
+        is_unknown = client_status == NomadAllocStatusEnum.UNKNOWN
+        if not is_unknown and not job.get("Dispatched"):
+            return False
+        if is_unknown and not self._is_past_allocation_timeout(
+            _unknown_since(alloc) or queue_item.started_at,
+            at_most=_MAX_ABSENT_HOST_WAIT,
+        ):
+            return True
+        logger.warning(
+            "The host of allocation %s of task history %s is gone and Nomad calls it "
+            "%r; ending the run",
+            alloc["ID"],
+            queue_item.id,
+            client_status,
+        )
+        self._withdraw_dispatched_job(job, queue_item, TaskHistoryStatusEnum.LOST)
+        if capture_hold_ready:
+            return False
+        if is_unknown:
+            queue_item.finished_at = utc_now()
+        else:
+            self._stamp_finished_at(queue_item, alloc)
+        queue_item.status = TaskHistoryStatusEnum.LOST
+        queue_item.set_failure_reason(_ABSENT_HOST_REASON)
+        return True
 
     def _apply_terminal_status(
         self,
@@ -2292,10 +2455,14 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         reported ``FAILED`` even when a stop lands in the same window, so the
         failure is not relabelled as an operator action.
 
+        A dead-end LOST gets here only for a job that runs share or that is over:
+        :meth:`_settle_absent_host` withdraws a live dispatched job and stamps the row
+        first.
+
         When the allocation still has no task states and a non-terminal client
         status, :meth:`_should_escalate_pending_allocation` may escalate the
         row to LOST once ``PENDING_ALLOCATION_TIMEOUT_SECONDS`` has elapsed
-        since ``started_at``. :meth:`_withdraw_unplaced_job` runs first. The
+        since ``started_at``. :meth:`_withdraw_dispatched_job` runs first. The
         finish time is ``utc_now()`` rather than the allocation's
         ``ModifyTime``, which may predate the timeout on a never-placed
         allocation and would under-report ``duration``.
@@ -2324,7 +2491,7 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
             queue_item.set_failure_reason(_terminal_status_reason(status, alloc))
             return
 
-        if job["Status"] == NOMAD_DEAD_JOB_STATUS:
+        if _is_job_over(job, alloc):
             self._stamp_finished_at(queue_item, alloc)
             if sentinel is not None:
                 queue_item.status = sentinel
@@ -2372,7 +2539,7 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
                 alloc["ID"],
                 queue_item.id,
             )
-            self._withdraw_unplaced_job(job, queue_item, TaskHistoryStatusEnum.LOST)
+            self._withdraw_dispatched_job(job, queue_item, TaskHistoryStatusEnum.LOST)
             queue_item.finished_at = utc_now()
             queue_item.status = TaskHistoryStatusEnum.LOST
             queue_item.set_failure_reason(
@@ -2389,14 +2556,28 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         :param queue_item: The RUNNING task history row under sync.
         :return: ``True`` when the configured bound has elapsed.
         """
-        if queue_item.started_at is None:
+        return self._is_past_allocation_timeout(queue_item.started_at)
+
+    @staticmethod
+    def _is_past_allocation_timeout(
+        since: datetime | None, *, at_most: timedelta | None = None
+    ) -> bool:
+        """Return whether ``PENDING_ALLOCATION_TIMEOUT_SECONDS`` elapsed since a time.
+
+        :param since: The time to age from, or ``None`` when it is not known.
+        :param at_most: A bound that applies when the configured one is longer.
+        :return: ``True`` when the bound has elapsed; ``False`` for ``None``.
+        """
+        if since is None:
             return False
         from app.tasks import (  # noqa: PLC0415 - tasks.config imports NomadExecutor from this module (cycle)
             config as tasks_config,
         )
 
         bound = tasks_config.tasks_settings.PENDING_ALLOCATION_TIMEOUT_SECONDS
-        elapsed = utc_now() - make_datetime_utc(queue_item.started_at)
+        if at_most is not None:
+            bound = min(bound, at_most.total_seconds())
+        elapsed = utc_now() - make_datetime_utc(since)
         return elapsed.total_seconds() >= bound
 
     async def _persist_nomad_task_logs(

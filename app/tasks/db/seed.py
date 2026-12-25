@@ -41,6 +41,7 @@ from app.tasks.crud import TaskManager
 from app.tasks.db import get_async_session_maker
 from app.tasks.db.engine import engine
 from app.tasks.execution.executors.nomad.constants import (
+    ALLOCATION_LOST_AFTER,
     CHECK_NOMAD_CERT_EXPIRY_TASK_NAME,
     SYNC_FINISHING_TASKS_TASK_NAME,
 )
@@ -385,6 +386,17 @@ _LOG_CAPTURE_HOLD_TASK = {
 
 _LOG_CAPTURE_HOLD_META_OPTIONAL = ["log_capture_hold_seconds"]
 
+#: Keep Nomad from running a script again when its host is out of reach for a while.
+#:
+#: ``Replace`` alone is not enough: with no ``LostAfter`` Nomad gives the allocation
+#: up as lost right after it becomes ``unknown``, and places a second one once the host
+#: is back. The executor ends such a run before that time is up. Nomad takes the
+#: duration in nanoseconds.
+_DISCONNECT_STRATEGY = {
+    "Replace": False,
+    "LostAfter": int(ALLOCATION_LOST_AFTER.total_seconds()) * 10**9,
+}
+
 NOMAD_RUN_COMMAND = {
     "ID": "run-command",
     "Name": "run-command",
@@ -411,6 +423,7 @@ NOMAD_RUN_COMMAND = {
             "Name": "execution",
             "RestartPolicy": {"Attempts": 0, "Mode": "fail"},
             "ReschedulePolicy": {"Attempts": 0},
+            "Disconnect": deepcopy(_DISCONNECT_STRATEGY),
             "Tasks": [
                 deepcopy(_CHECK_STALENESS_TASK),
                 _check_launchable_task("command", allow_strip=False),
@@ -467,8 +480,8 @@ NOMAD_RUN_PYTHON = {
         {
             "Name": "execution",
             "RestartPolicy": {"Attempts": 0, "Mode": "fail"},
-            "PreventRescheduleOnLost": True,
             "ReschedulePolicy": {"Attempts": 0},
+            "Disconnect": deepcopy(_DISCONNECT_STRATEGY),
             "Tasks": [
                 deepcopy(_CHECK_STALENESS_TASK),
                 {
@@ -579,6 +592,7 @@ NOMAD_EXEC_ARTIFACT = {
         {
             "Name": "execution",
             "ReschedulePolicy": {"Attempts": 0},
+            "Disconnect": deepcopy(_DISCONNECT_STRATEGY),
             "Tasks": [
                 deepcopy(_CHECK_STALENESS_TASK),
                 _check_launchable_task("interpreter", allow_strip=True),
@@ -661,8 +675,8 @@ NOMAD_EXEC_PYTHON_ARTIFACT = {
         {
             "Name": "execution",
             "RestartPolicy": {"Attempts": 0, "Mode": "fail"},
-            "PreventRescheduleOnLost": True,
             "ReschedulePolicy": {"Attempts": 0},
+            "Disconnect": deepcopy(_DISCONNECT_STRATEGY),
             "Tasks": [
                 deepcopy(_CHECK_STALENESS_TASK),
                 _check_launchable_task(

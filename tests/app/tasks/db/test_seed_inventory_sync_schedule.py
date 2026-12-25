@@ -25,7 +25,8 @@ the read path and the write path on different databases.
 import inspect
 import json
 from collections.abc import AsyncIterator
-from datetime import datetime
+from copy import deepcopy
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -58,11 +59,15 @@ from app.extensions.models import (
 from app.extensions.sync.syncers.system_facts.syncer import SystemFactsSyncer
 from app.tasks.celery import execute_task_by_name
 from app.tasks.config import InventorySyncSchedule, tasks_settings
+from app.tasks.crud import TaskManager
+from app.tasks.execution.executors.nomad.models import NomadExecutor
 from app.tasks.models import (
     EXECUTE_TASK_BY_NAME_TASK,
     INVENTORY_SYNC_FIRST_RUN_KEY,
     INVENTORY_SYNC_FOLLOWERS_KEY,
     INVENTORY_SYNC_TASK_NAME,
+    Task,
+    TaskBackendEnum,
 )
 from tests.app.db_schema import apply_schema
 from tests.app.tasks.conftest import (
@@ -75,6 +80,9 @@ from tests.app.tasks.conftest import (
 FIFTEEN_MINUTES = IntervalScheduleOption(every=15, period=Period.MINUTES)
 ONE_DAY = IntervalScheduleOption(every=1, period=Period.DAYS)
 OPERATOR_TASK_NAME = "run_inventory-sync_15_minutes"
+SYSTEM_JOB_TEMPLATES = [
+    task for task in seed_module.SYSTEM_TASKS if task.backend == TaskBackendEnum.NOMAD
+]
 
 
 @pytest_asyncio.fixture(name="tasks_maker")
@@ -370,6 +378,47 @@ async def test_startup_seeds_the_schedule(configured, beat_maker, tasks_maker, m
 
     (row,) = await _seeded_rows(beat_maker)
     assert json.loads(row.kwargs)["execution_data"]["meta"]["syncer"] == PMM_SYNCER
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("template", SYSTEM_JOB_TEMPLATES, ids=lambda task: task.name)
+async def test_startup_updates_an_installed_job_template(
+    configured, tasks_maker, mocker, template: Task
+) -> None:
+    """Assert an upgraded install gets a changed template, and Nomad does too.
+
+    The job Nomad holds was submitted before the row changed, which is what makes
+    the next dispatch register it again.
+
+    :param template: The system task whose installed row is out of date.
+    """
+    mocker.patch.object(
+        seed_module, "get_async_session_maker", return_value=tasks_maker
+    )
+    await seed_module.init_tasks_db()
+    async with tasks_maker() as session:
+        installed = await TaskManager.first(session, name=template.name)
+        assert installed is not None
+        outdated = deepcopy(installed.data)
+        del outdated["TaskGroups"][0]["Disconnect"]
+        installed.data = outdated
+        installed.updated_at = utc_now() - timedelta(days=2)
+        await TaskManager.save(session, installed, flag_modified_fields=["data"])
+    submitted = utc_now() - timedelta(days=1)
+    mocker.patch.object(
+        NomadExecutor,
+        "get_job",
+        return_value={"SubmitTime": int(submitted.timestamp() * 10**9)},
+    )
+
+    await seed_module.init_tasks_db()
+
+    async with tasks_maker() as session:
+        updated = await TaskManager.first(session, name=template.name)
+    assert updated is not None
+    assert updated.data == template.data
+    executor = NomadExecutor(endpoint="http://localhost:4646", verify_ssl=False)
+    assert await executor.task_needs_job_register(updated) is True
 
 
 @pytest.mark.asyncio

@@ -3266,7 +3266,7 @@ class TestSyncTaskHistory:
             "JobID": "job-1",
             "EvalID": "eval-1",
             "FollowupEvalID": "eval-followup",
-            "ClientStatus": NomadAllocStatusEnum.RUNNING,
+            "ClientStatus": NomadAllocStatusEnum.FAILED,
             "TaskStates": {"step1": {"StartedAt": "1", "FinishedAt": None}},
         }
         followup_alloc = {
@@ -3485,8 +3485,12 @@ class TestSyncTaskHistoryWithoutTaskStates:
     @pytest.mark.asyncio
     @patch("app.tasks.execution.executors.nomad.models.Nomad")
     async def test_lost_client_status_reaches_terminal_status(self, mock_nomad_cls):
-        """Assert a lost allocation moves the row to LOST with a finish time."""
-        self._backend(
+        """Assert a lost allocation moves the row to LOST and withdraws its job.
+
+        Nomad replaces an allocation that was still pending, so the script would
+        otherwise run once the host is back, after the row ended.
+        """
+        mock_backend = self._backend(
             mock_nomad_cls,
             self._alloc(
                 ClientStatus=NomadAllocStatusEnum.LOST,
@@ -3499,13 +3503,14 @@ class TestSyncTaskHistoryWithoutTaskStates:
 
         assert result.status == TaskHistoryStatusEnum.LOST
         assert result.finished_at == datetime(2023, 11, 14, 22, 13, 20, tzinfo=UTC)
+        mock_backend.job.deregister_job.assert_called_once_with("job-1")
 
     @pytest.mark.asyncio
     @patch("app.tasks.execution.executors.nomad.models.Nomad")
-    async def test_unknown_client_status_without_modify_time(self, mock_nomad_cls):
-        """Assert an unknown allocation lands LOST and still stamps ``finished_at``."""
+    async def test_lost_client_status_without_modify_time(self, mock_nomad_cls):
+        """Assert a lost allocation still stamps ``finished_at`` without a time."""
         self._backend(
-            mock_nomad_cls, self._alloc(ClientStatus=NomadAllocStatusEnum.UNKNOWN)
+            mock_nomad_cls, self._alloc(ClientStatus=NomadAllocStatusEnum.LOST)
         )
         executor = _build_executor()
 
@@ -3545,13 +3550,13 @@ class TestSyncTaskHistoryWithoutTaskStates:
     async def test_populated_task_states_keep_live_row_running(self, mock_nomad_cls):
         """Assert the empty-task-states branch does not touch a started allocation.
 
-        A ``lost`` client status on an allocation that *did* start is left to the
+        A ``failed`` client status on an allocation that *did* start is left to the
         existing dead-job path, so a live row is not terminated early.
         """
         self._backend(
             mock_nomad_cls,
             self._alloc(
-                ClientStatus=NomadAllocStatusEnum.LOST,
+                ClientStatus=NomadAllocStatusEnum.FAILED,
                 TaskStates={"step1": {"StartedAt": "1", "FinishedAt": None}},
             ),
         )
@@ -3620,7 +3625,7 @@ class TestSyncTaskHistoryWithoutTaskStates:
         recoverable from the worker log.
         """
         self._backend(
-            mock_nomad_cls, self._alloc(ClientStatus=NomadAllocStatusEnum.LOST)
+            mock_nomad_cls, self._alloc(ClientStatus=NomadAllocStatusEnum.FAILED)
         )
         executor = _build_executor()
 
@@ -3948,6 +3953,449 @@ class TestSyncTaskHistoryWithoutTaskStates:
         assert reloaded.started_at.tzinfo is None
 
         assert _build_executor()._should_escalate_pending_allocation(reloaded) is True
+
+
+#: Outages on each side of ``PENDING_ALLOCATION_TIMEOUT_OVERRIDE``, by their age.
+ABSENT_HOST_SHORT_OUTAGE = timedelta(seconds=PENDING_ALLOCATION_WITHIN_BOUND_AGE)
+ABSENT_HOST_LONG_OUTAGE = timedelta(seconds=PENDING_ALLOCATION_PAST_BOUND_AGE)
+ABSENT_HOST_FAILURE_REASON = (
+    "The host did not reconnect in time, so the outcome of the run is unknown."
+)
+ABSENT_HOST_NOW = datetime(2026, 9, 1, 12, 0, 0, tzinfo=UTC)
+RUNNING_SCRIPT_STATES = {
+    NomadStep.RUN_SCRIPT: {"State": "running", "StartedAt": "1", "FinishedAt": None},
+    NomadStep.LOG_CAPTURE_HOLD: {"State": "pending"},
+}
+PENDING_SCRIPT_STATES = {
+    NomadStep.RUN_SCRIPT: {"State": "pending", "StartedAt": None, "FinishedAt": None},
+    NomadStep.LOG_CAPTURE_HOLD: {"State": "pending"},
+}
+ENDED_SCRIPT_STATES = {
+    NomadStep.RUN_SCRIPT: {
+        "State": "dead",
+        "Failed": False,
+        "StartedAt": "1",
+        "FinishedAt": "2",
+    },
+    NomadStep.LOG_CAPTURE_HOLD: {"State": "running", "StartedAt": "2"},
+}
+
+
+class TestSyncTaskHistoryAbsentHost:
+    """Test ``_sync_task_history`` on a started run whose host stopped answering.
+
+    Nomad marks the allocation ``unknown`` and lets it carry on when the host
+    returns. The row started long before the outage in every case, so a bound aged
+    from the start of the run would end it at once.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _bound(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Set the age bound the outages here are measured against.
+
+        :param monkeypatch: The fixture that restores the setting.
+        """
+        monkeypatch.setattr(
+            tasks_settings,
+            "PENDING_ALLOCATION_TIMEOUT_SECONDS",
+            PENDING_ALLOCATION_TIMEOUT_OVERRIDE,
+        )
+
+    @staticmethod
+    async def _sync(
+        *, outage: timedelta | None, job: dict[str, Any] | None = None, **alloc: Any
+    ) -> tuple[TaskHistory, MagicMock]:
+        """Sync a row that started a day ago against an allocation of an absent host.
+
+        :param outage: How long ago Nomad last changed the allocation, or ``None``
+            for an allocation that does not say.
+        :param job: Fields to replace on the live dispatched job.
+        :param alloc: Fields to replace on the allocation.
+        :return: The synced row and the Nomad backend mock.
+        """
+        allocation = {
+            "ID": "alloc-1",
+            "JobID": "job-1",
+            "EvalID": "eval-1",
+            "CreateIndex": 1,
+            "ClientStatus": NomadAllocStatusEnum.UNKNOWN,
+            "FollowupEvalID": "eval-lost-after",
+            "TaskStates": RUNNING_SCRIPT_STATES,
+        } | alloc
+        if outage is not None:
+            allocation["ModifyTime"] = int(
+                (ABSENT_HOST_NOW - outage).timestamp() * 10**9
+            )
+        queue_item = _build_queue_item(
+            tracking={
+                "allocation_id": "alloc-1",
+                "evaluation_id": "eval-1",
+                "job_id": "job-1",
+            }
+        )
+        queue_item.started_at = ABSENT_HOST_NOW - timedelta(days=1)
+        with (
+            patch("app.tasks.execution.executors.nomad.models.Nomad") as nomad_cls,
+            patch(
+                "app.tasks.execution.executors.nomad.models.utc_now",
+                return_value=ABSENT_HOST_NOW,
+            ),
+        ):
+            backend = nomad_cls.return_value
+            backend.allocation.get_allocation.return_value = allocation
+            backend.allocations.get_allocations.return_value = []
+            timer = {
+                "ID": "eval-lost-after",
+                "Status": NomadEvalStatusEnum.PENDING,
+                "TriggeredBy": "max-disconnect-timeout",
+            }
+            backend.evaluation.get_evaluation.return_value = timer
+            backend.job.get_evaluations.return_value = [timer]
+            executor = _build_executor(
+                nomad_job={
+                    "ID": "job-1",
+                    "Status": "running",
+                    "Stop": False,
+                    "Dispatched": True,
+                }
+                | (job or {})
+            )
+            result = await executor._sync_task_history(queue_item)
+        return result, backend
+
+    @pytest.mark.parametrize(
+        "task_states",
+        [RUNNING_SCRIPT_STATES, ENDED_SCRIPT_STATES, None],
+        ids=["script-running", "script-ended", "no-states"],
+    )
+    @pytest.mark.asyncio
+    async def test_short_outage_leaves_the_run_running(
+        self, task_states: dict[str, Any] | None
+    ) -> None:
+        """Assert an unknown allocation within the bound ends nothing.
+
+        :param task_states: What Nomad last heard of the allocation's steps.
+        """
+        result, backend = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE, TaskStates=task_states
+        )
+
+        assert result.status == TaskHistoryStatusEnum.RUNNING
+        assert result.finished_at is None
+        backend.job.deregister_job.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unknown_allocation_stays_the_tracked_one(self) -> None:
+        """Assert the timer evaluation of an unknown allocation is not followed."""
+        result, _ = await self._sync(outage=ABSENT_HOST_SHORT_OUTAGE)
+
+        tracking = result.execution_request.tracking
+        assert tracking is not None
+        assert tracking["allocation_id"] == "alloc-1"
+        assert tracking["task_states"] == RUNNING_SCRIPT_STATES
+
+    @pytest.mark.parametrize(
+        "outage", [ABSENT_HOST_LONG_OUTAGE, None], ids=["past-bound", "no-change-time"]
+    )
+    @pytest.mark.asyncio
+    async def test_long_outage_ends_the_run(self, outage: timedelta | None) -> None:
+        """Assert a run whose host stays away ends as LOST and is withdrawn.
+
+        :param outage: How long the host has been gone, if Nomad says.
+        """
+        result, backend = await self._sync(outage=outage)
+
+        assert result.status == TaskHistoryStatusEnum.LOST
+        assert result.finished_at == ABSENT_HOST_NOW
+        assert result.failure_reason == ABSENT_HOST_FAILURE_REASON
+        backend.job.deregister_job.assert_called_once_with("job-1")
+
+    @pytest.mark.parametrize(
+        "client_status", [NomadAllocStatusEnum.LOST, NomadAllocStatusEnum.UNKNOWN]
+    )
+    @pytest.mark.asyncio
+    async def test_known_outcome_is_kept_and_the_job_withdrawn(
+        self, client_status: NomadAllocStatusEnum
+    ) -> None:
+        """Assert a script that ended before the outage keeps its result.
+
+        The job is withdrawn all the same: Nomad would run the script again after it
+        gives the allocation up.
+
+        :param client_status: What Nomad calls the allocation.
+        """
+        result, backend = await self._sync(
+            outage=ABSENT_HOST_LONG_OUTAGE,
+            ClientStatus=client_status,
+            FollowupEvalID="",
+            TaskStates=ENDED_SCRIPT_STATES,
+        )
+
+        assert result.status == TaskHistoryStatusEnum.SUCCESS
+        backend.job.deregister_job.assert_called_once_with("job-1")
+
+    @pytest.mark.parametrize(
+        "task_states",
+        [PENDING_SCRIPT_STATES, RUNNING_SCRIPT_STATES, None],
+        ids=["steps-pending", "script-running", "no-states"],
+    )
+    @pytest.mark.asyncio
+    async def test_lost_allocation_is_withdrawn_at_once(
+        self, task_states: dict[str, Any] | None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Assert a lost allocation ends the row without waiting out the bound.
+
+        Nomad places another allocation as soon as the host returns.
+
+        :param task_states: What Nomad last heard of the allocation's steps.
+        :param caplog: The log, which has to name the allocation.
+        """
+        result, backend = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE,
+            ClientStatus=NomadAllocStatusEnum.LOST,
+            FollowupEvalID="",
+            TaskStates=task_states,
+        )
+
+        assert result.status == TaskHistoryStatusEnum.LOST
+        assert "alloc-1" in caplog.text
+        assert result.finished_at == ABSENT_HOST_NOW - ABSENT_HOST_SHORT_OUTAGE
+        assert result.failure_reason == ABSENT_HOST_FAILURE_REASON
+        backend.job.deregister_job.assert_called_once_with("job-1")
+
+    @pytest.mark.parametrize(
+        ("between", "latest", "changed", "status"),
+        [
+            (
+                "running",
+                ABSENT_HOST_SHORT_OUTAGE,
+                ABSENT_HOST_LONG_OUTAGE,
+                TaskHistoryStatusEnum.RUNNING,
+            ),
+            (
+                "running",
+                ABSENT_HOST_LONG_OUTAGE,
+                timedelta(0),
+                TaskHistoryStatusEnum.LOST,
+            ),
+            (
+                "unknown",
+                ABSENT_HOST_SHORT_OUTAGE,
+                ABSENT_HOST_LONG_OUTAGE,
+                TaskHistoryStatusEnum.RUNNING,
+            ),
+        ],
+        ids=["within-bound", "past-bound", "consecutive-unknown"],
+    )
+    @pytest.mark.asyncio
+    async def test_bound_ages_from_the_newest_unknown_state(
+        self,
+        between: str,
+        latest: timedelta,
+        changed: timedelta,
+        status: TaskHistoryStatusEnum,
+    ) -> None:
+        """Assert neither an earlier outage nor the change time moves the bound.
+
+        :param between: The state recorded between the two outages. Nomad records no
+            return, so its own entries are ``unknown`` one after the other.
+        :param latest: How long ago the current outage began.
+        :param changed: How long ago Nomad last changed the allocation.
+        :param status: The status the row takes.
+        """
+        result, _ = await self._sync(
+            outage=changed,
+            AllocStates=[
+                self._alloc_state("unknown", ABSENT_HOST_LONG_OUTAGE * 2),
+                self._alloc_state(between, ABSENT_HOST_LONG_OUTAGE * 1.5),
+                self._alloc_state("unknown", latest),
+            ],
+        )
+
+        assert result.status == status
+
+    @staticmethod
+    def _alloc_state(value: str, age: timedelta) -> dict[str, Any]:
+        """Return an ``AllocStates`` entry as Nomad writes it.
+
+        :param value: The client status the allocation took.
+        :param age: How long ago it took it.
+        :return: The entry, its time in nanoseconds.
+        """
+        time = (ABSENT_HOST_NOW - age).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+        return {"Field": 0, "Value": value, "Time": time}
+
+    @pytest.mark.asyncio
+    async def test_unreadable_unknown_state_falls_back_to_the_change_time(
+        self,
+    ) -> None:
+        """Assert a time that does not parse does not break the sync."""
+        result, _ = await self._sync(
+            outage=ABSENT_HOST_LONG_OUTAGE,
+            AllocStates=[{"Field": 0, "Value": "unknown", "Time": "soon"}],
+        )
+
+        assert result.status == TaskHistoryStatusEnum.LOST
+
+    @pytest.mark.parametrize(
+        ("days", "status"),
+        [(5, TaskHistoryStatusEnum.RUNNING), (6, TaskHistoryStatusEnum.LOST)],
+    )
+    @pytest.mark.asyncio
+    async def test_setting_beyond_the_nomad_limit_is_capped(
+        self, days: int, status: TaskHistoryStatusEnum, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Assert the row ends before Nomad gives the allocation up and replaces it.
+
+        :param days: How long the host has been gone.
+        :param status: The status the row takes.
+        :param monkeypatch: The fixture that restores the setting.
+        """
+        monkeypatch.setattr(
+            tasks_settings,
+            "PENDING_ALLOCATION_TIMEOUT_SECONDS",
+            int(timedelta(days=90).total_seconds()),
+        )
+
+        result, _ = await self._sync(outage=timedelta(days=days))
+
+        assert result.status == status
+
+    @pytest.mark.asyncio
+    async def test_running_allocation_is_not_aged(self) -> None:
+        """Assert a run on a present host is left alone however old its last change."""
+        result, backend = await self._sync(
+            outage=ABSENT_HOST_LONG_OUTAGE,
+            ClientStatus=NomadAllocStatusEnum.RUNNING,
+            FollowupEvalID="",
+        )
+
+        assert result.status == TaskHistoryStatusEnum.RUNNING
+        backend.job.deregister_job.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_leftover_timer_of_a_running_allocation_is_not_followed(
+        self,
+    ) -> None:
+        """Assert a run goes on when its host is back and the timer id is still set."""
+        result, backend = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE, ClientStatus=NomadAllocStatusEnum.RUNNING
+        )
+
+        assert result.status == TaskHistoryStatusEnum.RUNNING
+        tracking = result.execution_request.tracking
+        assert tracking is not None
+        assert tracking["task_states"] == RUNNING_SCRIPT_STATES
+        backend.allocations.get_allocations.assert_not_called()
+        backend.evaluation.get_evaluation.assert_not_called()
+
+    @pytest.mark.parametrize("known", [["eval-1"], []], ids=["read", "not-read"])
+    @pytest.mark.parametrize(
+        ("triggered_by", "is_timer"),
+        [("max-disconnect-timeout", True), ("alloc-failure", False)],
+    )
+    def test_disconnect_timer_is_told_by_its_trigger(
+        self, known: list[str], triggered_by: str, *, is_timer: bool
+    ) -> None:
+        """Assert the timer is told from a reschedule by what triggered it.
+
+        :param known: The evaluations the caller had read already.
+        :param triggered_by: The trigger Nomad gives the evaluation.
+        :param is_timer: Whether it is the timer.
+        """
+        evaluation = {"ID": "eval-1", "TriggeredBy": triggered_by}
+        with patch("app.tasks.execution.executors.nomad.models.Nomad") as nomad_cls:
+            nomad_cls.return_value.evaluation.get_evaluation.return_value = evaluation
+
+            result = _build_executor()._is_disconnect_timer(
+                "eval-1", dict.fromkeys(known, evaluation)
+            )
+
+        assert result is is_timer
+
+    def test_missing_evaluation_is_not_the_timer(self) -> None:
+        """Assert an evaluation Nomad collected does not break the lookup."""
+        with patch("app.tasks.execution.executors.nomad.models.Nomad") as nomad_cls:
+            nomad_cls.return_value.evaluation.get_evaluation.side_effect = (
+                URLNotFoundNomadException(MagicMock(text="not found"))
+            )
+
+            assert _build_executor()._is_disconnect_timer("gone", {}) is False
+
+    @pytest.mark.asyncio
+    async def test_lost_allocation_does_not_follow_the_timer(self) -> None:
+        """Assert an allocation given up at ``LostAfter`` ends its own row."""
+        result, backend = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE, ClientStatus=NomadAllocStatusEnum.LOST
+        )
+
+        assert result.status == TaskHistoryStatusEnum.LOST
+        backend.job.deregister_job.assert_called_once_with("job-1")
+        backend.evaluation.get_evaluation.assert_called_once_with("eval-lost-after")
+        backend.job.get_evaluations.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_lost_allocation_of_a_shared_job_leaves_the_row_running(
+        self,
+    ) -> None:
+        """Assert a job that runs share is left to run its replacement."""
+        result, backend = await self._sync(
+            outage=ABSENT_HOST_LONG_OUTAGE,
+            job={"Dispatched": False},
+            ClientStatus=NomadAllocStatusEnum.LOST,
+            FollowupEvalID="",
+        )
+
+        assert result.status == TaskHistoryStatusEnum.RUNNING
+        backend.job.deregister_job.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_dead_job_ends_the_run_within_the_bound(self) -> None:
+        """Assert a dead job ends the row without waiting for the host."""
+        result, _ = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE, job={"Status": NOMAD_DEAD_JOB_STATUS}
+        )
+
+        assert result.status == TaskHistoryStatusEnum.LOST
+
+    @pytest.mark.parametrize(
+        ("outage", "status"),
+        [
+            (ABSENT_HOST_SHORT_OUTAGE, TaskHistoryStatusEnum.RUNNING),
+            (ABSENT_HOST_LONG_OUTAGE, TaskHistoryStatusEnum.LOST),
+        ],
+        ids=["within-bound", "past-bound"],
+    )
+    @pytest.mark.asyncio
+    async def test_stopped_job_of_an_absent_host_obeys_the_bound(
+        self, outage: timedelta, status: TaskHistoryStatusEnum
+    ) -> None:
+        """Assert a stopped run waits for its host, which still has to end the script.
+
+        Nomad calls the stopped job ``pending``, not ``dead``, during the outage.
+
+        :param outage: How long the host has been gone.
+        :param status: The status the row takes.
+        """
+        result, _ = await self._sync(
+            outage=outage, job={"Status": "pending", "Stop": True}
+        )
+
+        assert result.status == status
+
+    @pytest.mark.asyncio
+    async def test_stopped_job_whose_host_came_back_ends_as_stopped(self) -> None:
+        """Assert the leftover timer neither is followed nor holds the row RUNNING."""
+        result, _ = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE,
+            job={"Status": "pending", "Stop": True},
+            ClientStatus=NomadAllocStatusEnum.COMPLETE,
+        )
+
+        assert result.status == TaskHistoryStatusEnum.STOPPED
+        tracking = result.execution_request.tracking
+        assert tracking is not None
+        assert tracking["allocation_id"] == "alloc-1"
 
 
 class TestSyncTaskHistoryQueuedEvaluations:

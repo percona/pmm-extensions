@@ -83,6 +83,7 @@ NOMAD_TEMPLATES_WITH_LAUNCH_CHECK = [
 # The subset whose ``run-script`` launches from the effective interpreter, which
 # is what makes stripping a redundant ``sudo`` prefix observable.
 ARTIFACT_TEMPLATES_WITH_STRIP = [NOMAD_EXEC_ARTIFACT, NOMAD_EXEC_PYTHON_ARTIFACT]
+SEVEN_DAYS_IN_NS = 604_800 * 10**9
 STALE_EXIT_CODE = 75
 COMMAND_NOT_FOUND_EXIT_CODE = 127
 # Generous next to the sub-second release measured against live Nomad, but far
@@ -315,6 +316,21 @@ class TestLogCaptureHoldTemplateShape:
         """
         for group in template["TaskGroups"]:
             assert group["ReschedulePolicy"] == {"Attempts": 0}
+
+    @pytest.mark.parametrize("template", NOMAD_TEMPLATES_WITH_STALENESS)
+    def test_unreachable_host_never_gets_a_second_run(self, template) -> None:
+        """Assert a run is not replaced when its host stops answering for a while.
+
+        ``LostAfter`` has to outlast the longest wait for a host: with none, Nomad
+        gives the allocation up as soon as it is ``unknown`` and replaces it.
+        ``PreventRescheduleOnLost`` is ignored since Nomad 1.10.
+        """
+        for group in template["TaskGroups"]:
+            assert group["Disconnect"] == {
+                "Replace": False,
+                "LostAfter": SEVEN_DAYS_IN_NS,
+            }
+            assert "PreventRescheduleOnLost" not in group
 
     @pytest.mark.parametrize("template", NOMAD_TEMPLATES_WITH_STALENESS)
     def test_hold_task_is_not_shared_between_templates(self, template) -> None:
