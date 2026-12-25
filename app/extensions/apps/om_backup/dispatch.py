@@ -36,6 +36,7 @@ from pydantic import SecretStr
 from app.extensions.apps.om_backup.models import (
     BackupManifestStepWrite,
     BackupStepKind,
+    ClusterInventoryStepWrite,
     HostStepWrite,
     PbmAgentsStepWrite,
     PbmBackupStartStepWrite,
@@ -50,6 +51,7 @@ from app.extensions.apps.om_backup.models import (
 from app.extensions.apps.om_backup.scripts import (
     build_agents_script,
     build_backup_start_script,
+    build_cluster_inventory_script,
     build_config_apply_script,
     build_delete_backup_script,
     build_describe_backup_script,
@@ -86,20 +88,22 @@ STEP_SCRIPTS_DIR_NAME = "extensions-om-backup-steps"
 #: Where every PBM host step's script is served from, run as root.
 SCRATCH = ScriptScratch(artifact_type=ARTIFACT_TYPE, dir_name=STEP_SCRIPTS_DIR_NAME)
 
-#: A request for one step of a backup or its deletion.
+#: A request for one step of a backup, its deletion or the check before a restore.
 type _BackupStepWrite = (
     PbmStatusStepWrite
     | PbmBackupStartStepWrite
     | PbmDescribeBackupStepWrite
     | PbmDeleteBackupStepWrite
     | BackupManifestStepWrite
+    | ClusterInventoryStepWrite
 )
 
 #: Each step's declared contract. Every step runs as root on one member, and every one
 #: but the backup's start converges when repeated: a start under another dispatch key
 #: starts another backup, and one under the same key is answered with the first
-#: submission. The configure step and the backup steps run ``pbm``, each of which reads
-#: the agent's connection string from its own environment alone. The shared-directory
+#: submission. The configure step and the backup steps run ``pbm``, and the agents,
+#: configure, manifest and inventory steps ``mongosh``, each of which reads the agent's
+#: connection string from its own environment alone. The shared-directory
 #: check's steps need root to read pbm-agent's unit and drop to its ids, and read no
 #: secret.
 STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
@@ -170,6 +174,11 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
         idempotent=True,
         pbm_cli_secret_exception=True,
     ),
+    BackupStepKind.CLUSTER_INVENTORY: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
 }
 
 #: How long each step's script may run before it is killed, in seconds: the
@@ -178,7 +187,8 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
 #: most one more ``pbm config``. A check reader looks for the marker for at least 64
 #: seconds; the check's writer and clean-up touch one file each. ``pbm`` waits up to 33
 #: seconds for a backup it started, and for a delete until the files are gone. The
-#: manifest step reads the backup's files, then every collection's indexes.
+#: manifest step reads the backup's files, then every collection's indexes, and the
+#: inventory step every collection's indexes.
 STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_INSTALL_MEMBER: 900,
     BackupStepKind.PBM_UNINSTALL_MEMBER: 600,
@@ -192,10 +202,14 @@ STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_DESCRIBE_BACKUP: 120,
     BackupStepKind.PBM_DELETE_BACKUP: 900,
     BackupStepKind.BACKUP_MANIFEST: 600,
+    BackupStepKind.CLUSTER_INVENTORY: 600,
 }
 #: How long a check's clean-up may run when it also proves other members' directories,
 #: which it may have to wait for as a read waits for the marker.
 FS_CHECK_PROOF_TIMEOUT_S = 120
+#: How long a describe step may run when it also reads the backup's namespaces: the most
+#: that read takes, and the step without it.
+DESCRIBE_NAMESPACES_TIMEOUT_S = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,7 +229,7 @@ class StepPlan:
 
 
 def _backup_script(body: _BackupStepWrite, nonce: str) -> str:
-    """Render the script of one step of a backup or its deletion.
+    """Render the script of one step of a backup, its deletion or a restore's check.
 
     :param body: The validated request.
     :param nonce: The dispatch's nonce, stamped on what the script reports.
@@ -227,7 +241,11 @@ def _backup_script(body: _BackupStepWrite, nonce: str) -> str:
         case PbmBackupStartStepWrite():
             return build_backup_start_script(nonce=nonce)
         case PbmDescribeBackupStepWrite():
-            return build_describe_backup_script(nonce=nonce, name=body.params.name)
+            return build_describe_backup_script(
+                nonce=nonce,
+                name=body.params.name,
+                with_namespaces=body.params.with_namespaces,
+            )
         case PbmDeleteBackupStepWrite():
             return build_delete_backup_script(nonce=nonce, name=body.params.name)
         case BackupManifestStepWrite():
@@ -237,6 +255,8 @@ def _backup_script(body: _BackupStepWrite, nonce: str) -> str:
                 start_ts=body.params.start_ts,
                 last_write_ts=body.params.last_write_ts,
             )
+        case ClusterInventoryStepWrite():
+            return build_cluster_inventory_script(nonce=nonce)
         case _:
             assert_never(body)
 
@@ -295,6 +315,11 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
         case _:
             script = _backup_script(body, nonce)
             params |= body.params.model_dump(mode="json")
+            if isinstance(body, PbmDescribeBackupStepWrite):
+                if body.params.with_namespaces:
+                    timeout_s = DESCRIBE_NAMESPACES_TIMEOUT_S
+                else:
+                    del params["with_namespaces"]
     return StepPlan(
         request=HostStepRequest(
             contract=STEP_CONTRACTS[body.step_kind],

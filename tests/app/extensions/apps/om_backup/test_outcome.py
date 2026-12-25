@@ -24,6 +24,7 @@ import pytest
 from app.extensions.apps.om_backup.models import (
     BackupManifestResult,
     BackupStepKind,
+    ClusterInventoryResult,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
@@ -32,6 +33,7 @@ from app.extensions.apps.om_backup.models import (
     ManifestNamespace,
     ManifestOptions,
     ManifestWarning,
+    MAX_PBM_TEXT,
     NamespacesSource,
     PbmAgentHeartbeat,
     PbmAgentsResult,
@@ -51,7 +53,11 @@ from app.extensions.apps.om_backup.outcome import (
     read_outcome,
     StepOutcome,
 )
-from app.extensions.apps.om_backup.scripts import REPORT_PREFIX, StepReport
+from app.extensions.apps.om_backup.scripts import (
+    MANIFEST_MAX,
+    REPORT_PREFIX,
+    StepReport,
+)
 from app.extensions.apps.shared.om.pbm import PbmBackupErrorCode, PbmBackupStatus
 from app.extensions.apps.shared.om.step_contract import StepResultKind
 from tests.app.extensions.apps.om_backup.conftest import (
@@ -947,6 +953,56 @@ class TestDescribeOutcome:
             selective=False,
         )
 
+    @pytest.mark.parametrize("release", ["2.17.0", "2.18.0"])
+    def test_the_namespaces_of_a_backups_files_are_listed(self, release: str) -> None:
+        """List what a manifest would, of what each release printed."""
+        printed = _PBM_FIXTURES.parent / release / "29-collections-describe.json"
+
+        summary = answered(
+            BackupStepKind.PBM_DESCRIBE_BACKUP, printed.read_text(encoding="utf-8")
+        ).summary
+
+        assert isinstance(summary, PbmDescribeBackupResult)
+        listed = [
+            "admin.mine",
+            "om_fixtures.m",
+            "om_fixtures.open",
+            "om_fixtures.orders",
+            "om_fixtures.system.js",
+        ]
+        assert summary.model_dump()["namespaces"] == [{"ns": ns} for ns in listed]
+        assert summary.namespace_count == len(listed)
+        assert summary.truncated is False
+
+    @pytest.mark.parametrize(
+        ("collections", "kept"),
+        [
+            (["shop.a", "shop." + "b" * MAX_PBM_TEXT], 1),
+            (["shop." + "é" * 300 + str(n) for n in range(MANIFEST_MAX // 1000)], None),
+        ],
+        ids=["name-too-long", "too-many"],
+    )
+    def test_namespaces_that_do_not_fit_are_counted(
+        self, collections: list[str], kept: int | None
+    ) -> None:
+        """Describe the backup with fewer names, and say that some are left out."""
+        document = json.loads(recorded("29-collections-describe.json"))
+        document["replsets"][0]["collections"] = collections
+
+        summary = answered(
+            BackupStepKind.PBM_DESCRIBE_BACKUP, json.dumps(document)
+        ).summary
+
+        assert isinstance(summary, PbmDescribeBackupResult)
+        assert summary.namespaces is not None
+        assert summary.truncated is True
+        assert summary.namespace_count == len(collections)
+        if kept is not None:
+            assert len(summary.namespaces) == kept
+        assert (
+            0 < len(json.dumps(summary.model_dump(mode="json"))) < MANIFEST_MAX + 4096
+        )
+
     def test_a_failed_backup_says_only_that_it_has_an_error(self) -> None:
         """Say that PBM gave an error, whose text may name the storage, and not which."""
         document = json.loads(recorded("09-backup-done-describe.json")) | {
@@ -1281,6 +1337,23 @@ class TestManifestOutcome:
         assert isinstance(summary, BackupManifestResult)
         assert [entry.ns for entry in summary.namespaces] == [name]
 
+    @pytest.mark.parametrize("users", [["shop.app"], [], None])
+    def test_a_manifest_carries_the_members_users_and_roles(
+        self, users: list[str] | None
+    ) -> None:
+        """Keep a list that did not fit apart from an empty one."""
+        summary = manifest(["shop.orders"], users=users, roles=["shop.r"]).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert (summary.users, summary.roles) == (users, ["shop.r"])
+
+    def test_a_manifest_recorded_without_users_reads_as_unknown(self) -> None:
+        """Read a line from before users were recorded, and name none."""
+        summary = manifest(["shop.orders"]).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert (summary.users, summary.roles) == (None, None)
+
     def test_a_query_line_that_does_not_validate_fails(self) -> None:
         """Fail on a line the query should not have written, repeating none of it."""
         outcome = manifest(["shop.orders"], ddl_count="secret-text")
@@ -1302,6 +1375,130 @@ class TestManifestOutcome:
         )
 
         assert read_outcome(BackupStepKind.BACKUP_MANIFEST, _NONCE, printed) is None
+
+
+#: A primary's inventory, as the query writes it.
+_INVENTORY: dict[str, Any] = {
+    "member": "node-1:27017",
+    "replica_set": "rs0",
+    "read_started_at": 100,
+    "read_ended_at": 101,
+    "mongodb_version": "7.0.50-26",
+    "fcv": "7.0",
+    "fcv_target": None,
+    "databases": [{"name": "empty", "size": 0}, {"name": "shop", "size": 4096}],
+    "database_count": 2,
+    "databases_truncated": False,
+    "namespaces": _LIVE["namespaces"],
+    "namespace_count": 2,
+    "namespaces_truncated": False,
+    "index_count": 2,
+    "truncated": False,
+    "changed_during_read": 0,
+    "users": ["shop.app"],
+    "users_truncated": False,
+    "roles": [],
+    "roles_truncated": False,
+    "clients": [
+        {
+            "application": None,
+            "user": None,
+            "connections": 2,
+            "active": 0,
+            "name_cut": False,
+        }
+    ],
+    "clients_truncated": False,
+    "client_connections": 2,
+    "connections_left_out": 3,
+    "members": [
+        {
+            "host": "node-1:27017",
+            "state": "PRIMARY",
+            "arbiter": False,
+            "healthy": True,
+        }
+    ],
+    "last_write": 90,
+}
+
+
+def inventory(*lines: str) -> StepOutcome | None:
+    """Read the outcome of an inventory step that reported some lines.
+
+    :param lines: What the step printed.
+    :return: The outcome, or ``None`` when the step did not finish.
+    """
+    return read_outcome(BackupStepKind.CLUSTER_INVENTORY, _NONCE, "\n".join(lines))
+
+
+class TestInventoryOutcome:
+    """Assert an inventory is the whole of what the query wrote, or no inventory."""
+
+    def test_an_inventory_carries_what_the_query_read(self) -> None:
+        """Keep every field, the namespaces in the form a manifest has them in."""
+        outcome = inventory(
+            report(StepReport.INVENTORY_BEGIN),
+            json.dumps(_INVENTORY),
+            report(StepReport.INVENTORY_END),
+        )
+
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.OK
+        assert isinstance(outcome.summary, ClusterInventoryResult)
+        written = manifest(None, stderr="Error: storage: refused").summary
+        assert isinstance(written, BackupManifestResult)
+        assert outcome.summary.namespaces == written.namespaces
+        assert outcome.summary.model_dump(mode="json", exclude={"namespaces"}) == {
+            "kind": "cluster_inventory",
+            **{key: value for key, value in _INVENTORY.items() if key != "namespaces"},
+        }
+
+    @pytest.mark.parametrize(
+        ("step_report", "reason"),
+        [
+            (StepReport.NO_PRIMARY, HostStepReason.NO_PRIMARY),
+            (StepReport.INVENTORY_UNREADABLE, HostStepReason.INVENTORY_UNREADABLE),
+            (StepReport.INVENTORY_TIMED_OUT, HostStepReason.INVENTORY_TIMED_OUT),
+        ],
+    )
+    def test_a_cluster_that_was_not_read_has_no_inventory(
+        self, step_report: StepReport, reason: HostStepReason
+    ) -> None:
+        """Fail with the reason instead of an inventory without databases."""
+        outcome = inventory(report(step_report))
+
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is reason
+        assert outcome.summary is None
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "{}",
+            json.dumps(_INVENTORY | {"database_count": "secret-text"}),
+            json.dumps(_INVENTORY | {"password": "secret-text"}),
+            json.dumps(_INVENTORY | {"clients": [{"application": "secret-text"}]}),
+        ],
+        ids=["empty", "wrong-type", "another-field", "half-a-client"],
+    )
+    def test_a_line_that_does_not_validate_fails(self, line: str) -> None:
+        """Fail on a line the query should not have written, repeating none of it."""
+        outcome = inventory(
+            report(StepReport.INVENTORY_BEGIN), line, report(StepReport.INVENTORY_END)
+        )
+
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.INVALID_RESULT
+        assert outcome.summary is None
+        assert "secret-text" not in str(outcome.result.detail)
+
+    def test_an_inventory_without_its_end_is_no_outcome(self) -> None:
+        """Read a step killed while it printed as no outcome."""
+        printed = [report(StepReport.INVENTORY_BEGIN), json.dumps(_INVENTORY)]
+
+        assert inventory(*printed) is None
 
 
 @pytest.mark.parametrize("step_kind", list(BACKUP_PARAMS))

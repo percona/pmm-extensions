@@ -24,13 +24,14 @@ import pytest
 from pydantic import TypeAdapter
 
 from app.extensions.apps.om_backup.dispatch import (
+    DESCRIBE_NAMESPACES_TIMEOUT_S,
     FS_CHECK_PROOF_TIMEOUT_S,
     plan_step,
     STEP_CONTRACTS,
     STEP_TIMEOUTS_S,
 )
 from app.extensions.apps.om_backup.models import BackupStepKind, HostStepWrite
-from app.extensions.apps.om_backup.scripts import connection_uri
+from app.extensions.apps.om_backup.scripts import _ARCHIVE_READ_WAIT_S, connection_uri
 from app.extensions.apps.shared.om.dispatch import descriptor_fingerprint
 from app.extensions.apps.shared.om.step_contract import StepPrivilege, StepTargetKind
 from tests.app.extensions.apps.om_backup.conftest import (
@@ -61,6 +62,7 @@ _BODIES: Mapping[BackupStepKind, dict[str, Any]] = {
         BackupStepKind.PBM_UNINSTALL_MEMBER
     ),
     BackupStepKind.PBM_AGENTS: plain_body(BackupStepKind.PBM_AGENTS),
+    BackupStepKind.CLUSTER_INVENTORY: plain_body(BackupStepKind.CLUSTER_INVENTORY),
     BackupStepKind.PBM_CONFIG_APPLY: configure_body(),
     **{step_kind: fs_check_body(step_kind) for step_kind in FS_CHECK_STEPS},
     **{step_kind: backup_body(step_kind) for step_kind in BACKUP_PARAMS},
@@ -359,6 +361,33 @@ class TestPlanStep:
         plan = plan_step(_ADAPTER.validate_python(backup_body(step_kind)), "n0")
 
         assert plan.timeout_s == timeout_s
+
+    def test_a_describe_that_lists_namespaces_may_run_longer(self) -> None:
+        """Give the read of the backup's files its time, and record that it is asked."""
+        body = backup_body(BackupStepKind.PBM_DESCRIBE_BACKUP)
+        body["params"] = body["params"] | {"with_namespaces": True}
+
+        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+
+        assert plan.timeout_s == DESCRIBE_NAMESPACES_TIMEOUT_S
+        assert (
+            plan.timeout_s
+            >= _ARCHIVE_READ_WAIT_S
+            + STEP_TIMEOUTS_S[BackupStepKind.PBM_DESCRIBE_BACKUP]
+        )
+        assert plan.request.params["with_namespaces"] is True
+        assert "--with-collections" in plan.request.argv[2]
+
+    def test_an_inventory_carries_the_os_alone(self) -> None:
+        """Plan the inventory with no secret and as long to run as a manifest."""
+        plan = plan_step(
+            _ADAPTER.validate_python(plain_body(BackupStepKind.CLUSTER_INVENTORY)), "n0"
+        )
+
+        assert plan.secret is None
+        assert plan.request.secret_id is None
+        assert plan.request.params == {"step_kind": "cluster_inventory", "os": "rocky"}
+        assert plan.timeout_s == STEP_TIMEOUTS_S[BackupStepKind.BACKUP_MANIFEST]
 
     @pytest.mark.parametrize(
         ("step_kind", "field", "value"),

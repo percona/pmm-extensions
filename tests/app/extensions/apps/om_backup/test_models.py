@@ -24,6 +24,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from app.extensions.apps.om_backup.models import (
     BackupManifestStepWrite,
     BackupStepKind,
+    ClusterInventoryStepWrite,
     HostStepObservation,
     HostStepWrite,
     PbmAgentsStepWrite,
@@ -77,6 +78,7 @@ class TestHostStepWrite:
         [
             (BackupStepKind.PBM_UNINSTALL_MEMBER, PbmUninstallStepWrite),
             (BackupStepKind.PBM_AGENTS, PbmAgentsStepWrite),
+            (BackupStepKind.CLUSTER_INVENTORY, ClusterInventoryStepWrite),
         ],
     )
     def test_a_plain_body_reads_as_its_step(
@@ -622,6 +624,11 @@ class TestBackupStepWrite:
         assert body.params.model_dump(mode="json") == {
             "os": "rocky",
             **BACKUP_PARAMS[step_kind],
+            **(
+                {"with_namespaces": False}
+                if step_kind is BackupStepKind.PBM_DESCRIBE_BACKUP
+                else {}
+            ),
         }
 
     @pytest.mark.parametrize("step_kind", list(BACKUP_PARAMS))
@@ -644,12 +651,23 @@ class TestBackupStepWrite:
             BackupStepKind.PBM_STATUS,
         }
 
+    def test_a_restore_check_runs_only_steps_that_read(self) -> None:
+        """Pin what a restore's check may dispatch."""
+        assert STEPS_BY_KIND[PbmOperationKind.RESTORE_CHECK] == {
+            BackupStepKind.PBM_AGENTS,
+            BackupStepKind.PBM_STATUS,
+            BackupStepKind.PBM_DESCRIBE_BACKUP,
+            BackupStepKind.CLUSTER_INVENTORY,
+        }
+
     @pytest.mark.parametrize(
         ("kind", "step_kind"),
         [
             (PbmOperationKind.BACKUP_RUN, BackupStepKind.PBM_DELETE_BACKUP),
             (PbmOperationKind.BACKUP_DELETE, BackupStepKind.PBM_BACKUP_START),
             (PbmOperationKind.CONFIGURE, BackupStepKind.PBM_BACKUP_START),
+            (PbmOperationKind.RESTORE_CHECK, BackupStepKind.PBM_BACKUP_START),
+            (PbmOperationKind.RESTORE_CHECK, BackupStepKind.PBM_DELETE_BACKUP),
         ],
     )
     def test_a_step_of_another_kind_is_refused(

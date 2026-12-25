@@ -56,13 +56,15 @@ that process through its environment, never as shell text. The process prints on
 word from a fixed set, which a clean-up may follow with member numbers, and nothing
 else, so a step never reports the directory or anything a command printed.
 
-The backup steps, which read the status, start, describe or delete a backup and read its
-manifest, read no secret from the request. Each hands the agent's connection string to
-its ``pbm`` commands, and the manifest step to one ``mongosh`` running a fixed query, in
-an environment variable set for that process alone, and names a backup only as a
-positional parameter. Between their reports they print, with ``pbm``'s exit status, the
-JSON document it answered with, for :mod:`~app.extensions.apps.om_backup.outcome` to
-parse: a storage location among it reaches the task log and goes no further. A document
+The backup steps, which read the status, start, describe or delete a backup, read its
+manifest or read what the replica set has now, read no secret from the request. Each hands
+the agent's connection string to its ``pbm`` commands, and the manifest and inventory steps
+to one ``mongosh`` running a fixed query, in an environment variable set for that process
+alone, and names a backup only as a positional parameter. The inventory step runs no
+``pbm`` and prints only what its query wrote. Between their reports the others print, with
+``pbm``'s exit status, the JSON document it answered with, for
+:mod:`~app.extensions.apps.om_backup.outcome` to parse: a storage location among it
+reaches the task log and goes no further. A document
 holding the connection string or its password is withheld whole. Of an error they print
 only the fixed words of :data:`~app.extensions.apps.shared.om.pbm.PBM_KNOWN_ERRORS` it
 matches, of the storage resync log only fixed texts, and of anything else ``pbm`` printed
@@ -86,6 +88,7 @@ from app.extensions.apps.om_backup.models import (
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
+    MAX_PBM_TEXT,
     PBM_MASK,
     PbmAgentDocument,
     PbmCheckDocument,
@@ -109,6 +112,7 @@ from app.extensions.apps.shared.om.percona_release import (
 __all__ = [
     "AGENT_UNIT",
     "DROP_IN_PATH",
+    "MANIFEST_MAX",
     "PBM_PACKAGE",
     "PBM_USER",
     "REPORT_PREFIX",
@@ -116,6 +120,7 @@ __all__ = [
     "StepReport",
     "build_agents_script",
     "build_backup_start_script",
+    "build_cluster_inventory_script",
     "build_config_apply_script",
     "build_delete_backup_script",
     "build_describe_backup_script",
@@ -208,7 +213,7 @@ _AGENTS_QUERY = (
 _PRIMARY_READ_OPTIONS = "directConnection=false&readPreference=primary"
 #: The query the configure step runs after ``pbm config --file -``: how many storage
 #: resyncs were sent since the step's start time. In every release from 2.6.0 to
-#: 2.17.0, ``pbm`` sends a resync by inserting ``{cmd: "resync", ts: <now>}`` into
+#: 2.18.0, ``pbm`` sends a resync by inserting ``{cmd: "resync", ts: <now>}`` into
 #: ``admin.pbmCmd`` on the primary before it exits, ``<now>`` in seconds by this host's
 #: clock, and only when the configuration changed the storage. The query reads the
 #: primary too, so a secondary that has not replicated the command yet cannot hide it.
@@ -227,7 +232,7 @@ _RESYNC_QUERY = (
 _OUTPUT_MAX = 4 * 1024 * 1024
 #: The largest manifest that keeps options and indexes, and the most a list of names
 #: alone takes, in characters: below :data:`_OUTPUT_MAX`, so a manifest is never cut.
-_MANIFEST_MAX = 3 * 1024 * 1024
+MANIFEST_MAX = 3 * 1024 * 1024
 #: How long the server may take to read the oplog for the manifest, in milliseconds: with
 #: the wait for the backup's files, half of the step's time.
 _OPLOG_READ_MAX_MS = 120_000
@@ -236,7 +241,7 @@ _ERROR_LINE_MAX = 4096
 #: The shortest password a document is searched for: a shorter one matches by chance.
 _WITHHELD_PASSWORD_MIN = 8
 #: How long ``pbm`` may take to read a backup's files, in seconds, before the manifest
-#: step goes on without them.
+#: or describe step goes on without them.
 _ARCHIVE_READ_WAIT_S = 180
 #: A JSON string's characters, to its closing quote.
 _JSON_STRING = r'([^"\\]|\\.)*'
@@ -252,27 +257,26 @@ _RESYNC_REDUCTION = (
 )
 #: The variables the manifest step's query reads the backup's start and last write from.
 _QUERY_LAST_VAR = "OM_QUERY_LAST"
-#: The query the manifest step runs, after ``pbm`` read the backup's files. It lists the
-#: member's namespaces a backup holds, with facts of their options and indexes, then reads
-#: from the oplog, in one pass, the names created or renamed to since the backup's start
-#: and how many drops and renames ran up to its last write. No literal a user wrote in a
-#: validator, a view's pipeline or an index's filter is written: of the options only a time
-#: series' and the expiry are, the others as whether they are set, and of a partial filter
-#: the fields it names. The namespaces are read first, so one created meanwhile is among
-#: the created ones. A view, and a time series' view, is created by an insert into
-#: ``system.views``. PBM drops collections of its own in ``admin`` during every backup, so
-#: those do not count. A collection dropped before its indexes are read is left out. An
-#: oplog not read in :data:`_OPLOG_READ_MAX_MS`, or overwritten under the reader, is
-#: reported as incomplete. Past :data:`_MANIFEST_MAX` the options and indexes are left out,
-#: then names, which are still counted. A key's fields are written as a list, as a reader
-#: may not keep an object's order, and every other character than ASCII is escaped, so
-#: nothing splits the line.
-_MANIFEST_QUERY = (
-    f"const conn = new Mongo(process.env.{_QUERY_URI_VAR});\n"
-    'conn.setReadPref("secondaryPreferred");\n'
-    f"const start = Number(process.env.{_QUERY_SINCE_VAR});\n"
-    f"const last = Number(process.env.{_QUERY_LAST_VAR});\n"
-    f"const max = {_MANIFEST_MAX};\n"
+#: The role PMM gives :data:`PBM_USER`, which PBM keeps through a restore as the user.
+_PBM_ROLE = "pbmAnyAction"
+#: The most one list of databases, users, roles or clients takes, in characters: four of
+#: them and a manifest stay below :data:`_OUTPUT_MAX`.
+_NAMES_MAX = 240 * 1024
+#: The part of a query that lists the databases' namespaces a backup holds, from ``conn``,
+#: with facts of their options and indexes, for the manifest and the inventory step alike.
+#: No literal a user wrote in a validator, a view's pipeline or an index's filter is
+#: written: of the options only a time series' and the expiry are, the others as whether
+#: they are set, and of a partial filter the fields it names. A collection dropped before
+#: its indexes are read is left out and counted in ``skipped``, and ``seen`` keeps the
+#: identity of every other. Past :data:`MANIFEST_MAX` the options and indexes are left
+#: out, then names, which are still counted. Every option whose value is not written whole
+#: is named, so one unknown here is too, but not an index's usual version. A key's fields
+#: are written as a list, as a reader may not keep an object's order; ``mongosh`` itself
+#: puts number-like fields first, so such a key is named among the options. Every other
+#: character than ASCII is escaped, so nothing splits the line. ``created`` is for the
+#: manifest step to set.
+_NAMESPACES_QUERY = (
+    f"const max = {MANIFEST_MAX};\n"
     'const own = (db, name) => db === "admin" && name.startsWith("pbm");\n'
     "const text = (value) => EJSON.stringify(value, {relaxed: true}).replace(\n"
     "  /[\\u007f-\\uffff]/g,\n"
@@ -281,6 +285,15 @@ _MANIFEST_QUERY = (
     "  const number = Number(value ?? NaN);\n"
     "  return Number.isSafeInteger(number) ? number : null;\n"
     "};\n"
+    "const others = (options, carried, prefix) => Object.entries(options)\n"
+    "  .filter(([name, value]) => !(Object.hasOwn(carried, name) && carried[name](value)))\n"
+    "  .map(([name]) => prefix + name).sort();\n"
+    'const isFlag = (value) => typeof value === "boolean";\n'
+    'const isText = (value) => typeof value === "string";\n'
+    "const isWhole = (value) => whole(value) !== null;\n"
+    "const isAny = () => true;\n"
+    "const keepsOrder = (key) => Object.keys(key).length === 1\n"
+    "  || !Object.keys(key).some((field) => /^[0-9]+$/.test(field));\n"
     "const optionsOf = (options) => {\n"
     "  const series = options.timeseries;\n"
     "  return {\n"
@@ -291,7 +304,12 @@ _MANIFEST_QUERY = (
     "      bucket_rounding_seconds: whole(series.bucketRoundingSeconds)} : null,\n"
     "    expire_after_seconds: whole(options.expireAfterSeconds),\n"
     "    capped: !!options.capped, clustered: !!options.clusteredIndex,\n"
-    "    has_validator: !!options.validator, has_collation: !!options.collation};\n"
+    "    has_validator: !!options.validator, has_collation: !!options.collation,\n"
+    "    other_options: others(options, {timeseries: isAny, capped: isFlag,\n"
+    '      expireAfterSeconds: isWhole}, "").concat(others(series ?? {}, {\n'
+    "      timeField: isText, metaField: isText, granularity: isText,\n"
+    "      bucketMaxSpanSeconds: isWhole, bucketRoundingSeconds: isWhole},\n"
+    '      "timeseries."))};\n'
     "};\n"
     "const fieldsOf = (filter) => Object.entries(filter).flatMap(([key, value]) =>\n"
     '  !key.startsWith("$") ? [key]\n'
@@ -304,11 +322,23 @@ _MANIFEST_QUERY = (
     "  partial_filter_fields:\n"
     "    [...new Set(fieldsOf(index.partialFilterExpression ?? {}))].sort(),\n"
     "  expire_after_seconds: whole(index.expireAfterSeconds),\n"
-    "  collation: index.collation ?? null});\n"
+    "  collation: index.collation ?? null,\n"
+    "  other_options: others(index, {name: isAny, key: keepsOrder, unique: isFlag,\n"
+    "    sparse: isFlag, hidden: isFlag, expireAfterSeconds: isWhole, collation: isAny,\n"
+    '    v: (value) => whole(value) === 2}, "")});\n'
     "const strip = (entry) => { entry.options = null; entry.indexes = []; };\n"
-    'const listed = conn.getDB("admin").adminCommand({listDatabases: 1, nameOnly: true})\n'
-    "  .databases.map((d) => d.name)\n"
-    '  .filter((name) => name !== "local" && name !== "config");\n'
+    "const databasesOf = () =>\n"
+    '  conn.getDB("admin").adminCommand({listDatabases: 1, nameOnly: true})\n'
+    "    .databases.map((d) => d.name)\n"
+    '    .filter((name) => name !== "local" && name !== "config");\n'
+    "const namespacesOf = (name) => conn.getDB(name).getCollectionInfos()\n"
+    '  .filter((info) => !own(name, info.name) && (!info.name.startsWith("system.")\n'
+    '    || (name !== "admin" && info.name === "system.js")));\n'
+    "const identityOf = (name, info) =>\n"
+    '  name + "." + info.name + " " + text(info.info?.uuid ?? null);\n'
+    "const listed = databasesOf();\n"
+    "const seen = new Set();\n"
+    "let skipped = 0;\n"
     "const namespaces = [];\n"
     "let namespaceCount = 0;\n"
     "let indexCount = 0;\n"
@@ -316,18 +346,18 @@ _MANIFEST_QUERY = (
     "let names = 0;\n"
     "for (const name of listed) {\n"
     "  const db = conn.getDB(name);\n"
-    "  for (const info of db.getCollectionInfos()) {\n"
-    '    if (own(name, info.name) || (info.name.startsWith("system.")\n'
-    '        && (name === "admin" || info.name !== "system.js"))) continue;\n'
+    "  for (const info of namespacesOf(name)) {\n"
     "    let indexes = [];\n"
     '    if (info.type !== "view") {\n'
     "      try {\n"
     "        indexes = db.getCollection(info.name).getIndexes();\n"
     "      } catch (error) {\n"
-    '        if (error.codeName === "NamespaceNotFound") continue;\n'
-    "        throw error;\n"
+    '        if (error.codeName !== "NamespaceNotFound") throw error;\n'
+    "        skipped += 1;\n"
+    "        continue;\n"
     "      }\n"
     "    }\n"
+    "    seen.add(identityOf(name, info));\n"
     '    const entry = {ns: name + "." + info.name, type: info.type,\n'
     "      options: optionsOf(info.options ?? {}), indexes: indexes.map(indexOf),\n"
     "      index_count: indexes.length, created: false};\n"
@@ -341,6 +371,40 @@ _MANIFEST_QUERY = (
     "}\n"
     "const truncated = size > max;\n"
     "if (truncated) namespaces.forEach(strip);\n"
+)
+#: The part of a query, after :data:`_NAMESPACES_QUERY`, that reads the names of users and
+#: roles without PBM's own. A name that is too long is left out: cut, it could equal another.
+_ACCOUNTS_QUERY = (
+    "const bounded = (items) => {\n"
+    "  let used = 0;\n"
+    f"  return items.filter((item) => (used += text(item).length + 1) <= {_NAMES_MAX});\n"
+    "};\n"
+    "const accountsOf = (collection, own) => {\n"
+    '  const found = conn.getDB("admin").getCollection(collection)\n'
+    "    .find({_id: {$ne: own}}, {_id: 1}).sort({_id: 1}).toArray()\n"
+    "    .map((account) => account._id);\n"
+    "  const names = bounded(\n"
+    f"    found.filter((name) => name.length <= {MAX_PBM_TEXT}));\n"
+    "  return {names: names, truncated: names.length < found.length};\n"
+    "};\n"
+    f'const users = accountsOf("system.users", "admin.{PBM_USER}");\n'
+    f'const roles = accountsOf("system.roles", "admin.{_PBM_ROLE}");\n'
+)
+#: The query the manifest step runs, after ``pbm`` read the backup's files: the namespaces
+#: (:data:`_NAMESPACES_QUERY`), the users and roles, ``null`` when they do not all fit,
+#: then from the oplog, in one pass, the names created or renamed to since the backup's
+#: start and how many drops and renames ran up to its last write. The namespaces are read
+#: first, so one created meanwhile is among the created ones. A view, and a time series'
+#: view, is created by an insert into ``system.views``. PBM drops collections of its own
+#: in ``admin`` during every backup, so those do not count. An oplog not read in
+#: :data:`_OPLOG_READ_MAX_MS`, or overwritten under the reader, is reported as incomplete.
+_MANIFEST_QUERY = (
+    f"const conn = new Mongo(process.env.{_QUERY_URI_VAR});\n"
+    'conn.setReadPref("secondaryPreferred");\n'
+    f"const start = Number(process.env.{_QUERY_SINCE_VAR});\n"
+    f"const last = Number(process.env.{_QUERY_LAST_VAR});\n"
+    f"{_NAMESPACES_QUERY}"
+    f"{_ACCOUNTS_QUERY}"
     'const oplog = conn.getDB("local").getCollection("oplog.rs");\n'
     "const created = new Set();\n"
     "let ddl = 0;\n"
@@ -386,8 +450,189 @@ _MANIFEST_QUERY = (
     "const result = {namespaces: namespaces, namespace_count: namespaceCount,\n"
     "  index_count: indexCount, ddl_count: ddl,\n"
     "  oplog_complete: read && oldest.ts.getHighBitsUnsigned() < start,\n"
-    "  truncated: truncated};\n"
+    "  truncated: truncated, users: users.truncated ? null : users.names,\n"
+    "  roles: roles.truncated ? null : roles.names};\n"
     f'require("fs").writeFileSync(process.env.{_QUERY_OUT_VAR}, text(result) + "\\n");\n'
+)
+#: How the inventory step's connections name themselves, so it can leave them out.
+_INVENTORY_APP_NAME = "pmm-cluster-inventory"
+#: How the connections of PBM and PMM's monitoring name themselves.
+_PBM_APP_NAMES = "^pbm"
+_MONITORING_APP_NAMES = "^(mongodb_exporter|QAN-mongodb-|rta-mongodb-)"
+#: The most characters of an application's name the inventory keeps, as many as MongoDB
+#: itself accepts in bytes.
+_APP_NAME_MAX = 128
+#: The user PMM's monitoring logs in as, in ``admin``. Under another name, as an admin may
+#: give an existing cluster's, its connections are listed as any client's.
+_MONITORING_USER = "pmm"
+#: How long the server may take to list its connections, in milliseconds, before the
+#: inventory goes on without them.
+_CLIENTS_READ_MAX_MS = 30_000
+#: The oplog's commands that change a collection and name it without its database.
+_ADMIN_COMMANDS = (
+    "create",
+    "drop",
+    "collMod",
+    "createIndexes",
+    "commitIndexBuild",
+    "dropIndexes",
+)
+#: How long the inventory's query may take, in milliseconds: less than the step, which
+#: would end it without a reason.
+_INVENTORY_READ_MAX_MS = 540_000
+#: What the inventory's query writes in place of a document when it took longer.
+_TIMED_OUT = "timed_out"
+#: How long the server may look for the newest write in the oplog, in milliseconds.
+_LAST_WRITE_READ_MAX_MS = 10_000
+#: How long the inventory's query waits for a primary, in milliseconds: longer than an
+#: election, where ``mongosh`` alone gives a local member two seconds.
+_PRIMARY_WAIT_MS = 30_000
+#: What the inventory's query writes in place of a document when the member answers and
+#: knows no primary.
+_NO_PRIMARY = "no_primary"
+#: The names of a replica set member's states, by MongoDB's number for each.
+_MEMBER_STATES = json.dumps(
+    {
+        0: "STARTUP",
+        1: "PRIMARY",
+        2: "SECONDARY",
+        3: "RECOVERING",
+        5: "STARTUP2",
+        6: "UNKNOWN",
+        7: "ARBITER",
+        8: "DOWN",
+        9: "ROLLBACK",
+        10: "REMOVED",
+    }
+)
+#: The query the inventory step runs (:func:`build_cluster_inventory_script`). Of a client's
+#: operation only its application, user and activity leave the server, never its command. A
+#: name that is not UTF-8 is read with replacement characters. The namespaces are listed
+#: again at the end, as one renamed during the read can be missed under both its names.
+_INVENTORY_QUERY = (
+    f"const uri = process.env.{_QUERY_URI_VAR};\n"
+    "const connect = (options) => new Mongo(uri + (uri.includes("
+    f'"?") ? "&" : "?") + options\n'
+    f'  + "&serverSelectionTimeoutMS={_PRIMARY_WAIT_MS}&appName={_INVENTORY_APP_NAME}");\n'
+    "const write = (line) =>\n"
+    f'  require("fs").writeFileSync(process.env.{_QUERY_OUT_VAR}, line + "\\n");\n'
+    "const limit = setTimeout(() => {\n"
+    f'  write("{_TIMED_OUT}");\n'
+    "  process.exit(0);\n"
+    f"}}, {_INVENTORY_READ_MAX_MS});\n"
+    'const helloOf = (from) => from.getDB("admin").runCommand({hello: 1});\n'
+    "let conn = null;\n"
+    "try {\n"
+    f'  conn = connect("{_PRIMARY_READ_OPTIONS}");\n'
+    "} catch (error) {\n"
+    '  const hello = helloOf(connect("directConnection=true"));\n'
+    "  if (!hello.setName || hello.primary) throw error;\n"
+    "}\n"
+    "if (conn === null) {\n"
+    f'  write("{_NO_PRIMARY}");\n'
+    "} else {\n"
+    "const before = helloOf(conn);\n"
+    f"{_NAMESPACES_QUERY}"
+    f"{_ACCOUNTS_QUERY}"
+    'const admin = conn.getDB("admin");\n'
+    "const databases = admin.adminCommand({listDatabases: 1}).databases\n"
+    '  .filter((db) => !["admin", "config", "local"].includes(db.name))\n'
+    "  .map((db) => ({name: db.name, size: whole(db.sizeOnDisk)}))\n"
+    "  .sort((a, b) => (a.name < b.name ? -1 : 1));\n"
+    "const listedDatabases = bounded(databases);\n"
+    "const again = new Set();\n"
+    "for (const name of databasesOf()) {\n"
+    "  for (const info of namespacesOf(name)) again.add(identityOf(name, info));\n"
+    "}\n"
+    "const changed = skipped + [...seen].filter((one) => !again.has(one)).length\n"
+    "  + [...again].filter((one) => !seen.has(one)).length;\n"
+    f"const states = {_MEMBER_STATES};\n"
+    "const arbiters = new Set(admin.adminCommand({replSetGetConfig: 1}).config.members\n"
+    "  .filter((member) => member.arbiterOnly).map((member) => member.host));\n"
+    "const members = admin.adminCommand({replSetGetStatus: 1}).members.map((member) => ({\n"
+    '  host: member.name, state: states[member.state] ?? "UNKNOWN",\n'
+    "  arbiter: arbiters.has(member.name), healthy: Number(member.health) === 1}));\n"
+    "const cut = (value, length) => {\n"
+    "  const points = Array.from(value);\n"
+    "  return points.length > length\n"
+    '    ? [points.slice(0, length).join(""), true] : [value, false];\n'
+    "};\n"
+    "const isOurs = (application, user) =>\n"
+    f'  user === "admin.{PBM_USER}"\n'
+    f'    || ((user === "" || user === "admin.{_MONITORING_USER}")\n'
+    f"      && /{_MONITORING_APP_NAMES}/.test(application))\n"
+    f'    || (user === "" && (/{_PBM_APP_NAMES}/.test(application)\n'
+    f'      || application === "{_INVENTORY_APP_NAME}"));\n'
+    "const sum = (groups) => groups.reduce((all, group) => all + group.connections, 0);\n"
+    "let clients = null;\n"
+    "let leftOut = null;\n"
+    "try {\n"
+    "  const groups = admin.aggregate([\n"
+    "    {$currentOp: {allUsers: true, idleConnections: true, idleSessions: false}},\n"
+    "    {$match: {client: {$exists: true}}},\n"
+    '    {$project: {appName: 1, active: 1, user: {$first: "$effectiveUsers"}}},\n'
+    '    {$match: {$nor: [{"user.db": "local", "user.user": "__system"}]}},\n'
+    '    {$group: {_id: {application: "$appName", user: "$user"},\n'
+    '      connections: {$sum: 1}, active: {$sum: {$cond: ["$active", 1, 0]}}}},\n'
+    "    {$sort: {connections: -1, _id: 1}}],\n"
+    f"    {{enableUtf8Validation: false, maxTimeMS: {_CLIENTS_READ_MAX_MS}}}).toArray()\n"
+    "    .map(({_id: {application, user}, connections, active}) => ({\n"
+    '      application: application ?? "",\n'
+    '      user: user ? user.db + "." + user.user : "",\n'
+    "      connections: whole(connections), active: whole(active)}));\n"
+    "  const others = groups.filter((group) => !isOurs(group.application, group.user));\n"
+    "  leftOut = sum(groups) - sum(others);\n"
+    "  clients = others.map(({application, user, connections, active}) => {\n"
+    f"    const [app, appCut] = cut(application, {_APP_NAME_MAX});\n"
+    f"    const [name, nameCut] = cut(user, {MAX_PBM_TEXT});\n"
+    "    return {application: app || null, user: name || null,\n"
+    "      connections: connections, active: active, name_cut: appCut || nameCut};\n"
+    "  });\n"
+    "} catch (error) {\n"
+    "  clients = null;\n"
+    "}\n"
+    "const listedClients = clients && bounded(clients);\n"
+    "const user = {$not: /^(config[.]|local[.]|admin[.](pbm|[$]cmd$))/};\n"
+    "const notOwn = /^(?!pbm|system[.])/;\n"
+    f"const commands = {json.dumps(_ADMIN_COMMANDS)}\n"
+    '  .map((name) => ({["o." + name]: notOwn}))\n'
+    '  .concat([{"o.renameCollection": /^admin[.](?!pbm|system[.])/}]);\n'
+    'const ofUser = {$or: [{ns: user}, {ns: "admin.$cmd", $or: commands}]};\n'
+    "let newest = null;\n"
+    "try {\n"
+    '  newest = conn.getDB("local").getCollection("oplog.rs").find({$or: [\n'
+    '    {op: {$in: ["i", "u", "d", "c"]}, ...ofUser},\n'
+    '    {op: "c", "o.applyOps": {$elemMatch: ofUser}}]}, {ts: 1})\n'
+    f"    .sort({{$natural: -1}}).limit(1).maxTimeMS({_LAST_WRITE_READ_MAX_MS})\n"
+    "    .toArray()[0] ?? null;\n"
+    "} catch (error) {\n"
+    '  if (!["MaxTimeMSExpired", "CappedPositionLost"].includes(error.codeName)) throw error;\n'
+    "}\n"
+    "const parameter = {getParameter: 1, featureCompatibilityVersion: 1};\n"
+    "const fcv = admin.adminCommand(parameter).featureCompatibilityVersion;\n"
+    "const version = admin.adminCommand({buildInfo: 1}).version;\n"
+    "const after = helloOf(conn);\n"
+    "const secondsOf = (hello) => Math.floor(hello.localTime.getTime() / 1000);\n"
+    "const same = after.isWritablePrimary && after.me === before.me\n"
+    "  && String(after.electionId) === String(before.electionId);\n"
+    f'write(!same ? "{_NO_PRIMARY}" : text({{\n'
+    "  member: after.me, replica_set: after.setName,\n"
+    "  read_started_at: secondsOf(before), read_ended_at: secondsOf(after),\n"
+    "  mongodb_version: version, fcv: fcv.version, fcv_target: fcv.targetVersion ?? null,\n"
+    "  databases: listedDatabases, database_count: databases.length,\n"
+    "  databases_truncated: listedDatabases.length < databases.length,\n"
+    "  namespaces: namespaces, namespace_count: namespaceCount,\n"
+    "  namespaces_truncated: namespaces.length < namespaceCount,\n"
+    "  index_count: indexCount, truncated: truncated, changed_during_read: changed,\n"
+    "  users: users.names, users_truncated: users.truncated,\n"
+    "  roles: roles.names, roles_truncated: roles.truncated,\n"
+    "  clients: listedClients,\n"
+    "  clients_truncated: clients !== null && listedClients.length < clients.length,\n"
+    "  client_connections: clients && sum(clients), connections_left_out: leftOut,\n"
+    "  members: members,\n"
+    "  last_write: newest && newest.ts.getHighBitsUnsigned()}));\n"
+    "}\n"
+    "clearTimeout(limit);\n"
 )
 #: The start of the name of every file the shared-directory check creates.
 _FS_CHECK_PREFIX = ".pmm-storage-check."
@@ -551,6 +796,12 @@ class StepReport(StrEnum):
     :cvar MANIFEST_BEGIN: The member's namespaces follow, as one line of JSON.
     :cvar MANIFEST_END: The member's namespaces ended.
     :cvar MANIFEST_UNREADABLE: ``mongosh`` did not read the member's namespaces.
+    :cvar INVENTORY_BEGIN: What the primary has follows, as one line of JSON.
+    :cvar INVENTORY_END: What the primary has ended.
+    :cvar INVENTORY_UNREADABLE: ``mongosh`` did not read what the primary has.
+    :cvar INVENTORY_TIMED_OUT: Reading what the primary has took too long.
+    :cvar NO_PRIMARY: The member answered and no primary did, or the primary changed
+        during the read.
     """
 
     INSTALLED = "installed"
@@ -597,6 +848,11 @@ class StepReport(StrEnum):
     MANIFEST_BEGIN = "manifest_begin"
     MANIFEST_END = "manifest_end"
     MANIFEST_UNREADABLE = HostStepReason.MANIFEST_UNREADABLE.value
+    INVENTORY_BEGIN = "inventory_begin"
+    INVENTORY_END = "inventory_end"
+    INVENTORY_UNREADABLE = HostStepReason.INVENTORY_UNREADABLE.value
+    INVENTORY_TIMED_OUT = HostStepReason.INVENTORY_TIMED_OUT.value
+    NO_PRIMARY = HostStepReason.NO_PRIMARY.value
 
 
 def connection_uri(password: SecretStr, port: int) -> SecretStr:
@@ -1863,19 +2119,53 @@ def build_backup_start_script(*, nonce: str) -> str:
     )
 
 
-def build_describe_backup_script(*, nonce: str, name: str) -> str:
+def _read_archive() -> str:
+    """Return the bash that has ``pbm`` describe ``$1`` with its files' namespaces.
+
+    :return: Bash leaving what ``pbm`` printed in ``$work/pbm.out`` and
+        ``$work/pbm.err`` and its exit status in ``rc``, that of a killed command when
+        it did not end in :data:`_ARCHIVE_READ_WAIT_S` seconds.
+    """
+    return (
+        "rc=0\n"
+        'PBM_MONGODB_URI=$uri pbm describe-backup "$1" --with-collections -o json '
+        '</dev/null >"$work/pbm.out" 2>"$work/pbm.err" &\n'
+        "pid=$! alive=yes\n"
+        f"for _ in $(seq 1 {_ARCHIVE_READ_WAIT_S}); do\n"
+        '  if ! kill -0 "$pid" 2>/dev/null; then alive=; break; fi\n'
+        "  sleep 1\n"
+        "done\n"
+        'if [ -n "$alive" ]; then kill -KILL "$pid" 2>/dev/null || true; fi\n'
+        'wait "$pid" 2>/dev/null || rc=$?\n'
+    )
+
+
+def build_describe_backup_script(
+    *, nonce: str, name: str, with_namespaces: bool = False
+) -> str:
     """Render the ``pbm_describe_backup`` step's body.
+
+    With ``with_namespaces``, ``pbm`` first reads the backup's namespaces from its files
+    too (:func:`_read_archive`). When it cannot, in time or at all, or prints more than a
+    step does, it describes the backup without them, as it does otherwise.
 
     :param nonce: The dispatch's nonce.
     :param name: The backup's name, validated as a time.
+    :param with_namespaces: Whether to list the backup's namespaces.
     :return: The body.
     """
-    return (
-        f"{_backup_head(nonce)}"
-        f"{_name_backup(name)}"
-        f"{_run_pbm('describe-backup "$1"', 'name')}"
-        f"{_BACKUP_TAIL}"
-    )
+    describe = _run_pbm('describe-backup "$1"', "name")
+    if with_namespaces:
+        describe = (
+            f"{_read_archive()}"
+            f'if [ "$rc" -eq 0 ] && [ "$(stat -c %s "$work/pbm.out")" -lt {_OUTPUT_MAX} ]; '
+            "then\n"
+            'answer "$rc" name\n'
+            "else\n"
+            f"{describe}"
+            "fi\n"
+        )
+    return f"{_backup_head(nonce)}{_name_backup(name)}{describe}{_BACKUP_TAIL}"
 
 
 def build_delete_backup_script(*, nonce: str, name: str) -> str:
@@ -1919,18 +2209,48 @@ def build_manifest_script(
         f"{_backup_head(nonce)}"
         f"{_require_mongosh()}"
         f"{_name_backup(name)}"
-        "rc=0\n"
-        'PBM_MONGODB_URI=$uri pbm describe-backup "$1" --with-collections -o json '
-        '</dev/null >"$work/pbm.out" 2>"$work/pbm.err" &\n'
-        "pid=$! alive=yes\n"
-        f"for _ in $(seq 1 {_ARCHIVE_READ_WAIT_S}); do\n"
-        '  if ! kill -0 "$pid" 2>/dev/null; then alive=; break; fi\n'
-        "  sleep 1\n"
-        "done\n"
-        'if [ -n "$alive" ]; then kill -KILL "$pid" 2>/dev/null || true; fi\n'
-        'wait "$pid" 2>/dev/null || rc=$?\n'
+        f"{_read_archive()}"
         'answer "$rc" name\n'
         f"{query}"
         f'section "$work/manifest.json" {StepReport.MANIFEST_BEGIN} '
         f"{StepReport.MANIFEST_END}\n"
+    )
+
+
+def build_cluster_inventory_script(*, nonce: str) -> str:
+    """Render the ``cluster_inventory`` step's body.
+
+    Runs :data:`_INVENTORY_QUERY` in one ``mongosh`` (:func:`_run_query`), which only
+    reads, from the primary wherever the step runs, and prints what it wrote. No ``pbm``
+    runs. The databases are read after the namespaces, so one created meanwhile is listed.
+    An arbiter is known from the configuration, as a member that is down reports no role.
+
+    A driver watches the server without logging in, so connections of nobody count as
+    clients. PBM is known by its user, monitoring by its user and application, and a
+    connection of nobody by its application, so another user's client that takes such a
+    name is still listed. Those left out are counted.
+
+    :param nonce: The dispatch's nonce.
+    :return: The body, reporting :attr:`StepReport.NO_PRIMARY` and stopping when the
+        query found no primary, or not the same one to its end, and
+        :attr:`StepReport.INVENTORY_TIMED_OUT` when it took too long.
+    """
+    query = _run_query("inventory", _INVENTORY_QUERY, StepReport.INVENTORY_UNREADABLE)
+    stops = "".join(
+        f'if grep -qx {word} "$work/inventory.json"; then\n'
+        f"  report {report}\n"
+        "  exit 1\n"
+        "fi\n"
+        for word, report in (
+            (_NO_PRIMARY, StepReport.NO_PRIMARY),
+            (_TIMED_OUT, StepReport.INVENTORY_TIMED_OUT),
+        )
+    )
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_require_mongosh()}"
+        f"{query}"
+        f"{stops}"
+        f'section "$work/inventory.json" {StepReport.INVENTORY_BEGIN} '
+        f"{StepReport.INVENTORY_END}\n"
     )

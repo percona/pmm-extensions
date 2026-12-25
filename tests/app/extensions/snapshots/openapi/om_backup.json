@@ -4177,7 +4177,7 @@
       },
       "om_backup__BackupManifestResult": {
         "additionalProperties": false,
-        "description": "Report a finished backup's namespaces, with their indexes and options.\n\nNeither system collections nor the ``local`` and ``config`` databases nor PBM's own\ncollections are listed, apart from each database's ``system.js``.\n\n:param kind: ``backup_manifest``.\n:param namespaces_source: Where the list of namespaces comes from.\n:param namespaces: The namespaces, sorted by name.\n:param namespace_count: How many namespaces there are, listed or not.\n:param index_count: How many indexes the member has on them, listed or not.\n:param missing_namespaces: The namespaces the member has, that existed when the\n    backup started and that the backup's files lack, sorted.\n:param ddl_count: How many drops and renames ran while the backup did, or ``None``\n    when the oplog no longer reaches back to its start or was not read in time.\n:param warnings: What a reader should know about the manifest.\n:param truncated: Whether options and indexes were left out.",
+        "description": "Report a finished backup's namespaces, with their indexes and options.\n\nNeither system collections nor the ``local`` and ``config`` databases nor PBM's own\ncollections are listed, apart from each database's ``system.js``.\n\n:param kind: ``backup_manifest``.\n:param namespaces_source: Where the list of namespaces comes from.\n:param namespaces: The namespaces, sorted by name.\n:param namespace_count: How many namespaces there are, listed or not.\n:param index_count: How many indexes the member has on them, listed or not.\n:param missing_namespaces: The namespaces the member has, that existed when the\n    backup started and that the backup's files lack, sorted.\n:param ddl_count: How many drops and renames ran while the backup did, or ``None``\n    when the oplog no longer reaches back to its start or was not read in time.\n:param warnings: What a reader should know about the manifest.\n:param truncated: Whether options and indexes were left out.\n:param users: The users the member had when the step ran, sorted, without PBM's own,\n    or ``None`` when they were not recorded or do not all fit.\n:param roles: The roles defined on the member then, sorted, without the one of PBM's\n    user, or ``None`` as for ``users``.",
         "properties": {
           "ddl_count": {
             "anyOf": [
@@ -4225,9 +4225,41 @@
           "namespaces_source": {
             "$ref": "#/components/schemas/om_backup__NamespacesSource"
           },
+          "roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 512,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Roles"
+          },
           "truncated": {
             "title": "Truncated",
             "type": "boolean"
+          },
+          "users": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 512,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Users"
           },
           "warnings": {
             "items": {
@@ -4316,6 +4348,426 @@
         "title": "BackupManifestStepWrite",
         "type": "object"
       },
+      "om_backup__ClusterClient": {
+        "additionalProperties": false,
+        "description": "Count the open connections one application has to the primary as one user.\n\n:param application: The name the application gave itself, or ``None``. Anyone who can\n    connect chooses it, so it proves nothing.\n:param user: The user it is logged in as, or ``None`` when it is not. A driver keeps\n    such connections, to watch the server, beside those it logged in.\n:param connections: How many connections it has, idle ones included.\n:param active: How many of them were running an operation. A driver's connection that\n    only watches the server may count as active.\n:param name_cut: Whether ``application`` or ``user`` was too long and is cut.",
+        "properties": {
+          "active": {
+            "minimum": 0.0,
+            "title": "Active",
+            "type": "integer"
+          },
+          "application": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Application"
+          },
+          "connections": {
+            "exclusiveMinimum": 0.0,
+            "title": "Connections",
+            "type": "integer"
+          },
+          "name_cut": {
+            "title": "Name Cut",
+            "type": "boolean"
+          },
+          "user": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User"
+          }
+        },
+        "required": [
+          "application",
+          "user",
+          "connections",
+          "active",
+          "name_cut"
+        ],
+        "title": "ClusterClient",
+        "type": "object"
+      },
+      "om_backup__ClusterDatabase": {
+        "additionalProperties": false,
+        "description": "Describe one database of a cluster.\n\n:param name: Its name.\n:param size: Its size on disk in bytes, or ``None`` when the server gave none.",
+        "properties": {
+          "name": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "size": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size"
+          }
+        },
+        "required": [
+          "name",
+          "size"
+        ],
+        "title": "ClusterDatabase",
+        "type": "object"
+      },
+      "om_backup__ClusterInventoryResult": {
+        "additionalProperties": false,
+        "description": "Report what a replica set's primary has, and who is connected to it.\n\n:param kind: ``cluster_inventory``.\n:param namespaces: The namespaces a manifest would list, sorted by name, each with\n    its options and indexes unless ``truncated``.",
+        "properties": {
+          "changed_during_read": {
+            "minimum": 0.0,
+            "title": "Changed During Read",
+            "type": "integer"
+          },
+          "client_connections": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Connections"
+          },
+          "clients": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/om_backup__ClusterClient"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clients"
+          },
+          "clients_truncated": {
+            "title": "Clients Truncated",
+            "type": "boolean"
+          },
+          "connections_left_out": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connections Left Out"
+          },
+          "database_count": {
+            "minimum": 0.0,
+            "title": "Database Count",
+            "type": "integer"
+          },
+          "databases": {
+            "items": {
+              "$ref": "#/components/schemas/om_backup__ClusterDatabase"
+            },
+            "title": "Databases",
+            "type": "array"
+          },
+          "databases_truncated": {
+            "title": "Databases Truncated",
+            "type": "boolean"
+          },
+          "fcv": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Fcv",
+            "type": "string"
+          },
+          "fcv_target": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fcv Target"
+          },
+          "index_count": {
+            "minimum": 0.0,
+            "title": "Index Count",
+            "type": "integer"
+          },
+          "kind": {
+            "const": "cluster_inventory",
+            "title": "Kind",
+            "type": "string"
+          },
+          "last_write": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Write"
+          },
+          "member": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Member",
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/om_backup__ClusterMember"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "mongodb_version": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Mongodb Version",
+            "type": "string"
+          },
+          "namespace_count": {
+            "minimum": 0.0,
+            "title": "Namespace Count",
+            "type": "integer"
+          },
+          "namespaces": {
+            "items": {
+              "$ref": "#/components/schemas/om_backup__ManifestNamespace"
+            },
+            "title": "Namespaces",
+            "type": "array"
+          },
+          "namespaces_truncated": {
+            "title": "Namespaces Truncated",
+            "type": "boolean"
+          },
+          "read_ended_at": {
+            "exclusiveMinimum": 0.0,
+            "title": "Read Ended At",
+            "type": "integer"
+          },
+          "read_started_at": {
+            "exclusiveMinimum": 0.0,
+            "title": "Read Started At",
+            "type": "integer"
+          },
+          "replica_set": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Replica Set",
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "roles_truncated": {
+            "title": "Roles Truncated",
+            "type": "boolean"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "users": {
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Users",
+            "type": "array"
+          },
+          "users_truncated": {
+            "title": "Users Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "member",
+          "replica_set",
+          "read_started_at",
+          "read_ended_at",
+          "mongodb_version",
+          "fcv",
+          "fcv_target",
+          "databases",
+          "database_count",
+          "databases_truncated",
+          "namespace_count",
+          "namespaces_truncated",
+          "index_count",
+          "truncated",
+          "changed_during_read",
+          "users",
+          "users_truncated",
+          "roles",
+          "roles_truncated",
+          "clients",
+          "clients_truncated",
+          "client_connections",
+          "connections_left_out",
+          "members",
+          "last_write",
+          "kind",
+          "namespaces"
+        ],
+        "title": "ClusterInventoryResult",
+        "type": "object"
+      },
+      "om_backup__ClusterInventoryStepWrite": {
+        "description": "Request one ``cluster_inventory`` step; it carries no secret.\n\n:param step_kind: ``cluster_inventory``.\n:param params: The member's OS.\n:param secret: Always ``None``: the step reads no secret from the request.",
+        "properties": {
+          "catalogue_version": {
+            "title": "Catalogue Version",
+            "type": "integer"
+          },
+          "epoch": {
+            "title": "Epoch",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/om_backup__PbmOperationKind"
+          },
+          "measured": {
+            "$ref": "#/components/schemas/shared__AgentElevation"
+          },
+          "node_id": {
+            "minLength": 1,
+            "title": "Node Id",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/components/schemas/om_backup__PbmStepParams"
+          },
+          "run_id": {
+            "format": "uuid",
+            "title": "Run Id",
+            "type": "string"
+          },
+          "secret": {
+            "title": "Secret",
+            "type": "null"
+          },
+          "step_kind": {
+            "const": "cluster_inventory",
+            "title": "Step Kind",
+            "type": "string"
+          },
+          "target": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "kind",
+          "catalogue_version",
+          "idempotency_key",
+          "epoch",
+          "node_id",
+          "target",
+          "measured",
+          "step_kind",
+          "params"
+        ],
+        "title": "ClusterInventoryStepWrite",
+        "type": "object"
+      },
+      "om_backup__ClusterMember": {
+        "additionalProperties": false,
+        "description": "Report one replica set member as the primary sees it.\n\n:param host: The member, ``host:port``, as the replica set's configuration names it.\n:param state: Its state.\n:param arbiter: Whether it is configured as an arbiter, known of one that is down too.\n:param healthy: Whether the primary reaches it.",
+        "properties": {
+          "arbiter": {
+            "title": "Arbiter",
+            "type": "boolean"
+          },
+          "healthy": {
+            "title": "Healthy",
+            "type": "boolean"
+          },
+          "host": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/om_backup__ClusterMemberState"
+          }
+        },
+        "required": [
+          "host",
+          "state",
+          "arbiter",
+          "healthy"
+        ],
+        "title": "ClusterMember",
+        "type": "object"
+      },
+      "om_backup__ClusterMemberState": {
+        "description": "Name a replica set member's state, as MongoDB does.\n\n:cvar DOWN: The primary cannot reach the member.",
+        "enum": [
+          "STARTUP",
+          "PRIMARY",
+          "SECONDARY",
+          "RECOVERING",
+          "STARTUP2",
+          "UNKNOWN",
+          "ARBITER",
+          "DOWN",
+          "ROLLBACK",
+          "REMOVED"
+        ],
+        "title": "ClusterMemberState",
+        "type": "string"
+      },
       "om_backup__ConnectionFileForm": {
         "description": "Name how an install step stored the agent's connection string.\n\nThe member's systemd release decides the form.\n\n:cvar ENCRYPTED: A credential encrypted with ``systemd-creds`` and loaded with\n    ``LoadCredentialEncrypted=``, on systemd 250 and later.\n:cvar LOAD_CREDENTIAL: A file only root reads, loaded with ``LoadCredential=``,\n    on systemd 247 to 249.\n:cvar GROUP_FILE: A file root owns and the agent's group reads, passed to the\n    agent with ``-f``, below systemd 247.",
         "enum": [
@@ -4327,7 +4779,7 @@
         "type": "string"
       },
       "om_backup__HostStepObservation": {
-        "description": "Report one submitted host step's current status.\n\n:param status: The step's observed status.\n:param detail: A fixed account of a terminal status that is not ``ok``, or\n    ``None``. Never text from the member.\n:param reason: Why a ``failed`` or ``blocked`` step ended without its effect;\n    otherwise ``None``.\n:param task_history_id: The Tasks history id backing the step, or ``None``.\n:param result: For a finished ``pbm_agents`` step, the agents it read; for a\n    finished ``pbm_install_member`` step, where it stored the connection string;\n    for a finished backup step, what it read or did, named by ``kind``, and for a\n    start that failed as ``start_unconfirmed`` the backup ``pbm`` named, if any;\n    for a clean-up that ended with ``storage_owner_mismatch``, the members it\n    names; otherwise ``None``.\n:param command_started_at: For a ``pbm_backup_start`` step that ended, the member's\n    clock just before it ran ``pbm backup``, as a Unix timestamp. PBM names a backup\n    by the same clock. ``None`` when the step's log does not hold it, which does not\n    prove that the command never ran.\n:param command_ended_at: The member's clock just after that command ended, or\n    ``None``, also when the step was stopped while the command ran.",
+        "description": "Report one submitted host step's current status.\n\n:param status: The step's observed status.\n:param detail: A fixed account of a terminal status that is not ``ok``, or\n    ``None``. Never text from the member.\n:param reason: Why a ``failed`` or ``blocked`` step ended without its effect;\n    otherwise ``None``.\n:param task_history_id: The Tasks history id backing the step, or ``None``.\n:param result: For a finished ``pbm_agents`` step, the agents it read; for a\n    finished ``pbm_install_member`` step, where it stored the connection string;\n    for a finished backup or inventory step, what it read or did, named by ``kind``,\n    and for a start that failed as ``start_unconfirmed`` the backup ``pbm`` named, if any;\n    for a clean-up that ended with ``storage_owner_mismatch``, the members it\n    names; otherwise ``None``.\n:param command_started_at: For a ``pbm_backup_start`` step that ended, the member's\n    clock just before it ran ``pbm backup``, as a Unix timestamp. PBM names a backup\n    by the same clock. ``None`` when the step's log does not hold it, which does not\n    prove that the command never ran.\n:param command_ended_at: The member's clock just after that command ended, or\n    ``None``, also when the step was stopped while the command ran.",
         "properties": {
           "command_ended_at": {
             "anyOf": [
@@ -4389,6 +4841,7 @@
                 "discriminator": {
                   "mapping": {
                     "backup_manifest": "#/components/schemas/om_backup__BackupManifestResult",
+                    "cluster_inventory": "#/components/schemas/om_backup__ClusterInventoryResult",
                     "pbm_backup_start": "#/components/schemas/om_backup__PbmBackupStartResult",
                     "pbm_delete_backup": "#/components/schemas/om_backup__PbmDeleteBackupResult",
                     "pbm_describe_backup": "#/components/schemas/om_backup__PbmDescribeBackupResult",
@@ -4411,6 +4864,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/om_backup__BackupManifestResult"
+                  },
+                  {
+                    "$ref": "#/components/schemas/om_backup__ClusterInventoryResult"
                   }
                 ]
               },
@@ -4444,7 +4900,7 @@
         "type": "object"
       },
       "om_backup__HostStepReason": {
-        "description": "Name why a host step ended without its effect.\n\nPMM maps each value to its own text, so no text from the member reaches it. Every\nvalue but ``no_outcome``, ``invalid_result`` and those read from what PBM printed is\nalso the report the step's script ended with.\n\n:cvar AGENT_NOT_RUNNING: pbm-agent is not running as its unit sets: the unit is\n    not active, its main process is not ``/usr/bin/pbm-agent`` or could not be\n    read, or that process runs with other user or group ids or another umask than\n    the unit sets, or as root without the capabilities that pass file modes.\n    Restarting pbm-agent may fix it.\n:cvar AGENT_CONTEXT_UNSUPPORTED: The shared-directory check cannot reproduce\n    pbm-agent's context: the unit's properties, umask, user or groups could not be\n    read or resolved; the unit sets a dynamic user, its own user namespace, a root\n    directory or image, ambient capabilities, or, for root, fewer capabilities or\n    secure bits; the storage path leads through a link that cannot be read or\n    through more than 40 links; or pbm-agent's service sees another directory, or\n    none, at the storage path.\n:cvar STORAGE_DIR_MISSING: pbm-agent's user does not find the storage directory.\n:cvar STORAGE_DIR_NOT_WRITABLE: pbm-agent's user cannot create and remove a file\n    in the storage directory.\n:cvar STORAGE_MARKER_EXISTS: Something already holds a name the check creates.\n:cvar STORAGE_NOT_SHARED: What another member created never appeared.\n:cvar STORAGE_NOT_READABLE: The marker appeared and pbm-agent's user cannot read\n    it.\n:cvar STORAGE_OWNER_MISMATCH: pbm-agent's user cannot write in a directory another\n    member's pbm-agent created with the mode PBM gives its own.\n:cvar STORAGE_CHECK_TIMED_OUT: The check did not end within its limit, as when the\n    storage directory does not answer.\n:cvar STORAGE_CHECK_FAILED: The check did not run as pbm-agent's user, or the\n    unit's main process changed during the step.\n:cvar NOT_CONFIGURED: PBM has no storage configuration.\n:cvar PBM_UNREAD: ``pbm`` gave no answer that could be read; a later try may.\n:cvar BACKUP_REFUSED: PBM did not start the backup, or its start failed at once.\n:cvar START_UNCONFIRMED: PBM may have started a backup and did not confirm it; the\n    result names the backup when PBM did.\n:cvar BACKUP_MISSING: PBM does not know the backup.\n:cvar BACKUP_RUNNING: PBM did not delete the backup, as it still runs.\n:cvar PITR_BASE: PBM did not delete the backup, the last base of its point-in-time\n    recovery.\n:cvar DELETE_REFUSED: ``pbm`` failed for any other reason before it asked for the\n    delete.\n:cvar MANIFEST_UNREADABLE: ``mongosh`` did not read the member's namespaces and\n    indexes.\n:cvar NO_OUTCOME: The script stopped before it reported an outcome.\n:cvar INVALID_RESULT: The script's result did not validate.",
+        "description": "Name why a host step ended without its effect.\n\nPMM maps each value to its own text, so no text from the member reaches it. Every\nvalue but ``no_outcome``, ``invalid_result`` and those read from what PBM printed is\nalso the report the step's script ended with.\n\n:cvar AGENT_NOT_RUNNING: pbm-agent is not running as its unit sets: the unit is\n    not active, its main process is not ``/usr/bin/pbm-agent`` or could not be\n    read, or that process runs with other user or group ids or another umask than\n    the unit sets, or as root without the capabilities that pass file modes.\n    Restarting pbm-agent may fix it.\n:cvar AGENT_CONTEXT_UNSUPPORTED: The shared-directory check cannot reproduce\n    pbm-agent's context: the unit's properties, umask, user or groups could not be\n    read or resolved; the unit sets a dynamic user, its own user namespace, a root\n    directory or image, ambient capabilities, or, for root, fewer capabilities or\n    secure bits; the storage path leads through a link that cannot be read or\n    through more than 40 links; or pbm-agent's service sees another directory, or\n    none, at the storage path.\n:cvar STORAGE_DIR_MISSING: pbm-agent's user does not find the storage directory.\n:cvar STORAGE_DIR_NOT_WRITABLE: pbm-agent's user cannot create and remove a file\n    in the storage directory.\n:cvar STORAGE_MARKER_EXISTS: Something already holds a name the check creates.\n:cvar STORAGE_NOT_SHARED: What another member created never appeared.\n:cvar STORAGE_NOT_READABLE: The marker appeared and pbm-agent's user cannot read\n    it.\n:cvar STORAGE_OWNER_MISMATCH: pbm-agent's user cannot write in a directory another\n    member's pbm-agent created with the mode PBM gives its own.\n:cvar STORAGE_CHECK_TIMED_OUT: The check did not end within its limit, as when the\n    storage directory does not answer.\n:cvar STORAGE_CHECK_FAILED: The check did not run as pbm-agent's user, or the\n    unit's main process changed during the step.\n:cvar NOT_CONFIGURED: PBM has no storage configuration.\n:cvar PBM_UNREAD: ``pbm`` gave no answer that could be read; a later try may.\n:cvar BACKUP_REFUSED: PBM did not start the backup, or its start failed at once.\n:cvar START_UNCONFIRMED: PBM may have started a backup and did not confirm it; the\n    result names the backup when PBM did.\n:cvar BACKUP_MISSING: PBM does not know the backup.\n:cvar BACKUP_RUNNING: PBM did not delete the backup, as it still runs.\n:cvar PITR_BASE: PBM did not delete the backup, the last base of its point-in-time\n    recovery.\n:cvar DELETE_REFUSED: ``pbm`` failed for any other reason before it asked for the\n    delete.\n:cvar MANIFEST_UNREADABLE: ``mongosh`` did not read the member's namespaces and\n    indexes.\n:cvar INVENTORY_UNREADABLE: ``mongosh`` did not reach the replica set's primary, or\n    did not read what it has.\n:cvar INVENTORY_TIMED_OUT: Reading what the replica set's primary has took too long,\n    as on a loaded one. A later try may succeed.\n:cvar NO_PRIMARY: The member knows no primary of its replica set, or the primary\n    changed during the read. A later try may succeed.\n:cvar NO_OUTCOME: The script stopped before it reported an outcome.\n:cvar INVALID_RESULT: The script's result did not validate.",
         "enum": [
           "version_unavailable",
           "downgrade",
@@ -4478,6 +4934,9 @@
           "pitr_base",
           "delete_refused",
           "manifest_unreadable",
+          "inventory_unreadable",
+          "inventory_timed_out",
+          "no_primary",
           "no_outcome",
           "invalid_result"
         ],
@@ -4486,7 +4945,7 @@
       },
       "om_backup__ManifestIndex": {
         "additionalProperties": false,
-        "description": "Describe one index as the member has it.\n\n:param name: The index's name.\n:param key: The key's fields, in the key's order.\n:param unique: Whether it is unique.\n:param sparse: Whether it is sparse.\n:param hidden: Whether the query planner ignores it.\n:param partial: Whether it is a partial index, whose filter is not carried.\n:param partial_filter_fields: The fields a partial index's filter names, sorted.\n:param expire_after_seconds: The TTL of a TTL index, or ``None``.\n:param collation: The index's collation, or ``None`` for the simple one.",
+        "description": "Describe one index as the member has it.\n\n:param name: The index's name.\n:param key: The key's fields, in the key's order.\n:param unique: Whether it is unique.\n:param sparse: Whether it is sparse.\n:param hidden: Whether the query planner ignores it.\n:param partial: Whether it is a partial index, whose filter is not carried.\n:param partial_filter_fields: The fields a partial index's filter names, sorted.\n:param expire_after_seconds: The TTL of a TTL index, or ``None``.\n:param collation: The index's collation, or ``None`` for the simple one.\n:param other_options: The names, sorted, of the options that are set and that no\n    other field carries whole, MongoDB's own spelling: two indexes that differ only\n    in one of these read alike. ``key`` among them means that the order of ``key``'s\n    fields is not certain. ``None`` in a manifest that does not record them.",
         "properties": {
           "collation": {
             "anyOf": [
@@ -4527,6 +4986,22 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "other_options": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 512,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Other Options"
           },
           "partial": {
             "title": "Partial",
@@ -4633,7 +5108,7 @@
       },
       "om_backup__ManifestOptions": {
         "additionalProperties": false,
-        "description": "Describe the options a collection or view was created with.\n\n:param timeseries: A time series collection's buckets, or ``None``.\n:param expire_after_seconds: After how many seconds its documents expire, or\n    ``None``.\n:param capped: Whether it is capped.\n:param clustered: Whether it is clustered.\n:param has_validator: Whether it validates documents; the rules are not carried.\n:param has_collation: Whether it has a collation of its own.",
+        "description": "Describe the options a collection or view was created with.\n\n:param timeseries: A time series collection's buckets, or ``None``.\n:param expire_after_seconds: After how many seconds its documents expire, or\n    ``None``.\n:param capped: Whether it is capped.\n:param clustered: Whether it is clustered.\n:param has_validator: Whether it validates documents; the rules are not carried.\n:param has_collation: Whether it has a collation of its own.\n:param other_options: The names of the options that are set and that no other field\n    carries whole, MongoDB's own spelling, those of a time series as\n    ``timeseries.<name>``: two collections that differ only in one of these read\n    alike. ``None`` in a manifest that does not record them.",
         "properties": {
           "capped": {
             "title": "Capped",
@@ -4661,6 +5136,22 @@
           "has_validator": {
             "title": "Has Validator",
             "type": "boolean"
+          },
+          "other_options": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 512,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Other Options"
           },
           "timeseries": {
             "anyOf": [
@@ -4899,6 +5390,23 @@
           "params"
         ],
         "title": "PbmAgentsStepWrite",
+        "type": "object"
+      },
+      "om_backup__PbmBackupNamespace": {
+        "additionalProperties": false,
+        "description": "Name one namespace a backup's files hold.\n\n:param ns: The namespace, ``<database>.<collection>``.",
+        "properties": {
+          "ns": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Ns",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ns"
+        ],
+        "title": "PbmBackupNamespace",
         "type": "object"
       },
       "om_backup__PbmBackupParams": {
@@ -5182,9 +5690,33 @@
         "title": "PbmDeleteBackupStepWrite",
         "type": "object"
       },
+      "om_backup__PbmDescribeBackupParams": {
+        "description": "Carry what a describe step needs beyond the backup's name.\n\n:param with_namespaces: Whether to read the backup's namespaces from its files too,\n    which takes longer. A backup whose files cannot be read is still described.",
+        "properties": {
+          "name": {
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+            "title": "Name",
+            "type": "string"
+          },
+          "os": {
+            "$ref": "#/components/schemas/shared__OperatingSystem"
+          },
+          "with_namespaces": {
+            "default": false,
+            "title": "With Namespaces",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "os",
+          "name"
+        ],
+        "title": "PbmDescribeBackupParams",
+        "type": "object"
+      },
       "om_backup__PbmDescribeBackupResult": {
         "additionalProperties": false,
-        "description": "Report where one backup stands, without PBM's error text.\n\n:param kind: ``pbm_describe_backup``.\n:param name: The backup's name.\n:param status: Where the backup stands.\n:param pbm_status: PBM's own word for that, or ``unknown``.\n:param size: The backup's size in bytes; ``0`` until it is done.\n:param size_uncompressed: Its size before compression in bytes; ``0`` when PBM\n    recorded none.\n:param start: When it started, as a Unix timestamp, or ``None``.\n:param finish: When it ended, as a Unix timestamp, or ``None`` while it runs.\n:param last_write: The last write it holds, as a Unix timestamp, or ``None`` until\n    PBM knows it.\n:param mongodb_version: The MongoDB release it was taken from, or ``None``.\n:param fcv: The feature compatibility version it was taken at, or ``None``.\n:param pbm_version: The PBM release that took it, or ``None``.\n:param replsets: Each replica set's part.\n:param has_error: Whether PBM recorded an error.\n:param selective: Whether the backup holds only some namespaces, or ``None`` when\n    that could not be read.",
+        "description": "Report where one backup stands, without PBM's error text.\n\n:param kind: ``pbm_describe_backup``.\n:param name: The backup's name.\n:param status: Where the backup stands.\n:param pbm_status: PBM's own word for that, or ``unknown``.\n:param size: The backup's size in bytes; ``0`` until it is done.\n:param size_uncompressed: Its size before compression in bytes; ``0`` when PBM\n    recorded none.\n:param start: When it started, as a Unix timestamp, or ``None``.\n:param finish: When it ended, as a Unix timestamp, or ``None`` while it runs.\n:param last_write: The last write it holds, as a Unix timestamp, or ``None`` until\n    PBM knows it.\n:param mongodb_version: The MongoDB release it was taken from, or ``None``.\n:param fcv: The feature compatibility version it was taken at, or ``None``.\n:param pbm_version: The PBM release that took it, or ``None``.\n:param replsets: Each replica set's part.\n:param has_error: Whether PBM recorded an error.\n:param selective: Whether the backup holds only some namespaces, or ``None`` when\n    that could not be read.\n:param namespaces: The namespaces the backup's files hold, sorted, those a manifest\n    would list; ``None`` when they were not asked for or could not be read.\n:param namespace_count: How many there are, listed or not, or ``None`` as\n    ``namespaces``.\n:param truncated: Whether namespaces were left out, or ``None`` as ``namespaces``.",
         "properties": {
           "fcv": {
             "anyOf": [
@@ -5250,6 +5782,32 @@
             "title": "Name",
             "type": "string"
           },
+          "namespace_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Namespace Count"
+          },
+          "namespaces": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/om_backup__PbmBackupNamespace"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Namespaces"
+          },
           "pbm_status": {
             "pattern": "^[A-Za-z]{1,20}$",
             "title": "Pbm Status",
@@ -5310,6 +5868,17 @@
           },
           "status": {
             "$ref": "#/components/schemas/shared__PbmBackupStatus"
+          },
+          "truncated": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Truncated"
           }
         },
         "required": [
@@ -5333,7 +5902,7 @@
         "type": "object"
       },
       "om_backup__PbmDescribeBackupStepWrite": {
-        "description": "Request one ``pbm_describe_backup`` step; it carries no secret.\n\n:param step_kind: ``pbm_describe_backup``.\n:param params: The member's OS and the backup's name.\n:param secret: Always ``None``: the step reads no secret from the request.",
+        "description": "Request one ``pbm_describe_backup`` step; it carries no secret.\n\n:param step_kind: ``pbm_describe_backup``.\n:param params: The member's OS, the backup's name and whether to list its\n    namespaces.\n:param secret: Always ``None``: the step reads no secret from the request.",
         "properties": {
           "catalogue_version": {
             "title": "Catalogue Version",
@@ -5360,7 +5929,7 @@
             "type": "string"
           },
           "params": {
-            "$ref": "#/components/schemas/om_backup__PbmBackupParams"
+            "$ref": "#/components/schemas/om_backup__PbmDescribeBackupParams"
           },
           "run_id": {
             "format": "uuid",
@@ -5653,7 +6222,8 @@
           "pbm.uninstall",
           "pbm.configure",
           "backup.run",
-          "backup.delete"
+          "backup.delete",
+          "restore.check"
         ],
         "title": "PbmOperationKind",
         "type": "string"
@@ -6242,6 +6812,7 @@
                 "discriminator": {
                   "mapping": {
                     "backup_manifest": "#/components/schemas/om_backup__BackupManifestStepWrite",
+                    "cluster_inventory": "#/components/schemas/om_backup__ClusterInventoryStepWrite",
                     "pbm_agents": "#/components/schemas/om_backup__PbmAgentsStepWrite",
                     "pbm_backup_start": "#/components/schemas/om_backup__PbmBackupStartStepWrite",
                     "pbm_config_apply": "#/components/schemas/om_backup__PbmConfigApplyStepWrite",
@@ -6286,6 +6857,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/om_backup__BackupManifestStepWrite"
+                  },
+                  {
+                    "$ref": "#/components/schemas/om_backup__ClusterInventoryStepWrite"
                   }
                 ],
                 "title": "Body"

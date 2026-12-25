@@ -39,7 +39,7 @@ none was started.
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, NamedTuple
 
 from pydantic import ValidationError
@@ -48,13 +48,17 @@ from app.extensions.apps.om_backup.models import (
     BackupManifestResult,
     BackupStepKind,
     BackupStepResult,
+    ClusterInventoryResult,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
+    LiveInventoryDocument,
     LiveManifestDocument,
+    LiveNamespaceDocument,
     ManifestNamespace,
     ManifestWarning,
     MAX_MEMBER_NO,
+    MAX_PBM_TEXT,
     MAX_TIMESTAMP,
     NamespacesSource,
     PbmAgentHeartbeat,
@@ -71,7 +75,11 @@ from app.extensions.apps.om_backup.models import (
     PbmStatusAgent,
     PbmStatusResult,
 )
-from app.extensions.apps.om_backup.scripts import REPORT_PREFIX, StepReport
+from app.extensions.apps.om_backup.scripts import (
+    MANIFEST_MAX,
+    REPORT_PREFIX,
+    StepReport,
+)
 from app.extensions.apps.shared.om.pbm import (
     backup_status,
     parse_backup_start,
@@ -95,9 +103,9 @@ class StepOutcome(NamedTuple):
     """Carry what a finished step reported back.
 
     :param result: The typed result, whose detail is fixed text.
-    :param summary: For a finished install, agents or backup step, its summary; for a
-        check's clean-up that could not write in other members' directories, those
-        members; otherwise ``None``.
+    :param summary: For a finished install, agents, inventory or backup step, its
+        summary; for a check's clean-up that could not write in other members'
+        directories, those members; otherwise ``None``.
     :param reason: Why the step ended without its effect, or ``None``.
     """
 
@@ -110,6 +118,9 @@ class StepOutcome(NamedTuple):
 
 #: The detail of an agents step whose line does not validate.
 _UNREADABLE_AGENTS = "the PBM agents read on the member are not in the expected form"
+
+#: The detail of an inventory step whose line does not validate.
+_UNREADABLE_INVENTORY = "what the primary has was not read in the expected form"
 
 #: The detail of a backup step whose result does not validate.
 _UNREADABLE_BACKUP = "what PBM answered on the member is not in the expected form"
@@ -256,6 +267,18 @@ _FAILURES: Mapping[StepReport, tuple[StepResultKind, str]] = {
     StepReport.MANIFEST_UNREADABLE: (
         StepResultKind.FAILED,
         "mongosh could not read the namespaces and indexes on the member",
+    ),
+    StepReport.INVENTORY_UNREADABLE: (
+        StepResultKind.FAILED,
+        "mongosh could not reach the replica set's primary or read what it has",
+    ),
+    StepReport.INVENTORY_TIMED_OUT: (
+        StepResultKind.FAILED,
+        "reading what the replica set's primary has took too long",
+    ),
+    StepReport.NO_PRIMARY: (
+        StepResultKind.FAILED,
+        "the replica set has no primary, or the primary changed during the read",
     ),
 }
 #: The details of the reasons read from what ``pbm`` answered a backup step.
@@ -464,6 +487,46 @@ def _agents_outcome(stdout: str, nonce: str, reports: list[str]) -> StepOutcome 
     )
     return StepOutcome(StepResult(kind=StepResultKind.OK), summary, None)
 
+
+def _inventory_outcome(
+    stdout: str, nonce: str, reports: list[str]
+) -> StepOutcome | None:
+    """Read an inventory step's line.
+
+    :param stdout: The script's stdout.
+    :param nonce: The dispatch's nonce.
+    :param reports: The step's reports.
+    :return: The outcome, or ``None`` when the step did not report that the primary was
+        read.
+    """
+    if StepReport.INVENTORY_END not in reports:
+        return None
+    line = _section(stdout, nonce, StepReport.INVENTORY_BEGIN, StepReport.INVENTORY_END)
+    try:
+        live = LiveInventoryDocument.model_validate_json(line)
+    except ValidationError:
+        return StepOutcome(
+            StepResult.redacted(StepResultKind.FAILED, _UNREADABLE_INVENTORY),
+            None,
+            HostStepReason.INVALID_RESULT,
+        )
+    members = {entry.ns: entry for entry in live.namespaces}
+    return _backup_ok(
+        ClusterInventoryResult(
+            **live.model_dump(exclude={"namespaces"}),
+            kind=BackupStepKind.CLUSTER_INVENTORY,
+            namespaces=_namespaces(sorted(members), members),
+        )
+    )
+
+
+#: What reads the one line of a step that runs a query and no ``pbm``.
+_QUERY_OUTCOMES: Mapping[
+    BackupStepKind, Callable[[str, str, list[str]], StepOutcome | None]
+] = {
+    BackupStepKind.PBM_AGENTS: _agents_outcome,
+    BackupStepKind.CLUSTER_INVENTORY: _inventory_outcome,
+}
 
 #: The numbers a check's clean-up can name, as it prints them: every member but the
 #: writer, which is ``0``.
@@ -685,6 +748,34 @@ def _start_outcome(answer: _PbmAnswer) -> StepOutcome:
     return _pbm_failure(HostStepReason.START_UNCONFIRMED, started)
 
 
+def _backup_namespaces(archived: Iterable[str] | None) -> dict[str, Any]:
+    """Return a describe step's fields on the namespaces of the backup's files.
+
+    :param archived: Every namespace in the files, sorted, or ``None`` when PBM was not
+        asked for them or could not read them.
+    :return: The fields, or none of them when the namespaces are not known. A name that
+        is too long, or past :data:`~app.extensions.apps.om_backup.scripts.MANIFEST_MAX`
+        characters of them together, is left out and counted.
+    """
+    if archived is None:
+        return {}
+    held = [ns for ns in archived if _is_listed(ns)]
+    listed = []
+    size = 0
+    for ns in held:
+        entry = {"ns": ns}
+        size += len(json.dumps(entry)) + 1
+        if size > MANIFEST_MAX:
+            break
+        if 0 < len(ns) <= MAX_PBM_TEXT:
+            listed.append(entry)
+    return {
+        "namespaces": listed,
+        "namespace_count": len(held),
+        "truncated": len(listed) < len(held),
+    }
+
+
 def _describe_outcome(answer: _PbmAnswer) -> StepOutcome:
     """Read a describe step's answer.
 
@@ -719,6 +810,7 @@ def _describe_outcome(answer: _PbmAnswer) -> StepOutcome:
             ],
             has_error=backup.has_error,
             selective=backup.selective,
+            **_backup_namespaces(backup.collections),
         )
     )
 
@@ -797,6 +889,29 @@ def _manifest_warnings(
     return [warning for warning, applies in raised.items() if applies]
 
 
+def _namespaces(
+    names: Iterable[str], members: Mapping[str, LiveNamespaceDocument]
+) -> list[ManifestNamespace]:
+    """Describe namespaces as the member has them.
+
+    :param names: The namespaces, in the order to report them.
+    :param members: What the member has, by namespace.
+    :return: Each namespace, without type, options and indexes when the member lacks it.
+    """
+    namespaces = []
+    for ns in names:
+        entry = members.get(ns)
+        namespaces.append(
+            ManifestNamespace(
+                ns=ns,
+                type=None if entry is None else entry.type,
+                options=None if entry is None else entry.options,
+                indexes=[] if entry is None else entry.indexes,
+            )
+        )
+    return namespaces
+
+
 def _manifest_result(
     live: LiveManifestDocument, archived: Iterable[str] | None
 ) -> BackupManifestResult:
@@ -822,27 +937,18 @@ def _manifest_result(
         )
         namespace_count = len(names)
         index_count = sum(members[ns].index_count for ns in names if ns in members)
-    namespaces = []
-    for ns in names:
-        entry = members.get(ns)
-        namespaces.append(
-            ManifestNamespace(
-                ns=ns,
-                type=None if entry is None else entry.type,
-                options=None if entry is None else entry.options,
-                indexes=[] if entry is None else entry.indexes,
-            )
-        )
     return BackupManifestResult(
         kind=BackupStepKind.BACKUP_MANIFEST,
         namespaces_source=source,
-        namespaces=namespaces,
+        namespaces=_namespaces(names, members),
         namespace_count=namespace_count,
         index_count=index_count,
         missing_namespaces=missing,
         ddl_count=live.ddl_count if live.oplog_complete else None,
         warnings=_manifest_warnings(live, source),
         truncated=live.truncated,
+        users=live.users,
+        roles=live.roles,
     )
 
 
@@ -916,9 +1022,9 @@ def read_outcome(
     :param step_kind: Which step ran.
     :param nonce: The dispatch's nonce, which every report carries.
     :param stdout: The script's stdout, whole.
-    :return: The typed result, for an install, agents or backup step that finished its
-        summary, and for a step that ended without its effect its reason and the
-        members it names; ``None`` when the step reported no outcome, so it crashed
+    :return: The typed result, for an install, agents, inventory or backup step that
+        finished its summary, and for a step that ended without its effect its reason and
+        the members it names; ``None`` when the step reported no outcome, so it crashed
         first.
     """
     reports = _reports(stdout, nonce)
@@ -934,8 +1040,8 @@ def read_outcome(
             )
     if step_kind is BackupStepKind.PBM_INSTALL_MEMBER:
         return _install_outcome(reports)
-    if step_kind is BackupStepKind.PBM_AGENTS:
-        return _agents_outcome(stdout, nonce, reports)
+    if step_kind in _QUERY_OUTCOMES:
+        return _QUERY_OUTCOMES[step_kind](stdout, nonce, reports)
     if step_kind not in _SUCCESSES:
         return _backup_outcome(step_kind, nonce, stdout, reports)
     if _SUCCESSES[step_kind] in reports:

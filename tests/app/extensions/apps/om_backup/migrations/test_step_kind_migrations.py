@@ -85,6 +85,12 @@ REVISIONS = [
         ),
         kept=BackupStepKind.PBM_FS_CHECK_READ.name,
     ),
+    StepKindRevision(
+        revision="7a52e0c9d148",
+        previous="c41d7e90b2a5",
+        added=(BackupStepKind.CLUSTER_INVENTORY.name,),
+        kept=BackupStepKind.BACKUP_MANIFEST.name,
+    ),
 ]
 
 

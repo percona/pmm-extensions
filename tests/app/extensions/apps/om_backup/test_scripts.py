@@ -50,12 +50,15 @@ from urllib.parse import quote, urlsplit
 import pytest
 from pydantic import SecretStr
 
+from app.extensions.apps.om_backup.dispatch import STEP_TIMEOUTS_S
 from app.extensions.apps.om_backup.models import (
     BackupManifestResult,
     BackupStepKind,
+    ClusterInventoryResult,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
+    LiveInventoryDocument,
     LiveManifestDocument,
     NamespacesSource,
     PbmAgentsResult,
@@ -72,6 +75,7 @@ from app.extensions.apps.om_backup.outcome import (
 from app.extensions.apps.om_backup.scripts import (
     _AGENT_BINARY,
     _AGENT_ENVIRONMENT_FILES,
+    _ARCHIVE_READ_WAIT_S,
     _FS_CHECK_HEAD,
     _FS_CHECK_PATH,
     _FS_CHECK_PREFIX,
@@ -91,12 +95,15 @@ from app.extensions.apps.om_backup.scripts import (
     _FS_PID_VAR,
     _FS_UMASK_VAR,
     _FS_UNIT_PROPERTIES,
-    _MANIFEST_MAX,
+    _INVENTORY_QUERY,
+    _INVENTORY_READ_MAX_MS,
     _MANIFEST_QUERY,
+    _NAMES_MAX,
     _OUTPUT_MAX,
     _RESYNC_QUERY,
     build_agents_script,
     build_backup_start_script,
+    build_cluster_inventory_script,
     build_config_apply_script,
     build_delete_backup_script,
     build_describe_backup_script,
@@ -107,6 +114,7 @@ from app.extensions.apps.om_backup.scripts import (
     build_uninstall_script,
     connection_uri,
     DROP_IN_PATH,
+    MANIFEST_MAX,
     PBM_USER,
     REPORT_PREFIX,
     StepReport,
@@ -318,6 +326,14 @@ _STUBS = {
         '    printf "%s\\n" "${STUB_RESYNC_LOG-}"\n'
         '    exit "${STUB_RESYNC_LOG_RC:-0}" ;;\n'
         "  status | backup | describe-backup | delete-backup)\n"
+        '    if [[ -n "${STUB_COLLECTIONS:-}" && "$*" = *--with-collections* ]]; then\n'
+        '      if [ -n "${STUB_COLLECTIONS_HANGS:-}" ]; then exec /usr/bin/sleep 30; fi\n'
+        '      printf "%s" "$STUB_COLLECTIONS"\n'
+        '      if [ -n "${STUB_COLLECTIONS_PADDED:-}" ]; then\n'
+        f"        printf '%{_OUTPUT_MAX}s' ''\n"
+        "      fi\n"
+        '      exit "${STUB_COLLECTIONS_RC:-0}"\n'
+        "    fi\n"
         '    if [ -n "${STUB_ANSWER_HANGS:-}" ]; then exec /usr/bin/sleep 30; fi\n'
         '    if [ -n "${STUB_ANSWER_KILLS:-}" ]; then kill -KILL 0; fi\n'
         '    if [ -n "${STUB_ANSWER_FILE:-}" ]; then cat -- "$STUB_ANSWER_FILE"; fi\n'
@@ -732,6 +748,7 @@ def every_body() -> list[str]:
         *(install_body(os_) for os_ in OperatingSystem),
         *(build_uninstall_script(nonce=_NONCE, os_=os_) for os_ in OperatingSystem),
         build_agents_script(nonce=_NONCE),
+        build_cluster_inventory_script(nonce=_NONCE),
         apply_body(),
         *(check_body(step_kind, Path(STORAGE_PATH)) for step_kind in FS_CHECK_STEPS),
         *BACKUP_BODIES.values(),
@@ -796,6 +813,10 @@ class TestEveryStep:
                 build_uninstall_script(nonce=_NONCE, os_=OperatingSystem.UBUNTU),
             ),
             (BackupStepKind.PBM_AGENTS, build_agents_script(nonce=_NONCE)),
+            (
+                BackupStepKind.CLUSTER_INVENTORY,
+                build_cluster_inventory_script(nonce=_NONCE),
+            ),
             (BackupStepKind.PBM_CONFIG_APPLY, apply_body()),
             *(
                 (step_kind, check_body(step_kind, Path(STORAGE_PATH)))
@@ -807,6 +828,7 @@ class TestEveryStep:
             "install",
             "uninstall",
             "agents",
+            "inventory",
             "apply",
             *FS_CHECK_STEPS,
             *BACKUP_BODIES,
@@ -4259,6 +4281,57 @@ class TestBackupStepsRun:
         assert not any("<<" in line for line in lines[:moved])
         assert not any("$uri" in line for line in lines[:moved])
 
+    @pytest.mark.parametrize(
+        ("stub", "runs", "namespaces"),
+        [
+            ({}, ["with"], ["shop.orders"]),
+            ({"STUB_COLLECTIONS_RC": "1"}, ["with", "without"], None),
+            ({"STUB_COLLECTIONS_HANGS": "1"}, ["with", "without"], None),
+            ({"STUB_COLLECTIONS_PADDED": "1"}, ["with", "without"], None),
+        ],
+        ids=["read", "failed", "slow", "too-long"],
+    )
+    def test_a_describe_reads_the_namespaces_when_it_can(
+        self,
+        tmp_path: Path,
+        stub: dict[str, str],
+        runs: list[str],
+        namespaces: list[str] | None,
+    ) -> None:
+        """Describe the backup without its namespaces when its files are not read."""
+        commands = {
+            "with": f"pbm describe-backup {BACKUP_NAME} --with-collections -o json",
+            "without": f"pbm describe-backup {BACKUP_NAME} -o json",
+        }
+        replset = {"name": "rs0", "status": "done", "node": "node-1:27017"}
+        described = {"name": BACKUP_NAME, "status": "done", "type": "logical"}
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+        body = build_describe_backup_script(
+            nonce=_NONCE, name=BACKUP_NAME, with_namespaces=True
+        )
+        wait = f"seq 1 {_ARCHIVE_READ_WAIT_S}"
+        assert body.count(wait) == 1
+
+        run = run_step(
+            tmp_path,
+            body.replace(wait, "seq 1 2"),
+            STUB_ANSWER=json.dumps(described | {"replsets": [replset]}),
+            STUB_COLLECTIONS=json.dumps(
+                described | {"replsets": [replset | {"collections": ["shop.orders"]}]}
+            ),
+            **stub,
+        )
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == [commands[command] for command in runs]
+        summary = backup_outcome(run, BackupStepKind.PBM_DESCRIBE_BACKUP).summary
+        assert isinstance(summary, PbmDescribeBackupResult)
+        assert summary.name == BACKUP_NAME
+        listed = summary.namespaces
+        assert (listed and [entry.ns for entry in listed]) == namespaces
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
     def test_a_status_reads_whether_the_storage_was_initialized(
         self, tmp_path: Path
     ) -> None:
@@ -4766,11 +4839,137 @@ class TestBackupStepsRun:
         assert f"OM_QUERY_LAST={LAST_WRITE_TS}" in environment.splitlines()
 
 
-#: Stand-ins for what the manifest's query uses of ``mongosh``: databases, their
-#: collections and an oplog, whose reads apply their filter and projection as the server
-#: does, and which fails its bounded read with ``world.oplog_error`` when that is set.
+#: What an inventory's query writes for a primary with one database and one client.
+INVENTORY: dict[str, Any] = {
+    "member": "node-1:27017",
+    "replica_set": "rs0",
+    "read_started_at": 100,
+    "read_ended_at": 101,
+    "mongodb_version": "7.0.50-26",
+    "fcv": "7.0",
+    "fcv_target": None,
+    "databases": [{"name": "shop", "size": 4096}],
+    "database_count": 1,
+    "databases_truncated": False,
+    "namespaces": [],
+    "namespace_count": 0,
+    "namespaces_truncated": False,
+    "index_count": 0,
+    "truncated": False,
+    "changed_during_read": 0,
+    "users": ["shop.app"],
+    "users_truncated": False,
+    "roles": [],
+    "roles_truncated": False,
+    "clients": [
+        {
+            "application": "orders",
+            "user": "shop.app",
+            "connections": 2,
+            "active": 0,
+            "name_cut": False,
+        }
+    ],
+    "clients_truncated": False,
+    "client_connections": 2,
+    "connections_left_out": 3,
+    "members": [
+        {
+            "host": "node-1:27017",
+            "state": "PRIMARY",
+            "arbiter": False,
+            "healthy": True,
+        }
+    ],
+    "last_write": None,
+}
+
+
+def run_inventory(tmp_path: Path, **stub: str) -> StepRun:
+    """Run the inventory step on a member holding the connection string.
+
+    :param tmp_path: The test's temporary directory.
+    :param stub: ``STUB_*`` variables steering the stubs.
+    :return: What the run left behind.
+    """
+    store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+    return run_step(tmp_path, build_cluster_inventory_script(nonce=_NONCE), **stub)
+
+
+class TestClusterInventoryRuns:
+    """Run the inventory step for real against a stubbed ``mongosh``."""
+
+    def test_only_mongosh_runs_and_gets_the_string(self, tmp_path: Path) -> None:
+        """Read the cluster with one ``mongosh``, the string in its environment alone."""
+        run = run_inventory(tmp_path, STUB_MONGOSH_WRITES=json.dumps(INVENTORY))
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == []
+        holding = {
+            name.split(".")[1]
+            for name, text in run.environments.items()
+            if _ENCODED in text
+        }
+        assert holding == {"mongosh"}
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+        summary = backup_outcome(run, BackupStepKind.CLUSTER_INVENTORY).summary
+        assert isinstance(summary, ClusterInventoryResult)
+        assert (summary.member, summary.read_started_at) == ("node-1:27017", 100)
+
+    @pytest.mark.parametrize(
+        ("stub", "reason"),
+        [
+            ({"STUB_MONGOSH_WRITES": "no_primary"}, HostStepReason.NO_PRIMARY),
+            ({"STUB_MONGOSH_WRITES": "timed_out"}, HostStepReason.INVENTORY_TIMED_OUT),
+            ({"STUB_MONGOSH_RC": "1"}, HostStepReason.INVENTORY_UNREADABLE),
+            ({}, HostStepReason.INVENTORY_UNREADABLE),
+        ],
+        ids=["no-primary", "timed-out", "mongosh-failed", "nothing-written"],
+    )
+    def test_a_cluster_that_is_not_read_fails(
+        self, tmp_path: Path, stub: dict[str, str], reason: HostStepReason
+    ) -> None:
+        """Fail with the reason and no result, never with an empty inventory."""
+        run = run_inventory(tmp_path, **stub)
+
+        outcome = backup_outcome(run, BackupStepKind.CLUSTER_INVENTORY)
+        assert run.returncode == 1
+        assert outcome.reason is reason
+        assert outcome.summary is None
+
+    def test_an_inventory_holding_the_password_is_withheld(
+        self, tmp_path: Path
+    ) -> None:
+        """Print nothing of a document in which a name repeats the password."""
+        client = INVENTORY["clients"][0] | {"application": _ENCODED}
+        line = json.dumps(INVENTORY | {"clients": [client]})
+
+        run = run_inventory(tmp_path, STUB_MONGOSH_WRITES=line)
+
+        assert "node-1" not in run.stdout
+        assert not any(form in run.stdout for form in secret_forms())
+        outcome = backup_outcome(run, BackupStepKind.CLUSTER_INVENTORY)
+        assert outcome.reason is HostStepReason.INVALID_RESULT
+
+
+#: Stand-ins for what the queries use of ``mongosh``: databases, their collections, users
+#: and roles, an oplog, whose reads apply their filter and projection as the server does,
+#: and which fails its bounded read with ``world.oplog_error`` when that is set, the
+#: operations ``$currentOp`` lists, in a pipeline whose stages follow their arguments, and
+#: the answers of a replica set's commands. Each ``hello`` answers with the next of
+#: ``world.hellos``, a database listed again has ``world.later``'s collections, and
+#: ``world.unreachable`` names the connection option whose connections fail. With
+#: ``world.late`` set, every timer has already run out.
 _MONGOSH_FAKE = """{
 const world = JSON.parse(require("fs").readFileSync(process.env.FAKE_WORLD, "utf8"));
+let timers = 0;
+globalThis.setTimeout = (act) => {
+  if (world.late) act();
+  timers += 1;
+};
+globalThis.clearTimeout = () => { timers -= 1; };
+process.on("exit", (code) => { if (timers) process.exitCode = code || 9; });
 globalThis.EJSON = {stringify: (value) => JSON.stringify(value)};
 globalThis.Timestamp = ({t}) => ({t: t, getHighBitsUnsigned: () => t});
 const at = (value, path) => {
@@ -4784,10 +4983,17 @@ const tests = {
   $gte: (found, bound) => found.some((value) => value.t >= bound.t),
   $in: (found, wanted) => found.some((value) => wanted.includes(value)),
   $elemMatch: (found, query) => found.flat().some((value) => matches(value, query)),
+  $ne: (found, other) => !found.includes(other),
+  $not: (found, pattern) => !found.some((value) => pattern.test(value)),
 };
 const matches = (entry, query) => Object.entries(query).every(([key, wanted]) => {
   if (key === "$or") return wanted.some((part) => matches(entry, part));
+  if (key === "$nor") return !wanted.some((part) => matches(entry, part));
   const found = at(entry, key.split("."));
+  if (wanted === null) return found.every((value) => value === null);
+  if (wanted instanceof RegExp) {
+    return found.some((value) => typeof value === "string" && wanted.test(value));
+  }
   if (wanted === null || typeof wanted !== "object") return found.includes(wanted);
   return Object.entries(wanted).every(([name, value]) => tests[name](found, value));
 });
@@ -4804,7 +5010,9 @@ const project = (value, paths) => {
   return kept;
 };
 const cursor = (entries) => ({
-  toArray: () => entries, sort: () => cursor(entries),
+  toArray: () => entries,
+  sort: (by) => cursor(by.$natural === -1 ? entries.toReversed()
+    : by._id ? entries.toSorted((a, b) => (a._id < b._id ? -1 : 1)) : entries),
   limit: (n) => cursor(entries.slice(0, n)),
   hasNext: () => entries.length > 0, next: () => entries.shift(),
   maxTimeMS: () => {
@@ -4817,15 +5025,103 @@ const oplog = {find: (query, fields) => cursor(world.oplog
   .map((entry) => ({...entry, ts: Timestamp({t: entry.t})}))
   .filter((entry) => matches(entry, query))
   .map((entry) => project(entry, Object.keys(fields).map((key) => key.split(".")))))};
+const accounts = (names) => ({find: (query, fields) => cursor(names
+  .map((name) => ({_id: name, credentials: "a-secret"}))
+  .filter((entry) => matches(entry, query))
+  .map((entry) => project(entry, Object.keys(fields).map((key) => [key]))))});
+const evaluate = (entry, expression) => {
+  if (typeof expression === "string") {
+    return expression.startsWith("$")
+      ? at(entry, expression.slice(1).split("."))[0] : expression;
+  }
+  if (expression === null || typeof expression !== "object") return expression;
+  const [[operator, argument]] = Object.entries(expression);
+  if (operator === "$first") return evaluate(entry, argument)?.[0] ?? null;
+  if (operator === "$cond") {
+    return evaluate(entry, evaluate(entry, argument[0]) ? argument[1] : argument[2]);
+  }
+  if (operator.startsWith("$")) throw new Error(operator);
+  return shape(entry, expression);
+};
+const shape = (entry, fields) => Object.fromEntries(Object.entries(fields)
+  .map(([name, expression]) => [name, evaluate(entry, expression)])
+  .filter(([, value]) => value !== undefined));
+const compared = (a, b) => (typeof a === "number" ? a - b
+  : JSON.stringify(a) < JSON.stringify(b) ? -1 : 1);
+const stages = {
+  $currentOp: (_, {allUsers = false, idleConnections = false, idleSessions = true,
+    idleCursors = false}) => world.operations.filter((entry) => (
+    (allUsers || entry.effectiveUsers?.[0].user === "om_pbm")
+    && (idleConnections || entry.type !== "op" || entry.active)
+    && (idleSessions || entry.type !== "idleSession")
+    && (idleCursors || entry.type !== "idleCursor"))),
+  $match: (entries, query) => entries.filter((entry) => matches(entry, query)),
+  $project: (entries, fields) => entries.map((entry) => shape(entry,
+    Object.fromEntries(Object.entries(fields)
+      .map(([name, wanted]) => [name, wanted === 1 ? "$" + name : wanted])))),
+  $group: (entries, {_id, ...sums}) => {
+    const groups = new Map();
+    for (const entry of entries) {
+      const id = evaluate(entry, _id);
+      const key = JSON.stringify(id);
+      const group = groups.get(key) ?? {_id: id};
+      for (const [name, {$sum}] of Object.entries(sums)) {
+        group[name] = (group[name] ?? 0) + evaluate(entry, $sum);
+      }
+      groups.set(key, group);
+    }
+    return [...groups.values()];
+  },
+  $sort: (entries, by) => entries.toSorted((a, b) => Object.entries(by)
+    .map(([name, way]) => (JSON.stringify(a[name]) === JSON.stringify(b[name])
+      ? 0 : way * compared(a[name], b[name]))).find((order) => order) ?? 0),
+};
+const aggregate = (pipeline, {enableUtf8Validation = true, maxTimeMS} = {}) => {
+  if (world.name_not_utf8 && enableUtf8Validation) throw new Error("Invalid UTF-8");
+  if (world.clients_hang) {
+    if (maxTimeMS === undefined) process.exit(9);
+    throw Object.assign(new Error("read"), {codeName: "MaxTimeMSExpired"});
+  }
+  return cursor(pipeline.reduce((entries, stage) => {
+    const [[operator, argument]] = Object.entries(stage);
+    return stages[operator](entries, argument);
+  }, []));
+};
+const listings = {};
+const answers = {
+  hello: () => {
+    const hello = world.hellos.length > 1 ? world.hellos.shift() : world.hellos[0];
+    return {...hello, localTime: new Date(hello.time * 1000)};
+  },
+  listDatabases: () => ({databases: Object.keys(world.databases)
+    .map((db) => ({name: db, sizeOnDisk: 4096}))}),
+  replSetGetConfig: () => ({config: {members: world.members}}),
+  replSetGetStatus: () => ({members: world.members
+    .map(({host, state, health}) => ({name: host, state, health}))}),
+  getParameter: () => ({featureCompatibilityVersion: world.fcv ?? {version: "7.0"}}),
+  buildInfo: () => ({version: "7.0.50-26"}),
+};
+const answer = (command) => answers[Object.keys(command)[0]]();
 globalThis.Mongo = class {
+  constructor(uri) {
+    if (world.unreachable?.some((option) => uri.includes(option))) {
+      throw new Error("Server selection timed out");
+    }
+  }
   setReadPref() {}
   getDB(name) {
     const collections = world.databases[name] || [];
     return {
-      adminCommand: () => ({
-        databases: Object.keys(world.databases).map((db) => ({name: db}))}),
-      getCollectionInfos: () => collections,
-      getCollection: (coll) => (name === "local" ? oplog : {getIndexes: () => {
+      adminCommand: answer,
+      runCommand: answer,
+      aggregate: aggregate,
+      getCollectionInfos: () => {
+        listings[name] = (listings[name] ?? 0) + 1;
+        return listings[name] > 1 && world.later?.[name] || collections;
+      },
+      getCollection: (coll) => (name === "local" ? oplog
+        : coll === "system.users" ? accounts(world.users ?? [])
+        : coll === "system.roles" ? accounts(world.roles ?? []) : {getIndexes: () => {
         const found = collections.find((info) => info.name === coll);
         if (found.gone) {
           throw Object.assign(new Error("gone"), {codeName: "NamespaceNotFound"});
@@ -4846,22 +5142,23 @@ def node_binary() -> str:
     node = shutil.which("node")
     if node is None:
         if os.environ.get("CI"):
-            pytest.fail("node is not installed, so the manifest's query is not tested")
+            pytest.fail("node is not installed, so the queries are not tested")
         pytest.skip("node is not installed")
     return node
 
 
-def run_manifest_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, Any]:
-    """Run the manifest's query in ``node`` against a made-up member.
+def run_query(tmp_path: Path, query: str, world: Mapping[str, Any]) -> str:
+    """Run a query in ``node`` against a made-up member.
 
     :param tmp_path: The test's temporary directory.
-    :param world: The member's ``databases`` and ``oplog``.
-    :return: The document the query wrote.
+    :param query: The query.
+    :param world: What the member has.
+    :return: The line the query wrote.
     """
-    script, written = tmp_path / "query.js", tmp_path / "manifest.json"
+    script, written = tmp_path / "query.js", tmp_path / "written.json"
     member = tmp_path / "member.json"
     member.write_text(json.dumps(world), encoding="utf-8")
-    script.write_text(_MONGOSH_FAKE + _MANIFEST_QUERY, encoding="utf-8")
+    script.write_text(_MONGOSH_FAKE + query, encoding="utf-8")
     subprocess.run(
         [node_binary(), str(script)],
         env={
@@ -4878,7 +5175,17 @@ def run_manifest_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, An
     line = written.read_text(encoding="utf-8")
     assert line.isascii()
     assert line.count("\n") == 1
-    return json.loads(line)
+    return line
+
+
+def run_manifest_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the manifest's query against a made-up member.
+
+    :param tmp_path: The test's temporary directory.
+    :param world: The member's ``databases`` and ``oplog``.
+    :return: The document the query wrote.
+    """
+    return json.loads(run_query(tmp_path, _MANIFEST_QUERY, world))
 
 
 def _oplog(t: int, ns: str, **command: Any) -> dict[str, Any]:
@@ -4983,8 +5290,56 @@ class TestManifestQuery:
                 "partial_filter_fields": ["a.b", "qty"],
                 "expire_after_seconds": 5,
                 "collation": {"locale": "fr"},
+                "other_options": ["partialFilterExpression"],
             }
         ]
+
+    @pytest.mark.parametrize(
+        ("options", "named"),
+        [
+            ({"v": 2, "unique": True, "sparse": True, "hidden": True}, []),
+            ({"v": 1}, ["v"]),
+            (
+                {"weights": {"a": 7}, "default_language": "fr", "textIndexVersion": 3},
+                ["default_language", "textIndexVersion", "weights"],
+            ),
+            ({"wildcardProjection": {"a": 0}}, ["wildcardProjection"]),
+            ({"bits": 26, "min": -1, "max": 1}, ["bits", "max", "min"]),
+            ({"expireAfterSeconds": 1.5}, ["expireAfterSeconds"]),
+            ({"newInMongoDB": "a-literal"}, ["newInMongoDB"]),
+            ({"key": {"b": 1, "1": 1}}, ["key"]),
+            ({"key": {"1": 1}}, []),
+            ({"key": {"b": 1, "a.1": 1}}, []),
+        ],
+        ids=[
+            "described",
+            "old-version",
+            "text",
+            "wildcard",
+            "2d",
+            "odd-expiry",
+            "unknown",
+            "number-like-key",
+            "single-key",
+            "nested-key",
+        ],
+    )
+    def test_an_indexs_other_options_are_named(
+        self, tmp_path: Path, options: dict[str, Any], named: list[str]
+    ) -> None:
+        """Name every option whose value the manifest does not carry whole."""
+        index = {"name": "i", "key": {"b": 1, "a": 1}} | options
+        world = {
+            "databases": {
+                "shop": [{"name": "orders", "type": "collection", "indexes": [index]}]
+            },
+            "oplog": [_OLDEST],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["namespaces"][0]["indexes"][0]["other_options"] == named
+        assert "a-literal" not in json.dumps(document)
 
     def test_of_the_options_no_literal_is_written(self, tmp_path: Path) -> None:
         """Write a time series' options and the expiry, and only whether others are set."""
@@ -4996,6 +5351,7 @@ class TestManifestQuery:
             "clustered": False,
             "has_validator": False,
             "has_collation": False,
+            "other_options": [],
         }
         options: dict[str, dict[str, Any]] = {
             "none": {},
@@ -5031,9 +5387,18 @@ class TestManifestQuery:
         written = [entry["options"] for entry in document["namespaces"]]
         assert written == [
             plain,
-            plain | {"has_collation": True},
-            plain | {"has_validator": True, "capped": True},
-            plain | {"clustered": True},
+            plain
+            | {
+                "has_collation": True,
+                "other_options": ["collation", "pipeline", "viewOn"],
+            },
+            plain
+            | {
+                "has_validator": True,
+                "capped": True,
+                "other_options": ["size", "validator"],
+            },
+            plain | {"clustered": True, "other_options": ["clusteredIndex", "comment"]},
             plain
             | {
                 "timeseries": {
@@ -5044,6 +5409,7 @@ class TestManifestQuery:
                     "bucket_rounding_seconds": None,
                 },
                 "expire_after_seconds": 60,
+                "other_options": ["timeseries.other"],
             },
         ]
         assert LiveManifestDocument.model_validate(document).namespace_count == len(
@@ -5162,7 +5528,7 @@ class TestManifestQuery:
     ) -> None:
         """Leave names out past the cap, count them all and stay below the output's."""
         name = "n" * 60_000
-        count = 2 * _MANIFEST_MAX // len(name)
+        count = 2 * MANIFEST_MAX // len(name)
         world = {
             "databases": {
                 "shop": [
@@ -5182,14 +5548,14 @@ class TestManifestQuery:
         assert 0 < len(document["namespaces"]) < count
         assert (document["namespace_count"], document["index_count"]) == (count, count)
         assert document["truncated"] is True
-        assert (tmp_path / "manifest.json").stat().st_size < _OUTPUT_MAX
+        assert (tmp_path / "written.json").stat().st_size < _OUTPUT_MAX
 
     def test_a_manifest_over_the_cap_keeps_names_and_counts(
         self, tmp_path: Path
     ) -> None:
         """Drop every option and index once they are too large together."""
         field = "x" * 60_000
-        count = _MANIFEST_MAX // len(field) + 1
+        count = MANIFEST_MAX // len(field) + 1
         world = {
             "databases": {
                 "shop": [
@@ -5212,3 +5578,559 @@ class TestManifestQuery:
             (entry["options"], entry["indexes"], entry["index_count"]) == (None, [], 1)
             for entry in document["namespaces"]
         )
+
+    def test_users_and_roles_are_recorded_by_name(self, tmp_path: Path) -> None:
+        """Name every user and role but PBM's own, and nothing else of them."""
+        world = {
+            "databases": {"shop": []},
+            "oplog": [_OLDEST],
+            "users": ["shop.app.ro", "admin.om_pbm", "admin.pmm", "shop.om_pbm"],
+            "roles": ["shop.reader", "admin.pbmAnyAction"],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["users"] == ["admin.pmm", "shop.app.ro", "shop.om_pbm"]
+        assert document["roles"] == ["shop.reader"]
+        assert "a-secret" not in json.dumps(document)
+
+    @pytest.mark.parametrize(
+        "users",
+        [["shop." + "u" * 600], [f"shop.{n:0400}" for n in range(_NAMES_MAX // 400)]],
+        ids=["name-too-long", "too-many"],
+    )
+    def test_users_that_do_not_all_fit_are_not_recorded(
+        self, tmp_path: Path, users: list[str]
+    ) -> None:
+        """Record no users rather than a part a reader would take for all of them."""
+        world = {"databases": {}, "oplog": [_OLDEST], "users": ["a.b", *users]}
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["users"] is None
+        assert document["roles"] == []
+
+
+#: A primary's answer to ``hello``, at a time by its clock.
+_PRIMARY: dict[str, Any] = {
+    "setName": "rs0",
+    "me": "node-1:27017",
+    "primary": "node-1:27017",
+    "isWritablePrimary": True,
+    "electionId": "e1",
+    "time": 100,
+}
+
+
+def cluster(**change: Any) -> dict[str, Any]:
+    """Return a made-up replica set.
+
+    :param change: What to replace.
+    :return: The set, with nothing but a primary unless replaced.
+    """
+    return {
+        "databases": {},
+        "oplog": [_OLDEST],
+        "operations": [],
+        "members": [{"host": "node-1:27017", "state": 1, "health": 1}],
+        "hellos": [_PRIMARY, _PRIMARY | {"time": 107}],
+    } | change
+
+
+def connection(app: str | None, user: str | None, **change: Any) -> dict[str, Any]:
+    """Return one connection as ``$currentOp`` lists it.
+
+    :param app: The application's name.
+    :param user: The user as ``<database>.<name>``, or ``None`` when nobody logged in.
+    :param change: Fields to replace.
+    :return: The entry, with a command no reader may show.
+    """
+    entry: dict[str, Any] = {
+        "type": "op",
+        "client": "10.0.0.1:4000",
+        "active": False,
+        "command": {"find": "orders", "filter": {"name": "a-literal"}},
+    }
+    if app is not None:
+        entry["appName"] = app
+    if user is not None:
+        database, _, name = user.partition(".")
+        entry["effectiveUsers"] = [{"user": name, "db": database}]
+    return entry | change
+
+
+def run_inventory_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the inventory's query against a made-up replica set.
+
+    :param tmp_path: The test's temporary directory.
+    :param world: The replica set.
+    :return: The document the query wrote, which the step's reader accepts.
+    """
+    line = run_query(tmp_path, _INVENTORY_QUERY, world)
+    LiveInventoryDocument.model_validate_json(line)
+    return json.loads(line)
+
+
+class TestInventoryQuery:
+    """Run the inventory's query against made-up replica sets."""
+
+    def test_it_lists_the_namespaces_a_manifest_lists(self, tmp_path: Path) -> None:
+        """Read the same namespaces, with the same facts, as the manifest's query."""
+        world = cluster(
+            databases={
+                "admin": [
+                    {"name": "pbmBackups", "type": "collection"},
+                    {"name": "mine", "type": "collection"},
+                ],
+                "shop": [
+                    {
+                        "name": "orders",
+                        "type": "collection",
+                        "options": {"capped": True, "validator": {"a": "a-literal"}},
+                        "indexes": [{"name": "_id_", "key": {"_id": 1}}],
+                    },
+                    {"name": "big", "type": "view"},
+                    {"name": "system.views", "type": "collection"},
+                ],
+            }
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        manifest = run_manifest_query(tmp_path, world)
+        assert [entry["ns"] for entry in document["namespaces"]] == [
+            "admin.mine",
+            "shop.orders",
+            "shop.big",
+        ]
+        assert document["namespaces"] == manifest["namespaces"]
+        assert (document["namespace_count"], document["index_count"]) == (3, 1)
+        assert "a-literal" not in json.dumps(document)
+
+    def test_every_database_but_the_servers_own_is_listed(self, tmp_path: Path) -> None:
+        """List a database without namespaces too, sorted, with its size."""
+        world = cluster(
+            databases={
+                name: [] for name in ("z\n$(id)", "local", "admin", "config", "a")
+            }
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert document["databases"] == [
+            {"name": "a", "size": 4096},
+            {"name": "z\n$(id)", "size": 4096},
+        ]
+        assert document["database_count"] == len(document["databases"])
+        assert document["databases_truncated"] is False
+
+    def test_the_reading_names_its_primary_and_time(self, tmp_path: Path) -> None:
+        """Carry the member read, its clock on both ends and its versions."""
+        document = run_inventory_query(tmp_path, cluster())
+
+        assert (document["member"], document["replica_set"]) == ("node-1:27017", "rs0")
+        assert (document["read_started_at"], document["read_ended_at"]) == (100, 107)
+        assert (document["mongodb_version"], document["fcv"]) == ("7.0.50-26", "7.0")
+        assert document["fcv_target"] is None
+
+    @pytest.mark.parametrize(
+        "world",
+        [
+            cluster(
+                unreachable=["readPreference=primary"],
+                hellos=[{"setName": "rs0", "time": 100}],
+            ),
+            cluster(hellos=[_PRIMARY, _PRIMARY | {"electionId": "e2"}]),
+            cluster(hellos=[_PRIMARY, _PRIMARY | {"me": "node-2:27017"}]),
+            cluster(hellos=[_PRIMARY, _PRIMARY | {"isWritablePrimary": False}]),
+        ],
+        ids=["none", "elected-again", "other-member", "stepped-down"],
+    )
+    def test_no_primary_to_the_end_writes_no_inventory(
+        self, tmp_path: Path, world: dict[str, Any]
+    ) -> None:
+        """Write the one word when no primary is known, or it did not stay."""
+        assert run_query(tmp_path, _INVENTORY_QUERY, world) == "no_primary\n"
+
+    @pytest.mark.parametrize(
+        "world",
+        [
+            cluster(unreachable=["readPreference=primary"]),
+            cluster(unreachable=["directConnection"]),
+        ],
+        ids=["primary-unreachable", "member-unreachable"],
+    )
+    def test_a_cluster_it_cannot_reach_fails_the_query(
+        self, tmp_path: Path, world: dict[str, Any]
+    ) -> None:
+        """Fail when a primary is known and does not answer, or no member does."""
+        with pytest.raises(subprocess.CalledProcessError):
+            run_query(tmp_path, _INVENTORY_QUERY, world)
+
+    def test_clients_are_counted_by_application_and_user(self, tmp_path: Path) -> None:
+        """Count idle and active connections, the most first, and show no command."""
+        world = cluster(
+            operations=[
+                connection(None, None),
+                connection("orders", "shop.app", active=True),
+                connection("orders", "shop.app"),
+                connection("orders", "shop.app"),
+                connection("orders", None, active=True),
+                connection("orders", None, active=True),
+                connection("cron", "shop.app", type="idleSession"),
+                {"type": "op", "active": True, "desc": "TTLMonitor"},
+            ]
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert [tuple(client.values()) for client in document["clients"]] == [
+            ("orders", "shop.app", 3, 1, False),
+            ("orders", None, 2, 2, False),
+            (None, None, 1, 0, False),
+        ]
+        assert document["client_connections"] == sum((3, 2, 1))
+        assert "a-literal" not in json.dumps(document)
+        fields = (
+            '{$project: {appName: 1, active: 1, user: {$first: "$effectiveUsers"}}}'
+        )
+        assert _INVENTORY_QUERY.count("$project") == _INVENTORY_QUERY.count(fields) == 1
+
+    def test_the_clusters_own_and_pmms_connections_are_no_clients(
+        self, tmp_path: Path
+    ) -> None:
+        """Leave out members, PBM, monitoring and the step, but no impostor of PBM."""
+        world = cluster(
+            operations=[
+                connection("shell", "shop.__system"),
+                connection("NetworkInterfaceTL", "local.__system"),
+                connection("pbm-agent", "admin.om_pbm"),
+                connection("mongodump", "admin.om_pbm"),
+                connection("pbm-agent", None),
+                connection("pmm-cluster-inventory", None),
+                connection("mongodb_exporter", "admin.pmm"),
+                connection("QAN-mongodb-profiler-/agent/1", "admin.pmm"),
+                connection("rta-mongodb-1", None),
+                connection("mongodb_exporter", "shop.pmm"),
+                connection("mongosh", "admin.pmm"),
+                connection("pbm-agent", "shop.app"),
+                connection("pmm-cluster-inventory", "shop.om_pbm"),
+            ]
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        listed = [
+            ("mongodb_exporter", "shop.pmm"),
+            ("mongosh", "admin.pmm"),
+            ("pbm-agent", "shop.app"),
+            ("pmm-cluster-inventory", "shop.om_pbm"),
+            ("shell", "shop.__system"),
+        ]
+        assert [
+            (client["application"], client["user"]) for client in document["clients"]
+        ] == listed
+        assert document["client_connections"] == len(listed)
+        members = 1
+        assert document["connections_left_out"] == (
+            len(world["operations"]) - len(listed) - members
+        )
+
+    def test_a_client_name_that_is_not_utf8_hides_no_client(
+        self, tmp_path: Path
+    ) -> None:
+        """Read the clients though the driver refuses one's name by default."""
+        world = cluster(operations=[connection("a\ufffdb", None)], name_not_utf8=True)
+
+        (client,) = run_inventory_query(tmp_path, world)["clients"]
+
+        assert client["application"] == "a\ufffdb"
+
+    def test_clients_that_cannot_be_read_are_unknown(self, tmp_path: Path) -> None:
+        """Write the rest of the inventory, and no empty list of clients."""
+        world = cluster(databases={"shop": []}, clients_hang=True)
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert document["database_count"] == 1
+        assert document["clients"] is None
+        assert document["client_connections"] is None
+        assert document["connections_left_out"] is None
+        assert document["clients_truncated"] is False
+
+    @pytest.mark.parametrize(
+        ("later", "changed"),
+        [
+            ([{"name": "b", "type": "collection", "info": {"uuid": "1"}}], 2),
+            ([], 1),
+            ([{"name": "a", "type": "collection", "info": {"uuid": "2"}}], 2),
+            ([{"name": "a", "type": "collection", "info": {"uuid": "1"}}], 0),
+        ],
+        ids=["renamed", "dropped", "dropped-and-created", "unchanged"],
+    )
+    def test_a_namespace_changed_during_the_read_is_counted(
+        self, tmp_path: Path, later: list[dict[str, Any]], changed: int
+    ) -> None:
+        """Count what a second listing has or lacks, but no collection of PBM's."""
+        first = {"name": "a", "type": "collection", "info": {"uuid": "1"}}
+        world = cluster(
+            databases={"shop": [first], "admin": []},
+            later={
+                "shop": later,
+                "admin": [{"name": "pbmLock", "type": "collection"}],
+            },
+        )
+
+        assert run_inventory_query(tmp_path, world)["changed_during_read"] == changed
+
+    def test_a_collection_renamed_before_its_indexes_are_read_is_counted(
+        self, tmp_path: Path
+    ) -> None:
+        """Count one the list of namespaces holds under neither name."""
+        world = cluster(
+            databases={"shop": [{"name": "a", "type": "collection", "gone": True}]},
+            later={"shop": [{"name": "b", "type": "collection"}]},
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert document["namespaces"] == []
+        assert document["changed_during_read"] == len(("a", "b"))
+
+    @pytest.mark.parametrize(
+        ("later", "changed"),
+        [([], 1), ([{"name": "a", "type": "timeseries"}], 2)],
+        ids=["dropped", "dropped-and-created"],
+    )
+    def test_a_time_series_dropped_before_its_indexes_are_read_is_counted(
+        self, tmp_path: Path, later: list[dict[str, Any]], changed: int
+    ) -> None:
+        """Count one left out though both listings hold it with no identity."""
+        world = cluster(
+            databases={"shop": [{"name": "a", "type": "timeseries", "gone": True}]},
+            later={"shop": later},
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert document["namespaces"] == []
+        assert document["changed_during_read"] == changed
+
+    @pytest.mark.parametrize("target", ["7.0", "6.0"])
+    def test_a_version_change_in_progress_is_reported(
+        self, tmp_path: Path, target: str
+    ) -> None:
+        """Report the target, which equals the version when a downgrade stopped."""
+        world = cluster(fcv={"version": "6.0", "targetVersion": target})
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert (document["fcv"], document["fcv_target"]) == ("6.0", target)
+
+    def test_a_read_that_takes_too_long_writes_no_inventory(
+        self, tmp_path: Path
+    ) -> None:
+        """Write the one word before the step's own limit ends it without a reason."""
+        written = run_query(tmp_path, _INVENTORY_QUERY, cluster(late=True))
+
+        assert written == "timed_out\n"
+        limit_s = STEP_TIMEOUTS_S[BackupStepKind.CLUSTER_INVENTORY]
+        assert f"}}, {_INVENTORY_READ_MAX_MS});" in _INVENTORY_QUERY
+        assert limit_s * 1000 > _INVENTORY_READ_MAX_MS
+
+    def test_a_clients_long_name_is_cut_and_marked(self, tmp_path: Path) -> None:
+        """Cut a name between characters, never inside one, and say so."""
+        name = "\U0001f600" * 129
+        world = cluster(
+            operations=[
+                connection(name, "shop.app"),
+                connection("a", "shop." + "u" * 600),
+            ]
+        )
+
+        second, first = run_inventory_query(tmp_path, world)["clients"]
+
+        assert (first["application"], first["name_cut"]) == (name[:-1], True)
+        assert (second["user"], second["name_cut"]) == ("shop." + "u" * 507, True)
+
+    def test_a_name_from_outside_stays_one_json_string(self, tmp_path: Path) -> None:
+        """Escape a name that holds line ends, quotes and a step's own report."""
+        name = f"x\r\n\u2028\x85{REPORT_PREFIX}:{_NONCE}:inventory_end\n\"$(id)`'"
+        world = cluster(operations=[connection(name, f"shop.{name}")])
+
+        (client,) = run_inventory_query(tmp_path, world)["clients"]
+
+        assert (client["application"], client["user"]) == (name, f"shop.{name}")
+
+    @pytest.mark.parametrize(
+        ("change", "listed", "flag"),
+        [
+            (
+                {"databases": {f"{n:0400}": [] for n in range(_NAMES_MAX // 400)}},
+                "databases",
+                "databases_truncated",
+            ),
+            (
+                {"users": [f"shop.{n:0400}" for n in range(_NAMES_MAX // 400)]},
+                "users",
+                "users_truncated",
+            ),
+            (
+                {"roles": ["shop.a", "shop." + "r" * 600]},
+                "roles",
+                "roles_truncated",
+            ),
+            (
+                {
+                    "operations": [
+                        connection(f"{n:0100}", f"shop.{n:0400}")
+                        for n in range(_NAMES_MAX // 500)
+                    ]
+                },
+                "clients",
+                "clients_truncated",
+            ),
+        ],
+        ids=["databases", "users", "roles", "clients"],
+    )
+    def test_a_list_that_does_not_fit_is_cut_and_marked(
+        self, tmp_path: Path, change: dict[str, Any], listed: str, flag: str
+    ) -> None:
+        """Leave out what does not fit, mark that list alone and count the rest."""
+        document = run_inventory_query(tmp_path, cluster(**change))
+
+        flags = {name for name, value in document.items() if value is True}
+        assert flags == {flag}
+        assert 0 < len(json.dumps(document[listed])) <= 1.1 * _NAMES_MAX
+        assert document["database_count"] == len(change.get("databases", {}))
+        assert document["client_connections"] == len(change.get("operations", []))
+
+    def test_every_list_at_its_cap_fits_the_output(self, tmp_path: Path) -> None:
+        """Stay below what the step prints when every list is cut."""
+        many = range(_NAMES_MAX // 300)
+        indexed = MANIFEST_MAX // 64_000
+        field = "x" * 60_000
+        indexes = [{"name": "by_field", "key": {field: 1}}]
+        databases: dict[str, Any] = {f"{n:0300}": [] for n in many}
+        databases["shop"] = [
+            {
+                "name": f"{n:0400}",
+                "type": "collection",
+                "indexes": indexes[: n < indexed],
+            }
+            for n in range(2 * MANIFEST_MAX // 400)
+        ]
+        world = cluster(
+            databases=databases,
+            users=[f"shop.{n:0300}" for n in many],
+            roles=[f"shop.{n:0300}" for n in many],
+            operations=[connection(f"{n:0100}", f"shop.{n:0300}") for n in many],
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        flags = {name for name, value in document.items() if value is True}
+        assert flags == {
+            "databases_truncated",
+            "namespaces_truncated",
+            "truncated",
+            "users_truncated",
+            "roles_truncated",
+            "clients_truncated",
+        }
+        assert document["namespace_count"] == len(databases["shop"])
+        assert (tmp_path / "written.json").stat().st_size < _OUTPUT_MAX
+
+    def test_a_member_that_is_down_is_still_known_as_an_arbiter(
+        self, tmp_path: Path
+    ) -> None:
+        """Name each member's state, and an arbiter from the configuration."""
+        world = cluster(
+            members=[
+                {"host": "node-1:27017", "state": 1, "health": 1},
+                {"host": "node-2:27017", "state": 8, "health": 0, "arbiterOnly": True},
+                {"host": "node-3:27017", "state": 42, "health": 1},
+            ]
+        )
+
+        members = run_inventory_query(tmp_path, world)["members"]
+
+        assert [tuple(member.values()) for member in members] == [
+            ("node-1:27017", "PRIMARY", False, True),
+            ("node-2:27017", "DOWN", True, False),
+            ("node-3:27017", "UNKNOWN", False, True),
+        ]
+
+    @pytest.mark.parametrize(
+        ("entries", "newest"),
+        [
+            ([], None),
+            ([{"t": 50, "op": "i", "ns": "shop.orders", "o": {}}], 50),
+            ([_oplog(50, "shop", drop="orders")], 50),
+            ([{"t": 50, "op": "u", "ns": "admin.system.users", "o": {}}], 50),
+            (
+                [_oplog(50, "admin", applyOps=[{"op": "i", "ns": "shop.orders"}])],
+                50,
+            ),
+            ([{"t": 50, "op": "u", "ns": "admin.pbmAgents", "o": {}}], None),
+            ([_oplog(50, "admin", drop="pbmRUsers")], None),
+            ([_oplog(50, "admin", create="mine")], 50),
+            ([_oplog(50, "admin", drop="mine")], 50),
+            ([_oplog(50, "admin", createIndexes="mine")], 50),
+            ([_oplog(50, "admin", renameCollection="admin.a", to="admin.b")], 50),
+            (
+                [
+                    _oplog(
+                        50,
+                        "admin",
+                        applyOps=[
+                            {"op": "c", "ns": "admin.$cmd", "o": {"create": "mine"}}
+                        ],
+                    )
+                ],
+                50,
+            ),
+            ([_oplog(50, "admin", create="system.keys")], None),
+            (
+                [_oplog(50, "admin", renameCollection="admin.pbmA", to="admin.pbmB")],
+                None,
+            ),
+            ([{"t": 50, "op": "u", "ns": "config.transactions", "o": {}}], None),
+            ([_oplog(50, "admin", applyOps=[{"op": "u", "ns": "config.x"}])], None),
+        ],
+        ids=[
+            "none",
+            "insert",
+            "drop",
+            "user",
+            "transaction",
+            "pbm",
+            "pbm-drop",
+            "admin-create",
+            "admin-drop",
+            "admin-index",
+            "admin-rename",
+            "admin-transaction",
+            "server-create",
+            "pbm-rename",
+            "server",
+            "server-batch",
+        ],
+    )
+    def test_the_newest_write_is_not_pbms_or_the_servers(
+        self, tmp_path: Path, entries: list[dict[str, Any]], newest: int | None
+    ) -> None:
+        """Pass over what PBM and the server write by themselves."""
+        older = {"t": 40, "op": "i", "ns": "shop.orders", "o": {}}
+        oplog = [_OLDEST, *([older] if newest else []), *entries]
+
+        document = run_inventory_query(tmp_path, cluster(oplog=oplog))
+
+        assert document["last_write"] == newest
+
+    def test_a_newest_write_not_found_in_time_is_unknown(self, tmp_path: Path) -> None:
+        """Write the inventory without the time when the oplog read is cut short."""
+        entry = {"t": 50, "op": "i", "ns": "shop.orders", "o": {}}
+        world = cluster(oplog=[entry], oplog_error="MaxTimeMSExpired")
+
+        assert run_inventory_query(tmp_path, world)["last_write"] is None
