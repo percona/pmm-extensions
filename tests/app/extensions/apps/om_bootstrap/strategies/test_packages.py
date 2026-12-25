@@ -36,6 +36,7 @@ from app.extensions.apps.om_bootstrap.dispatch import build_step_script
 from app.extensions.apps.om_bootstrap.strategies import packages
 from app.extensions.apps.om_bootstrap.strategies.packages import (
     _mongosh_eval_command,
+    _RecordEntry,
     _with_loopback,
     CONFIG_PATH,
     KEY_FILE_PATH,
@@ -47,6 +48,7 @@ from app.extensions.apps.om_bootstrap.strategies.packages import (
 )
 from app.extensions.apps.om_bootstrap.strategy import (
     BootstrapSpec,
+    CREATE_ADMIN_USER_STEP,
     HostBootstrapState,
     InstallMethod,
     InstallStrategy,
@@ -2044,7 +2046,8 @@ def _run_with_stand_ins(
     wait runs mongosh through coreutils ``timeout``, which cannot see functions.
     ``PATH`` holds only them and the real tools the scripts use, so no real mongosh
     or systemd is ever reached, and a script still running after 30 seconds fails
-    the test rather than hanging it.
+    the test rather than hanging it. ``HOME`` is ``home`` in ``tmp_path``, standing
+    in for root's own, and ``TMPDIR`` is ``tmp_path``.
 
     :param script: The step's ``sh -c`` body. :data:`CONFIG_PATH` in it is replaced
         with ``mongod.conf`` in ``tmp_path``.
@@ -2055,7 +2058,7 @@ def _run_with_stand_ins(
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for tool in ("cat", "date", "sleep", "timeout"):
+    for tool in ("cat", "date", "mkdir", "mktemp", "rm", "sleep", "timeout"):
         real = shutil.which(tool)
         assert real is not None
         (bin_dir / tool).symlink_to(real)
@@ -2068,7 +2071,11 @@ def _run_with_stand_ins(
         [_SH, "-c", rigged],
         capture_output=True,
         text=True,
-        env={"PATH": str(bin_dir)},
+        env={
+            "PATH": str(bin_dir),
+            "HOME": str(tmp_path / "home"),
+            "TMPDIR": str(tmp_path),
+        },
         check=False,
         timeout=30,
     )
@@ -2101,14 +2108,32 @@ def _run_against_slow_mongod(
 #: The steps that wait for mongod to answer.
 _WAITING_STEPS = ["verify", "enable_auth"]
 
+#: Every step a phase can plan, the optional administrator's included.
+_ALL_STEP_NAMES = [
+    *STEP_NAMES,
+    *RUN_STEP_NAMES,
+    CREATE_ADMIN_USER_STEP,
+    *FINALIZE_STEP_NAMES,
+    *ROLLBACK_STEP_NAMES,
+]
 
-def _build_waiting_step(step_name: str) -> StepAction:
-    """Build one of :data:`_WAITING_STEPS` for ``node00`` on Ubuntu."""
+
+def _build_any_step(step_name: str) -> StepAction:
+    """Build one of :data:`_ALL_STEP_NAMES` for ``node00`` on Ubuntu, in its own phase."""
     strategy = PackagesInstallStrategy()
     spec = _spec(OperatingSystem.UBUNTU)
+    if step_name in (*RUN_STEP_NAMES, CREATE_ADMIN_USER_STEP):
+        return strategy.build_run_step(
+            step_name,
+            ["node00", "node01", "node02"],
+            spec,
+            params={"username": "dba", "password": "chosen-secret"},
+        )
     if step_name in FINALIZE_STEP_NAMES:
         return strategy.build_finalize_step(step_name, "node00", spec)
-    return strategy.build_step(step_name, "node00", spec)
+    if step_name in ROLLBACK_STEP_NAMES:
+        return strategy.build_rollback_step(step_name, "node00", spec)
+    return strategy.build_step(step_name, "node00", spec, _STEP_PARAMS.get(step_name))
 
 
 class TestReadinessWait:
@@ -2153,7 +2178,7 @@ class TestReadinessWait:
     ) -> None:
         """Give up after the wait, saying what the last ping was told."""
         monkeypatch.setattr(packages, "MONGOD_READY_WAIT_S", 2)
-        action = _build_waiting_step(step_name)
+        action = _build_any_step(step_name)
 
         result = _run_against_slow_mongod(action.command[-1], tmp_path, answers_on=None)
 
@@ -2173,7 +2198,7 @@ class TestReadinessWait:
         """
         monkeypatch.setattr(packages, "MONGOD_READY_WAIT_S", 2)
         monkeypatch.setattr(packages, "MONGOD_PING_TIMEOUT_S", 1)
-        action = _build_waiting_step(step_name)
+        action = _build_any_step(step_name)
 
         result = _run_with_stand_ins(
             action.command[-1], tmp_path, mongosh="exec sleep 120"
@@ -2194,9 +2219,59 @@ class TestReadinessWait:
         monkeypatch.setattr(packages, "MONGOD_READY_WAIT_S", 600)
         monkeypatch.setattr(packages, "MONGOD_PING_TIMEOUT_S", 100)
 
-        action = _build_waiting_step(step_name)
+        action = _build_any_step(step_name)
 
         assert action.timeout_s > 600 + 2 * 100
+
+
+#: Every step whose script runs mongosh, read off the scripts themselves.
+_MONGOSH_STEPS = [
+    step_name
+    for step_name in _ALL_STEP_NAMES
+    if re.search(r"\bmongosh --", build_step_script(_build_any_step(step_name)))
+]
+
+#: One of the files mongosh writes under ``~/.mongodb/mongosh`` on every call.
+_MONGOSH_STATE = Path(".mongodb", "mongosh", "config")
+
+#: A ``mongosh`` stand-in writing its state under ``$HOME`` as mongosh does, then
+#: answering a ping; with no ``HOME`` it fails rather than write under ``/``.
+_MONGOSH_WRITING_ITS_HOME = (
+    'mkdir -p "${HOME:?}/.mongodb/mongosh" && : > "$HOME/.mongodb/mongosh/config"\n'
+    "echo 1"
+)
+
+
+class TestMongoshHome:
+    """Assert mongosh keeps its state in the run record, which ``remove_data`` deletes."""
+
+    def test_finds_every_step_that_runs_mongosh(self) -> None:
+        """Find the steps that run mongosh, so the test below covers each of them."""
+        assert _MONGOSH_STEPS == [
+            "verify",
+            "rs_initiate",
+            "create_pmm_monitoring_user",
+            CREATE_ADMIN_USER_STEP,
+            "enable_auth",
+        ]
+
+    @pytest.mark.parametrize("step_name", _MONGOSH_STEPS)
+    def test_keeps_mongoshs_state_out_of_roots_home(
+        self, step_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Write mongosh's files under the run record instead."""
+        record = tmp_path / "record"
+        record.mkdir()
+        monkeypatch.setattr(packages, "RUN_RECORD_PATH", str(record))
+        action = _build_any_step(step_name)
+
+        result = _run_with_stand_ins(
+            action.command[-1], tmp_path, mongosh=_MONGOSH_WRITING_ITS_HOME
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert (record / _RecordEntry.MONGOSH_HOME / _MONGOSH_STATE).is_file()
+        assert not (tmp_path / "home").exists()
 
 
 class TestPlanRollbackSteps:
@@ -3385,6 +3460,41 @@ class TestRollbackCommands:
         )
         assert not record.exists()
         assert not marker.exists()
+
+    @pytest.mark.parametrize(
+        "entries",
+        [[_RecordEntry.INSTALL_STARTED], []],
+        ids=["started", "not-started"],
+    )
+    def test_leaves_no_mongosh_state_after_verify(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        entries: list[_RecordEntry],
+    ) -> None:
+        """Remove mongosh's state with the record, whether or not ``install-started`` is in it."""
+        _config, data, marker = paths
+        record = _claim_host(tmp_path, OperatingSystem.UBUNTU, data)
+        for entry in entries:
+            (record / entry).touch()
+        shutil.rmtree(tmp_path / "bin")
+        verify = PackagesInstallStrategy().build_step(
+            "verify", "node00", _spec(OperatingSystem.UBUNTU)
+        )
+        verified = _run_with_stand_ins(
+            verify.command[-1], tmp_path, mongosh=_MONGOSH_WRITING_ITS_HOME
+        )
+        assert verified.returncode == 0, verified.stderr
+        assert (record / _RecordEntry.MONGOSH_HOME / _MONGOSH_STATE).is_file()
+        shutil.rmtree(tmp_path / "bin")
+        self._bin(tmp_path)
+        self._packages(tmp_path, OperatingSystem.UBUNTU)
+
+        self._run_all(tmp_path)
+
+        assert not record.exists()
+        assert not marker.exists()
+        assert not (tmp_path / "home").exists()
 
     def test_rolls_back_against_the_record_configure_repository_wrote(
         self, tmp_path: Path, paths: tuple[Path, Path, Path]
