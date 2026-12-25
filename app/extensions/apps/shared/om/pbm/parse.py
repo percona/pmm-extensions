@@ -17,7 +17,7 @@
 
 The parser reads ``pbm version``, ``pbm status``, ``pbm config``, ``pbm logs``, ``pbm
 backup``, ``pbm describe-backup`` and ``pbm delete-backup`` output recorded from every PBM
-release from 2.6.0 to 2.17.0. PBM only ever adds fields to these
+release from 2.6.0 to 2.18.0. PBM only ever adds fields to these
 outputs, so a tolerant read over the documents handles every release without branching on
 the version; the one release difference the parser encodes is the error channel, which
 moved from stdout to stderr at 2.9.0 (:func:`read_pbm_json`). A version is compared
@@ -95,7 +95,7 @@ _ERROR_KEYS = ("Error", "error")
 _RESYNC_EVENT = "resync"
 RESYNC_SUCCEEDED = "succeed"
 #: The error a resync logs, then ``:`` and the cause, when the storage has no init file
-#: and the resync cannot write one; the same text in every release from 2.6.0 to 2.17.0.
+#: and the resync cannot write one; the same text in every release from 2.6.0 to 2.18.0.
 RESYNC_INIT_FAILED = "resync: init storage"
 #: A ``pbm status`` section's error when its internal config read finds no config:
 #: ``get config:`` wrapping the MongoDB driver's ``mongo: no documents in result``.
@@ -213,7 +213,7 @@ class _PbmBackupError(NamedTuple):
 
 
 #: The errors ``pbm status`` works out for a backup instead of reading them from its
-#: record; the same texts in every release from 2.6.0 to 2.17.0.
+#: record; the same texts in every release from 2.6.0 to 2.18.0.
 _BACKUP_ERRORS = (
     _PbmBackupError(PbmBackupErrorCode.STALLED, "^Backup stuck at", "Backup stuck at"),
     *(

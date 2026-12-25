@@ -16,7 +16,7 @@
 """Parse recorded PBM output of every supported release into non-secret structured data.
 
 The parser is pure, so it runs over output recorded from each PBM release from 2.6.0 to
-2.17.0 (``fixtures/<release>/``, recorded by ``./om pbm fixtures``) rather than a live
+2.18.0 (``fixtures/<release>/``, recorded by ``./om pbm fixtures``) rather than a live
 host; ``23-logs-resync.json`` is the resync entries at info level and above of each
 release's recorded ``pbm logs``. Two cases the recordings miss are in
 ``fixtures/synthesized/``: a node whose storage check has failed, built from the design's
@@ -81,9 +81,19 @@ _LIFECYCLE_RELEASE = (2, 16, 0)
 #: The release at which ``pbm describe-backup`` began reporting start and finish.
 _START_RELEASE = (2, 16, 0)
 
+#: The first release recorded on a newer MongoDB than the ones before it.
+_NEWER_SERVER_RELEASE = (2, 18, 0)
+
 #: The releases that failed to describe a backup canceled before it wrote its files.
 _CANCELED_UNREAD_RELEASES = [
     release for release in _RELEASES if (pbm_version(release) or (0, 0, 0)) < (2, 15, 0)
+]
+
+#: The releases whose output on a cluster without a configuration was recorded.
+_UNCONFIGURED_RELEASES = [
+    release
+    for release in _RELEASES
+    if (_FIXTURES / release / "28-unconfigured-config.json").exists()
 ]
 
 #: The resync log fixture of every release and the synthesized missing-bucket one.
@@ -279,16 +289,19 @@ def test_read_pbm_json_reads_the_error_channel(release: str) -> None:
     assert not result.message.startswith("Error:")
 
 
+@pytest.mark.parametrize("release", _UNCONFIGURED_RELEASES)
 @pytest.mark.parametrize(
     "filename",
     ["26-unconfigured-cluster-status.json", "27-unconfigured-backups-status.json"],
 )
-def test_read_pbm_json_reads_a_missing_config_as_not_configured(filename: str) -> None:
-    """Type the error 2.17.0 gives a status section that reads a config not yet set."""
-    stderr = _read("2.17.0", filename.replace(".json", ".err"))
+def test_read_pbm_json_reads_a_missing_config_as_not_configured(
+    filename: str, release: str
+) -> None:
+    """Type the error a status section that reads a config not yet set gives."""
+    stderr = _read(release, filename.replace(".json", ".err"))
 
     result = read_pbm_json(
-        _exit_code("2.17.0", filename), _read("2.17.0", filename), stderr
+        _exit_code(release, filename), _read(release, filename), stderr
     )
 
     assert isinstance(result, PbmError)
@@ -300,6 +313,7 @@ def test_read_pbm_json_reads_a_missing_config_as_not_configured(filename: str) -
     ("stdout", "stderr"),
     [
         ("", _read("2.17.0", "28-unconfigured-config.err")),
+        ("", _read("2.18.0", "28-unconfigured-config.err")),
         ("", "Error: get backup meta: get: mongo: no documents in result"),
         ("", "Error: get config: get: mongo: no documents in result; retrying"),
         (
@@ -307,7 +321,13 @@ def test_read_pbm_json_reads_a_missing_config_as_not_configured(filename: str) -
             None,
         ),
     ],
-    ids=["pbm-config-recorded", "other-read", "not-at-the-end", "stdout-form"],
+    ids=[
+        "pbm-config-2.17.0",
+        "pbm-config-2.18.0",
+        "other-read",
+        "not-at-the-end",
+        "stdout-form",
+    ],
 )
 def test_another_no_documents_error_stays_a_command_error(
     stdout: str, stderr: str | None
@@ -551,7 +571,8 @@ def test_parse_describe_backup_done(release: str) -> None:
     assert backup.size > 0
     assert backup.last_write is not None
     assert (backup.pbm_version, backup.fcv) == (release, "7.0")
-    assert backup.mongodb_version == "7.0.48-25"
+    recorded_on = "7.0.50-26" if numeric >= _NEWER_SERVER_RELEASE else "7.0.48-25"
+    assert backup.mongodb_version == recorded_on
     assert backup.replsets == (
         PbmBackupReplset(
             name="replicaset-single",
@@ -1017,11 +1038,14 @@ def test_pbm_refusal_reads_the_busy_document_older_releases_print() -> None:
     assert pbm_refusal(error) is PbmRefusal.BUSY
 
 
-def test_a_status_without_a_configuration_is_refused_as_not_configured() -> None:
+@pytest.mark.parametrize("release", _UNCONFIGURED_RELEASES)
+def test_a_status_without_a_configuration_is_refused_as_not_configured(
+    release: str,
+) -> None:
     """Name a status section's missing configuration as the start's own is named."""
     filename = "27-unconfigured-backups-status.json"
 
-    error = read_pbm_json(1, _read("2.17.0", filename), _stderr("2.17.0", filename))
+    error = read_pbm_json(1, _read(release, filename), _stderr(release, filename))
 
     assert isinstance(error, PbmError)
     assert pbm_refusal(error) is PbmRefusal.NOT_CONFIGURED

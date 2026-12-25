@@ -27,3 +27,4 @@ file	exit	bytes	command
 26-unconfigured-cluster-status.json	1	0	pbm status -o json --sections=cluster
 27-unconfigured-backups-status.json	1	0	pbm status -o json --sections=backups
 28-unconfigured-config.json	1	0	pbm config -o json
+29-collections-describe.json	0	1231	pbm describe-backup 2026-12-25T23:51:49Z --with-collections -o json
