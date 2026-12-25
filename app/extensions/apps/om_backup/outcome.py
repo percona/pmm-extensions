@@ -28,48 +28,91 @@ A step that reported nothing yields no outcome, as it ended before it could repo
 one. A step that ended without its effect carries fixed text and a
 :class:`~app.extensions.apps.om_backup.models.HostStepReason`, never what the member
 printed.
+
+A backup step prints the document ``pbm`` answered with or the known words of its error,
+and every branch on it is here, through the
+parser every PBM reader shares (:mod:`~app.extensions.apps.shared.om.pbm`). Its result
+carries names, numbers, times, versions and fixed words, never a storage location or
+PBM's error text. A backup's start fails as unconfirmed unless PBM's answer proves that
+none was started.
 """
 
-from collections.abc import Mapping
-from typing import NamedTuple
+import json
+import re
+from collections.abc import Iterable, Mapping
+from typing import Any, NamedTuple
 
 from pydantic import ValidationError
 
 from app.extensions.apps.om_backup.models import (
+    BackupManifestResult,
     BackupStepKind,
+    BackupStepResult,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
+    LiveManifestDocument,
+    ManifestNamespace,
+    ManifestWarning,
     MAX_MEMBER_NO,
+    MAX_TIMESTAMP,
+    NamespacesSource,
     PbmAgentHeartbeat,
     PbmAgentsDocument,
     PbmAgentsResult,
+    PbmBackupStartResult,
+    PbmDeleteBackupResult,
+    PbmDescribeBackupResult,
     PbmFsCheckResult,
     PbmInstallResult,
+    PbmReplsetBackup,
+    PbmRunningOperation,
+    PbmSnapshot,
+    PbmStatusAgent,
+    PbmStatusResult,
 )
 from app.extensions.apps.om_backup.scripts import REPORT_PREFIX, StepReport
+from app.extensions.apps.shared.om.pbm import (
+    backup_status,
+    parse_backup_start,
+    parse_delete_backup,
+    parse_describe_backup,
+    parse_status,
+    pbm_error_text,
+    pbm_refusal,
+    PbmError,
+    PbmRefusal,
+    read_pbm_json,
+    read_pbm_trailing_json,
+    storage_not_initialized,
+)
 from app.extensions.apps.shared.om.step_contract import StepResult, StepResultKind
 
-__all__ = ["StepOutcome", "read_outcome"]
+__all__ = ["CommandTimes", "StepOutcome", "read_command_times", "read_outcome"]
 
 
 class StepOutcome(NamedTuple):
     """Carry what a finished step reported back.
 
     :param result: The typed result, whose detail is fixed text.
-    :param summary: For a finished install or agents step, its summary; for a check's
-        clean-up that could not write in other members' directories, those members;
-        otherwise ``None``.
+    :param summary: For a finished install, agents or backup step, its summary; for a
+        check's clean-up that could not write in other members' directories, those
+        members; otherwise ``None``.
     :param reason: Why the step ended without its effect, or ``None``.
     """
 
     result: StepResult
-    summary: PbmAgentsResult | PbmInstallResult | PbmFsCheckResult | None
+    summary: (
+        PbmAgentsResult | PbmInstallResult | PbmFsCheckResult | BackupStepResult | None
+    )
     reason: HostStepReason | None
 
 
 #: The detail of an agents step whose line does not validate.
 _UNREADABLE_AGENTS = "the PBM agents read on the member are not in the expected form"
+
+#: The detail of a backup step whose result does not validate.
+_UNREADABLE_BACKUP = "what PBM answered on the member is not in the expected form"
 
 #: The details of the reports that end a step without its effect, each of which
 #: may be followed by ``:<value>`` that is not read.
@@ -210,7 +253,64 @@ _FAILURES: Mapping[StepReport, tuple[StepResultKind, str]] = {
             "main process changed during the check"
         ),
     ),
+    StepReport.MANIFEST_UNREADABLE: (
+        StepResultKind.FAILED,
+        "mongosh could not read the namespaces and indexes on the member",
+    ),
 }
+#: The details of the reasons read from what ``pbm`` answered a backup step.
+_PBM_FAILURES: Mapping[HostStepReason, str] = {
+    HostStepReason.NOT_CONFIGURED: "PBM has no storage configured",
+    HostStepReason.PBM_BUSY: "PBM was running another operation",
+    HostStepReason.PBM_UNREAD: "PBM on the member gave no answer that could be read",
+    HostStepReason.BACKUP_REFUSED: "PBM refused to start the backup",
+    HostStepReason.START_UNCONFIRMED: (
+        "PBM may have started a backup and did not confirm it"
+    ),
+    HostStepReason.BACKUP_MISSING: "PBM does not know the backup",
+    HostStepReason.BACKUP_RUNNING: "the backup is still running",
+    HostStepReason.PITR_BASE: (
+        "PBM keeps the backup as the base of point-in-time recovery"
+    ),
+    HostStepReason.DELETE_REFUSED: "PBM refused to delete the backup",
+}
+#: Why each step that reads PBM failed, by why PBM refused it; any other refusal is an
+#: answer that could not be read, which a later try may fix.
+_READ_REFUSALS: Mapping[PbmRefusal, HostStepReason] = {
+    PbmRefusal.NOT_CONFIGURED: HostStepReason.NOT_CONFIGURED,
+    PbmRefusal.BACKUP_NOT_FOUND: HostStepReason.BACKUP_MISSING,
+}
+#: Why a start failed, by why PBM refused it; any other error PBM gave is a refusal.
+_START_REFUSALS: Mapping[PbmRefusal, HostStepReason] = {
+    PbmRefusal.BUSY: HostStepReason.PBM_BUSY,
+    PbmRefusal.NOT_CONFIGURED: HostStepReason.NOT_CONFIGURED,
+    PbmRefusal.BACKUP_UNREAD: HostStepReason.START_UNCONFIRMED,
+    PbmRefusal.START_UNCONFIRMED: HostStepReason.START_UNCONFIRMED,
+}
+#: Why a delete failed, by why ``pbm`` ended before it asked for the delete; after any
+#: other error the delete may still run.
+_DELETE_REFUSALS: Mapping[PbmRefusal, HostStepReason] = {
+    PbmRefusal.BUSY: HostStepReason.PBM_BUSY,
+    PbmRefusal.NOT_CONFIGURED: HostStepReason.NOT_CONFIGURED,
+    PbmRefusal.BACKUP_RUNNING: HostStepReason.BACKUP_RUNNING,
+    PbmRefusal.PITR_BASE: HostStepReason.PITR_BASE,
+    PbmRefusal.BACKUP_UNREAD: HostStepReason.DELETE_REFUSED,
+    PbmRefusal.NOT_SENT: HostStepReason.DELETE_REFUSED,
+}
+#: PBM's word for a backup's status in place of one that is not letters alone.
+_UNKNOWN_STATUS = "unknown"
+#: The longest status word PBM is read by.
+_MAX_STATUS_WORD = 20
+#: A time a step reports, as a Unix timestamp with no more digits than one can have.
+_UNIX_TIME = re.compile(rf"[0-9]{{1,{len(str(MAX_TIMESTAMP))}}}")
+#: The databases a manifest leaves out whole.
+_UNLISTED_DATABASES = frozenset({"local", "config"})
+#: The database PBM keeps its own collections in, and how their names start.
+_ADMIN_DATABASE = "admin"
+_PBM_COLLECTION_PREFIX = "pbm"
+#: How a system collection's name starts, and the one a user's database lists.
+_SYSTEM_COLLECTION_PREFIX = "system."
+_LISTED_SYSTEM_COLLECTION = "system.js"
 #: The report of each step whose effect a single report proves.
 _SUCCESSES: Mapping[BackupStepKind, StepReport] = {
     BackupStepKind.PBM_UNINSTALL_MEMBER: StepReport.UNINSTALLED,
@@ -219,6 +319,17 @@ _SUCCESSES: Mapping[BackupStepKind, StepReport] = {
     BackupStepKind.PBM_FS_CHECK_READ: StepReport.STORAGE_SHARED,
     BackupStepKind.PBM_FS_CHECK_CLEANUP: StepReport.STORAGE_CLEANED,
 }
+
+
+class CommandTimes(NamedTuple):
+    """Carry the member's clock around a step's ``pbm`` command, as Unix timestamps.
+
+    :param started_at: The time just before it, or ``None`` when the step reported none.
+    :param ended_at: The time just after it, or ``None`` when the step reported none.
+    """
+
+    started_at: int | None
+    ended_at: int | None
 
 
 def _reports(stdout: str, nonce: str) -> list[str]:
@@ -243,9 +354,10 @@ def _section(stdout: str, nonce: str, begin: StepReport, end: StepReport) -> str
     :param nonce: The dispatch's nonce.
     :param begin: The report opening the section.
     :param end: The report closing it.
-    :return: The section's text, or an empty string when either report is missing.
+    :return: The section's text, or an empty string when either report is missing. Only
+        a line feed ends a line, as a name in JSON may hold any other line separator.
     """
-    lines = stdout.splitlines()
+    lines = stdout.split("\n")
     try:
         start = lines.index(f"{REPORT_PREFIX}:{nonce}:{begin}")
         stop = lines.index(f"{REPORT_PREFIX}:{nonce}:{end}", start)
@@ -263,6 +375,41 @@ def _report_value(report: str, name: StepReport) -> str | None:
     """
     head, _, value = report.partition(":")
     return value if head == name else None
+
+
+def _reported_times(reports: list[str], name: StepReport) -> list[int | None]:
+    """Return the times a step gave in one of its reports.
+
+    :param reports: The step's reports.
+    :param name: The report that carries a time.
+    :return: Each time as a Unix timestamp in the order printed, ``None`` for one the
+        step could not read and for one outside ``1`` to :data:`MAX_TIMESTAMP`.
+    """
+    values = (_report_value(report, name) for report in reports)
+    return [
+        int(value)
+        if _UNIX_TIME.fullmatch(value) and 1 <= int(value) <= MAX_TIMESTAMP
+        else None
+        for value in values
+        if value is not None
+    ]
+
+
+def read_command_times(nonce: str, stdout: str) -> CommandTimes:
+    """Read when a step ran its ``pbm`` command, whether or not the step finished.
+
+    :param nonce: The dispatch's nonce, which every report carries.
+    :param stdout: The script's stdout, as far as it was read.
+    :return: The times. For a script that ran more than once, the first start and the
+        last end, and no end when one of the runs did not reach it.
+    """
+    reports = _reports(stdout, nonce)
+    started = _reported_times(reports, StepReport.COMMAND_STARTED)
+    ended = _reported_times(reports, StepReport.COMMAND_ENDED)
+    return CommandTimes(
+        started_at=started[0] if started else None,
+        ended_at=ended[-1] if ended and len(ended) == len(started) else None,
+    )
 
 
 def _install_outcome(reports: list[str]) -> StepOutcome | None:
@@ -339,6 +486,428 @@ def _barred_members(report: str) -> PbmFsCheckResult | None:
     return PbmFsCheckResult(members=[int(number) for number in numbers])
 
 
+class _PbmAnswer(NamedTuple):
+    """Carry what a backup step's ``pbm`` command answered.
+
+    :param exit_code: Its exit status.
+    :param stdout: The document it printed, or the known words of its error; empty when
+        it printed neither or the step withheld the document.
+    :param stderr: The known words of the error it printed on stderr.
+    """
+
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+def _pbm_answer(stdout: str, nonce: str, reports: list[str]) -> _PbmAnswer | None:
+    """Return what a backup step's ``pbm`` command answered.
+
+    :param stdout: The script's stdout.
+    :param nonce: The dispatch's nonce.
+    :param reports: The step's reports.
+    :return: The answer, or ``None`` when the step did not report that ``pbm`` ended.
+    """
+    for report in reports:
+        code = _report_value(report, StepReport.PBM_EXIT)
+        if code is not None and code.isascii() and code.isdecimal():
+            return _PbmAnswer(
+                exit_code=int(code),
+                stdout=_section(
+                    stdout,
+                    nonce,
+                    StepReport.PBM_STDOUT_BEGIN,
+                    StepReport.PBM_STDOUT_END,
+                ),
+                stderr=_section(
+                    stdout,
+                    nonce,
+                    StepReport.PBM_STDERR_BEGIN,
+                    StepReport.PBM_STDERR_END,
+                ),
+            )
+    return None
+
+
+def _pbm_failure(
+    reason: HostStepReason, summary: PbmBackupStartResult | None = None
+) -> StepOutcome:
+    """Return the outcome of a backup step ``pbm`` did not serve.
+
+    :param reason: Why, one of :data:`_PBM_FAILURES`.
+    :param summary: The backup a failed start named, or ``None``.
+    :return: The failed outcome, with the reason's fixed text.
+    """
+    return StepOutcome(
+        StepResult.redacted(StepResultKind.FAILED, _PBM_FAILURES[reason]),
+        summary,
+        reason,
+    )
+
+
+def _backup_ok(summary: BackupStepResult) -> StepOutcome:
+    """Return the outcome of a backup step that finished.
+
+    :param summary: What it read or did.
+    :return: The outcome.
+    """
+    return StepOutcome(StepResult(kind=StepResultKind.OK), summary, None)
+
+
+def _status_word(word: str | None) -> str:
+    """Return PBM's word for a backup's status, or ``unknown`` for another text.
+
+    :param word: PBM's text, or ``None`` when it gave none.
+    :return: The word, when it is at most :data:`_MAX_STATUS_WORD` ASCII letters.
+    """
+    if word and len(word) <= _MAX_STATUS_WORD and word.isascii() and word.isalpha():
+        return word
+    return _UNKNOWN_STATUS
+
+
+def _read_failure(error: PbmError) -> StepOutcome:
+    """Return the outcome of a status or describe step whose ``pbm`` failed.
+
+    :param error: The error.
+    :return: The failed outcome: no configuration, a backup PBM does not know, or an
+        answer that could not be read, which a later try may fix.
+    """
+    return _pbm_failure(
+        _READ_REFUSALS.get(pbm_refusal(error), HostStepReason.PBM_UNREAD)
+    )
+
+
+def _resync_log(stdout: str, nonce: str) -> Any:
+    """Return the resync log a status step printed.
+
+    :param stdout: The script's stdout.
+    :param nonce: The dispatch's nonce.
+    :return: The parsed document, or ``None`` when the step printed none or it is not
+        JSON.
+    """
+    text = _section(
+        stdout, nonce, StepReport.RESYNC_LOG_BEGIN, StepReport.RESYNC_LOG_END
+    )
+    try:
+        return json.loads(text)
+    except ValueError, RecursionError:
+        return None
+
+
+def _status_outcome(answer: _PbmAnswer, resync_log: Any) -> StepOutcome:
+    """Read a status step's answer.
+
+    :param answer: What ``pbm status`` answered.
+    :param resync_log: The parsed log of PBM's storage resyncs, or ``None``.
+    :return: The outcome.
+    """
+    document = read_pbm_json(*answer)
+    if isinstance(document, PbmError):
+        return _read_failure(document)
+    if not isinstance(document, Mapping) or "backups" not in document:
+        return _pbm_failure(HostStepReason.PBM_UNREAD)
+    status = parse_status(document)
+    return _backup_ok(
+        PbmStatusResult(
+            kind=BackupStepKind.PBM_STATUS,
+            configured=status.configured,
+            storage_not_initialized=storage_not_initialized(resync_log),
+            agents=[
+                PbmStatusAgent(
+                    node=agent.host,
+                    version=agent.version or None,
+                    role=agent.role or None,
+                    ok=agent.ok,
+                    storage_error=agent.storage_error,
+                )
+                for agent in status.agents
+            ],
+            running=None
+            if status.running is None
+            else PbmRunningOperation(
+                type=status.running.op_type or None, name=status.running.name or None
+            ),
+            snapshots=[
+                PbmSnapshot(
+                    name=snapshot.name,
+                    type=snapshot.backup_type or None,
+                    status=backup_status(snapshot.status),
+                    pbm_status=_status_word(snapshot.status),
+                    size=snapshot.size,
+                    restore_to=snapshot.restore_to,
+                    pbm_version=snapshot.pbm_version or None,
+                    selective=snapshot.selective,
+                    error_code=snapshot.error_code,
+                )
+                for snapshot in status.snapshots
+            ],
+        )
+    )
+
+
+def _started_backup(document: Any) -> PbmBackupStartResult | None:
+    """Return the backup a ``pbm backup`` document names.
+
+    :param document: The parsed document.
+    :return: The backup, or ``None`` when the document names none in PBM's form.
+    """
+    try:
+        return PbmBackupStartResult.model_validate(
+            {
+                "kind": BackupStepKind.PBM_BACKUP_START,
+                "name": parse_backup_start(document),
+            }
+        )
+    except ValidationError:
+        return None
+
+
+def _start_outcome(answer: _PbmAnswer) -> StepOutcome:
+    """Read a start step's answer.
+
+    :param answer: What ``pbm backup`` answered.
+    :return: The outcome: the started backup; a refusal, only by an error of PBM's own
+        and when it named no backup; or, for every other answer, a start that is not
+        confirmed, with the backup if PBM named one.
+    """
+    started = _started_backup(read_pbm_json(0, answer.stdout, None))
+    if started is not None and answer.exit_code == 0:
+        return _backup_ok(started)
+    document = read_pbm_json(*answer)
+    if (
+        started is None
+        and isinstance(document, PbmError)
+        and pbm_error_text(answer.stdout, answer.stderr) is not None
+    ):
+        return _pbm_failure(
+            _START_REFUSALS.get(pbm_refusal(document), HostStepReason.BACKUP_REFUSED)
+        )
+    return _pbm_failure(HostStepReason.START_UNCONFIRMED, started)
+
+
+def _describe_outcome(answer: _PbmAnswer) -> StepOutcome:
+    """Read a describe step's answer.
+
+    :param answer: What ``pbm describe-backup`` answered.
+    :return: The outcome.
+    """
+    document = read_pbm_json(*answer)
+    if isinstance(document, PbmError):
+        return _read_failure(document)
+    backup = parse_describe_backup(document)
+    if backup is None:
+        return _pbm_failure(HostStepReason.PBM_UNREAD)
+    return _backup_ok(
+        PbmDescribeBackupResult(
+            kind=BackupStepKind.PBM_DESCRIBE_BACKUP,
+            name=backup.name,
+            status=backup.status,
+            pbm_status=_status_word(backup.pbm_status),
+            size=backup.size,
+            size_uncompressed=backup.size_uncompressed,
+            start=backup.start,
+            finish=backup.finish,
+            last_write=backup.last_write,
+            mongodb_version=backup.mongodb_version or None,
+            fcv=backup.fcv or None,
+            pbm_version=backup.pbm_version or None,
+            replsets=[
+                PbmReplsetBackup(
+                    name=replset.name, status=replset.status, node=replset.node
+                )
+                for replset in backup.replsets
+            ],
+            has_error=backup.has_error,
+            selective=backup.selective,
+        )
+    )
+
+
+def _backup_name(reports: list[str]) -> str | None:
+    """Return the backup a step reported it works on.
+
+    :param reports: The step's reports.
+    :return: The name, or ``None`` when the step reported none.
+    """
+    values = (_report_value(report, StepReport.BACKUP_NAME) for report in reports)
+    return next((value for value in values if value is not None), None)
+
+
+def _delete_outcome(answer: _PbmAnswer, name: str | None) -> StepOutcome:
+    """Read a delete step's answer.
+
+    :param answer: What ``pbm delete-backup`` answered.
+    :param name: The backup the step deleted, or ``None`` when it named none.
+    :return: The outcome. A backup PBM does not know is absent. A command that ended
+        without printing its list, or that failed without a word or with an error other
+        than those that come before it asks for the delete, leaves the backup listed, for
+        a later status to settle.
+    """
+    document = read_pbm_trailing_json(*answer)
+    if not isinstance(document, PbmError):
+        listed = parse_delete_backup(document)
+        absent = listed is not None and name is not None and name not in listed
+    elif answer.exit_code == 0:
+        absent = False
+    elif (refusal := pbm_refusal(document)) in _DELETE_REFUSALS:
+        return _pbm_failure(_DELETE_REFUSALS[refusal])
+    else:
+        absent = refusal is PbmRefusal.BACKUP_NOT_FOUND
+    return _backup_ok(
+        PbmDeleteBackupResult(kind=BackupStepKind.PBM_DELETE_BACKUP, absent=absent)
+    )
+
+
+def _is_listed(namespace: str) -> bool:
+    """Return whether a manifest lists a namespace of a backup's files.
+
+    :param namespace: The namespace.
+    :return: ``False`` for the databases and collections a manifest leaves out, as
+        :class:`~app.extensions.apps.om_backup.models.BackupManifestResult` states them.
+    """
+    database, _, collection = namespace.partition(".")
+    if database in _UNLISTED_DATABASES:
+        return False
+    if database == _ADMIN_DATABASE:
+        return not collection.startswith(
+            (_PBM_COLLECTION_PREFIX, _SYSTEM_COLLECTION_PREFIX)
+        )
+    return collection == _LISTED_SYSTEM_COLLECTION or not collection.startswith(
+        _SYSTEM_COLLECTION_PREFIX
+    )
+
+
+def _manifest_warnings(
+    live: LiveManifestDocument, source: NamespacesSource
+) -> list[ManifestWarning]:
+    """Return what a reader of a manifest should know about it.
+
+    :param live: What the member has.
+    :param source: Where the manifest's namespaces come from.
+    :return: The warnings.
+    """
+    raised = {
+        ManifestWarning.DDL_DURING_BACKUP: live.oplog_complete and live.ddl_count > 0,
+        ManifestWarning.DDL_UNKNOWN: not live.oplog_complete,
+        ManifestWarning.NAMESPACES_FROM_LIVE_READ: source is NamespacesSource.LIVE,
+        ManifestWarning.MANIFEST_TRUNCATED: live.truncated,
+        ManifestWarning.NAMESPACES_TRUNCATED: len(live.namespaces)
+        < live.namespace_count,
+    }
+    return [warning for warning, applies in raised.items() if applies]
+
+
+def _manifest_result(
+    live: LiveManifestDocument, archived: Iterable[str] | None
+) -> BackupManifestResult:
+    """Join what the member has with the namespaces of the backup's files.
+
+    :param live: What the member has.
+    :param archived: Every namespace in the backup's files, or ``None`` when PBM could
+        not read them.
+    :return: The manifest.
+    """
+    members = {entry.ns: entry for entry in live.namespaces}
+    if archived is None:
+        source, names, missing = NamespacesSource.LIVE, sorted(members), []
+        namespace_count, index_count = live.namespace_count, live.index_count
+    else:
+        source = NamespacesSource.ARCHIVE
+        held = {ns for ns in archived if _is_listed(ns)}
+        names = sorted(held)
+        missing = sorted(
+            entry.ns
+            for entry in live.namespaces
+            if live.oplog_complete and not entry.created and entry.ns not in held
+        )
+        namespace_count = len(names)
+        index_count = sum(members[ns].index_count for ns in names if ns in members)
+    namespaces = []
+    for ns in names:
+        entry = members.get(ns)
+        namespaces.append(
+            ManifestNamespace(
+                ns=ns,
+                type=None if entry is None else entry.type,
+                options=None if entry is None else entry.options,
+                indexes=[] if entry is None else entry.indexes,
+            )
+        )
+    return BackupManifestResult(
+        kind=BackupStepKind.BACKUP_MANIFEST,
+        namespaces_source=source,
+        namespaces=namespaces,
+        namespace_count=namespace_count,
+        index_count=index_count,
+        missing_namespaces=missing,
+        ddl_count=live.ddl_count if live.oplog_complete else None,
+        warnings=_manifest_warnings(live, source),
+        truncated=live.truncated,
+    )
+
+
+def _manifest_outcome(answer: _PbmAnswer, line: str) -> StepOutcome:
+    """Read a manifest step's answer and the line its query wrote.
+
+    :param answer: What ``pbm describe-backup --with-collections`` answered.
+    :param line: The query's line.
+    :return: The outcome.
+    """
+    document = read_pbm_json(*answer)
+    archived = None
+    if isinstance(document, PbmError):
+        if pbm_refusal(document) is PbmRefusal.BACKUP_NOT_FOUND:
+            return _pbm_failure(HostStepReason.BACKUP_MISSING)
+    else:
+        backup = parse_describe_backup(document)
+        archived = None if backup is None else backup.collections
+    return _backup_ok(
+        _manifest_result(LiveManifestDocument.model_validate_json(line), archived)
+    )
+
+
+def _backup_outcome(
+    step_kind: BackupStepKind, nonce: str, stdout: str, reports: list[str]
+) -> StepOutcome | None:
+    """Read a backup step's outcome from what ``pbm`` and its query printed.
+
+    :param step_kind: Which backup step ran.
+    :param nonce: The dispatch's nonce.
+    :param stdout: The script's stdout.
+    :param reports: The step's reports.
+    :return: The outcome, or ``None`` when the step did not report that ``pbm`` ended,
+        or, for a manifest, that its query did.
+    """
+    answer = _pbm_answer(stdout, nonce, reports)
+    if answer is None or (
+        step_kind is BackupStepKind.BACKUP_MANIFEST
+        and StepReport.MANIFEST_END not in reports
+    ):
+        return None
+    try:
+        match step_kind:
+            case BackupStepKind.PBM_STATUS:
+                outcome = _status_outcome(answer, _resync_log(stdout, nonce))
+            case BackupStepKind.PBM_BACKUP_START:
+                outcome = _start_outcome(answer)
+            case BackupStepKind.PBM_DESCRIBE_BACKUP:
+                outcome = _describe_outcome(answer)
+            case BackupStepKind.PBM_DELETE_BACKUP:
+                outcome = _delete_outcome(answer, _backup_name(reports))
+            case _:
+                line = _section(
+                    stdout, nonce, StepReport.MANIFEST_BEGIN, StepReport.MANIFEST_END
+                )
+                outcome = _manifest_outcome(answer, line)
+    except ValidationError:
+        return StepOutcome(
+            StepResult.redacted(StepResultKind.FAILED, _UNREADABLE_BACKUP),
+            None,
+            HostStepReason.INVALID_RESULT,
+        )
+    return outcome
+
+
 def read_outcome(
     step_kind: BackupStepKind, nonce: str, stdout: str
 ) -> StepOutcome | None:
@@ -347,7 +916,7 @@ def read_outcome(
     :param step_kind: Which step ran.
     :param nonce: The dispatch's nonce, which every report carries.
     :param stdout: The script's stdout, whole.
-    :return: The typed result, for an install or agents step that finished its
+    :return: The typed result, for an install, agents or backup step that finished its
         summary, and for a step that ended without its effect its reason and the
         members it names; ``None`` when the step reported no outcome, so it crashed
         first.
@@ -367,6 +936,8 @@ def read_outcome(
         return _install_outcome(reports)
     if step_kind is BackupStepKind.PBM_AGENTS:
         return _agents_outcome(stdout, nonce, reports)
+    if step_kind not in _SUCCESSES:
+        return _backup_outcome(step_kind, nonce, stdout, reports)
     if _SUCCESSES[step_kind] in reports:
         return StepOutcome(StepResult(kind=StepResultKind.OK), None, None)
     return None

@@ -20,6 +20,8 @@ host: the systemd output a scan would collect, and the classes every fact is giv
 before ingestion.
 """
 
+import json
+
 import pytest
 
 from app.extensions.apps.om_inventory.scan_facts import (
@@ -31,6 +33,7 @@ from app.extensions.apps.om_inventory.scan_facts import (
     parse_systemd_show,
     pbm_cluster_facts,
     pbm_host_facts,
+    PBM_SNAPSHOTS_CAP,
     systemd_unit_facts,
 )
 from app.extensions.apps.shared.om.classification import FactClass
@@ -59,6 +62,11 @@ _UNCONFIGURED_CLUSTER_STDERR = (
 def _section(stdout: str, *, stderr: str = "", exit_code: int | None = 0) -> dict:
     """Return one ``pbm status`` section result in the shape the payload records."""
     return {"stdout": stdout, "stderr": stderr, "exit": exit_code, "truncated": False}
+
+
+def _backups_section(*snapshots: dict) -> dict:
+    """Return the ``backups`` section of a status listing the given snapshots."""
+    return _section(json.dumps({"backups": {"type": "S3", "snapshot": snapshots}}))
 
 
 def _cluster_record(
@@ -240,6 +248,114 @@ class TestPbmClusterFacts:
         assert classes["pbm.cluster.config"] is FactClass.SENSITIVE
         assert classes["pbm.cluster.storage_type"] is FactClass.PUBLIC
         assert classes["pbm.cluster.storage_not_initialized"] is FactClass.PUBLIC
+
+    def test_every_backup_and_the_running_ones_name_are_listed(self) -> None:
+        """List each backup with what PBM says of it, the newest first, for any reader."""
+        record = _cluster_record(
+            {
+                "cluster": _section(_CLUSTER_STDOUT),
+                "running": _section(
+                    '{"running":{"type":"backup","name":"2026-12-10T00:00:00Z",'
+                    '"status":"snapshot backup"}}'
+                ),
+                "backups": _backups_section(
+                    {
+                        "name": "2026-12-09T00:00:00Z",
+                        "type": "logical",
+                        "status": "error",
+                        "size": 5,
+                        "restoreTo": 7,
+                        "pbmVersion": "2.17.0",
+                        "nss": ["shop.orders"],
+                        "error": "Backup stuck at `running` stage, last beat ts: 5",
+                    },
+                    {"name": "2026-12-10T00:00:00Z", "status": "dumpDone"},
+                ),
+            }
+        )
+
+        facts, classes = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.snapshots"] == [
+            {
+                "name": "2026-12-10T00:00:00Z",
+                "type": None,
+                "status": "dumpDone",
+                "size": None,
+                "restore_to": None,
+                "pbm_version": None,
+                "selective": False,
+                "error_code": None,
+            },
+            {
+                "name": "2026-12-09T00:00:00Z",
+                "type": "logical",
+                "status": "error",
+                "size": 5,
+                "restore_to": 7,
+                "pbm_version": "2.17.0",
+                "selective": True,
+                "error_code": "stalled",
+            },
+        ]
+        assert facts["pbm.cluster.running"] == {
+            "type": "backup",
+            "name": "2026-12-10T00:00:00Z",
+            "status": "snapshot backup",
+        }
+        assert facts["pbm.cluster.backups_truncated"] is False
+        assert classes["pbm.cluster.snapshots"] is FactClass.PUBLIC
+        assert "shop" not in str(facts)
+
+    @pytest.mark.parametrize(
+        ("listed", "truncated"),
+        [(PBM_SNAPSHOTS_CAP, False), (PBM_SNAPSHOTS_CAP + 1, True)],
+    )
+    def test_the_newest_backups_are_kept_up_to_the_cap(
+        self, listed: int, *, truncated: bool
+    ) -> None:
+        """Keep the newest backups whatever PBM's order, and say that some are left out."""
+        names = [f"2026-12-09T{number:06}Z" for number in range(listed)]
+        record = _cluster_record(
+            {
+                "cluster": _section(_CLUSTER_STDOUT),
+                "backups": _backups_section(*({"name": name} for name in names)),
+            }
+        )
+
+        facts, _ = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        kept = [snapshot["name"] for snapshot in facts["pbm.cluster.snapshots"]]
+        assert kept == names[::-1][:PBM_SNAPSHOTS_CAP]
+        assert facts["pbm.cluster.backup_count"] == listed
+        assert facts["pbm.cluster.backups_truncated"] is truncated
+
+    @pytest.mark.parametrize(
+        ("backups", "snapshots"),
+        [
+            (
+                _section(
+                    "", stderr="Error: get status of backups: timeout", exit_code=1
+                ),
+                None,
+            ),
+            (_section('{"backups":{"snapshot":[{"na') | {"truncated": True}, None),
+            (_section('{"backups":{"snapshot":null}}'), []),
+        ],
+        ids=["failed", "cut", "none-yet"],
+    )
+    def test_an_unread_list_is_not_an_empty_one(
+        self, backups: dict, snapshots: list[dict] | None
+    ) -> None:
+        """Tell a cluster without backups from one whose backups were not read."""
+        record = _cluster_record(
+            {"cluster": _section(_CLUSTER_STDOUT), "backups": backups}
+        )
+
+        facts, _ = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.state"] == CLUSTER_READ
+        assert facts["pbm.cluster.snapshots"] == snapshots
 
     @pytest.mark.parametrize(
         ("resync_log", "expected"),

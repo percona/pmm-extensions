@@ -64,11 +64,13 @@ import re
 import secrets
 import shlex
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from tempfile import gettempdir
-from typing import Any
+from typing import Any, Final
 
 from fastapi import Request
 from pydantic import SecretStr
@@ -76,11 +78,19 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.celery.models import IntervalSchedule, Period
+from app.core.db.utils import (
+    advisory_lock_key,
+    AdvisoryLockHandle,
+    AdvisoryLockLostError,
+    AdvisoryLockTimeoutError,
+    pg_advisory_xact_lock,
+)
 from app.core.exceptions import (
     HTTPBadGatewayException,
     HTTPBadRequestException,
     HTTPGoneException,
     HTTPNotFoundException,
+    HTTPServiceUnavailableException,
 )
 from app.core.requests import as_json_object, RemoteAPI
 from app.core.utils.date_time import utc_now
@@ -109,6 +119,7 @@ __all__ = [
     "EXEC_ARTIFACT_TASK",
     "ROOT_INTERPRETER",
     "STDOUT_STREAM",
+    "SUBMIT_LOCK_NAMESPACE",
     "SWEEP_EVERY_MINUTES",
     "SWEEP_SLACK_S",
     "TIMEOUT_GUARD_VAR",
@@ -120,6 +131,13 @@ __all__ = [
     "sweep_schedule",
 ]
 
+#: The advisory-lock space of step submissions, keyed on the executor token.
+SUBMIT_LOCK_NAMESPACE: Final = 0x4F4D5355
+#: How long a submission waits for another one of the same token. Short enough to answer
+#: before pmm-managed gives up on its request, after 10 seconds.
+_SUBMIT_MAX_WAIT = timedelta(seconds=5)
+#: The detail of a submission refused because its lock could not be taken or was lost.
+_LOCK_UNAVAILABLE = "the step's submission could not be locked; retry it"
 #: The pre-seeded system task that downloads a script artifact and runs it.
 EXEC_ARTIFACT_TASK = "exec-artifact"
 #: ``exec-artifact``'s job template takes its sudo branch only for an interpreter
@@ -417,6 +435,8 @@ class ScriptScratch:
         target: str,
         executor_token: str,
         script: Callable[[], str],
+        *,
+        confirm: Callable[[], Awaitable[None]] | None = None,
     ) -> int:
         """Dispatch a script on ``target``, adopting a job already dispatched with it.
 
@@ -433,6 +453,8 @@ class ScriptScratch:
         :param target: The host the script runs on, as the executor names it.
         :param executor_token: The dispatch's executor token, naming the script.
         :param script: Render the script's full text, called only when no job exists.
+        :param confirm: Awaited just before the post, which an exception it raises
+            prevents, or ``None``.
         :return: The job's Tasks history id.
         :raises HTTPBadGatewayException: When the history lookup answers out of
             contract.
@@ -450,6 +472,8 @@ class ScriptScratch:
         if existing is not None:
             return existing
         digest = await self.write(executor_token, script())
+        if confirm is not None:
+            await confirm()
         return await self._post(tasks_api, request, target, executor_token, digest)
 
     async def _post(
@@ -549,7 +573,13 @@ class ExecArtifactRunner:
         Idempotent on ``executor_token``: a repeat returns the submission already on
         the receipt and dispatches nothing, and one whose earlier dispatch failed
         after the Tasks API had queued the job adopts that job
-        (:meth:`ScriptScratch.dispatch`). Expired scripts are swept first
+        (:meth:`ScriptScratch.dispatch`). Overlapping calls for one token take turns
+        under an advisory lock on PostgreSQL, so each reads what the one before it
+        recorded or queued, and only one dispatches. The lock is taken on a connection
+        outside the session's pool, so a waiting call holds none of the pool's when
+        its session has no open transaction, and it ends with that connection, so a
+        caller that dies leaves nothing to clear. A call checks that it still holds the
+        lock just before it dispatches. Expired scripts are swept first
         (:meth:`ScriptScratch.sweep`).
 
         :param executor_token: The token the record function stored on the receipt.
@@ -558,6 +588,9 @@ class ExecArtifactRunner:
         :return: The submission id, the Tasks history id as a string.
         :raises HTTPBadGatewayException: When the history lookup answers out of
             contract.
+        :raises HTTPServiceUnavailableException: When another call for the token still
+            submits after :data:`_SUBMIT_MAX_WAIT`, or when the lock cannot be taken or
+            was lost before the dispatch; this call dispatched nothing.
         :raises TargetUnavailableError: When the Tasks API refuses the dispatch
             because the executor has no such target connected.
         :raises HTTPException: Propagated from the Tasks API when it refuses the
@@ -567,6 +600,45 @@ class ExecArtifactRunner:
         :raises sqlalchemy.exc.NoResultFound: When no receipt carries the token.
         """
         await self._scratch.sweep()
+        async with AsyncExitStack() as stack:
+            try:
+                lock = await stack.enter_async_context(
+                    pg_advisory_xact_lock(
+                        self._session,
+                        SUBMIT_LOCK_NAMESPACE,
+                        advisory_lock_key(executor_token),
+                        max_wait=_SUBMIT_MAX_WAIT,
+                    )
+                )
+            except AdvisoryLockTimeoutError as exc:
+                raise HTTPServiceUnavailableException(
+                    detail="another request still submits this step"
+                ) from exc
+            # The driver's own errors reach here unwrapped when it cannot connect.
+            except Exception as exc:
+                logger.exception("The submission lock could not be taken")
+                raise HTTPServiceUnavailableException(detail=_LOCK_UNAVAILABLE) from exc
+            try:
+                return await self._submit_once(lock, executor_token, target, argv)
+            except AdvisoryLockLostError as exc:
+                raise HTTPServiceUnavailableException(detail=_LOCK_UNAVAILABLE) from exc
+
+    async def _submit_once(
+        self,
+        lock: AdvisoryLockHandle,
+        executor_token: str,
+        target: ExecutorTarget,
+        argv: list[str],
+    ) -> str:
+        """Submit a token's step unless its receipt or a queued job already has it.
+
+        :param lock: The token's submission lock, checked just before the dispatch.
+        :param executor_token: The token the record function stored on the receipt.
+        :param target: The executor-side target.
+        :param argv: The command line, or ``["bash", "-c", body]`` for a whole script.
+        :return: The submission id, the Tasks history id as a string.
+        :raises AdvisoryLockLostError: When the lock was lost before the dispatch.
+        """
         receipt = await self._receipt(executor_token)
         if receipt.submission_id is not None:
             return receipt.submission_id
@@ -576,6 +648,7 @@ class ExecArtifactRunner:
             target.identifier,
             executor_token,
             lambda: render_script(argv, timeout_s=self._timeout_s, secret=self._secret),
+            confirm=lock.verify,
         )
         submission_id = str(task_history_id)
         receipt.submission_id = submission_id
@@ -707,7 +780,7 @@ class ExecArtifactRunner:
         return f"{self._scratch.artifact_type}/{EXEC_ARTIFACT_TASK}"
 
     async def _receipt(self, executor_token: str) -> OmDispatchReceipt:
-        """Return the dispatch receipt the record function stored for a token.
+        """Return the dispatch receipt as stored now, over one the session has loaded.
 
         :param executor_token: The token the receipt is keyed on.
         :return: The receipt row.
@@ -715,8 +788,8 @@ class ExecArtifactRunner:
         """
         return (
             await self._session.exec(
-                select(OmDispatchReceipt).where(
-                    OmDispatchReceipt.executor_token == executor_token
-                )
+                select(OmDispatchReceipt)
+                .where(OmDispatchReceipt.executor_token == executor_token)
+                .execution_options(populate_existing=True)
             )
         ).one()

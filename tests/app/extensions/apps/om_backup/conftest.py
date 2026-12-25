@@ -16,6 +16,7 @@
 """Share the valid request bodies the om_backup test modules build."""
 
 import json
+from collections.abc import Mapping
 from typing import Any, get_args
 from uuid import uuid4
 
@@ -70,6 +71,22 @@ CHECK_TOKEN = "fedcba9876543210" * 2
 FS_CHECK_STEPS: tuple[BackupStepKind, ...] = get_args(
     PbmFsCheckStepWrite.model_fields["step_kind"].annotation
 )
+#: The backup every body of a step on one backup names, and its first and last time.
+BACKUP_NAME = "2026-12-09T13:47:28Z"
+START_TS = 1796824048
+LAST_WRITE_TS = 1796824052
+#: The parameters each backup step takes beyond the member's OS.
+BACKUP_PARAMS: Mapping[BackupStepKind, Mapping[str, str | int]] = {
+    BackupStepKind.PBM_STATUS: {},
+    BackupStepKind.PBM_BACKUP_START: {},
+    BackupStepKind.PBM_DESCRIBE_BACKUP: {"name": BACKUP_NAME},
+    BackupStepKind.PBM_DELETE_BACKUP: {"name": BACKUP_NAME},
+    BackupStepKind.BACKUP_MANIFEST: {
+        "name": BACKUP_NAME,
+        "start_ts": START_TS,
+        "last_write_ts": LAST_WRITE_TS,
+    },
+}
 #: The line the agents step's query wrote on a three-member replica set with no PBM
 #: storage configuration, read from a secondary; recorded with PBM 2.17.0.
 AGENTS_UNCONFIGURED = (
@@ -183,3 +200,20 @@ def fs_check_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]
     )
     del body["secret"]
     return body | overrides
+
+
+def backup_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]:
+    """Build a valid body of one backup step, with fields overridden.
+
+    :param step_kind: The step, one of :data:`BACKUP_PARAMS`.
+    :param overrides: Fields to replace.
+    :return: The JSON-shaped body.
+    """
+    return plain_body(step_kind, params={"os": "rocky", **BACKUP_PARAMS[step_kind]}) | {
+        "kind": (
+            PbmOperationKind.BACKUP_DELETE.value
+            if step_kind is BackupStepKind.PBM_DELETE_BACKUP
+            else PbmOperationKind.BACKUP_RUN.value
+        ),
+        **overrides,
+    }

@@ -164,8 +164,10 @@ class TasksSettings(BaseYamlAppSettings):
         TaskHistory row may wait for Nomad to place its work (no allocation yet,
         evaluation still pending or blocked, e.g. the executor host is at
         capacity) or behind an allocation that has never produced TaskStates
-        before sync escalates it to LOST. Measured from ``started_at``. Must be
-        positive. Defaults to ``3600``.
+        before sync escalates it to LOST, measured from ``started_at``. Also the
+        maximum seconds a started run may wait for a host that stopped answering
+        Nomad, measured from the moment Nomad noticed; that wait never exceeds 6
+        days, however high the setting. Must be positive. Defaults to ``3600``.
     :param LOG_RETENTION_DAYS: The age in days beyond which finished task-execution
         logs (``taskhistory_log`` rows) are purged. Runtime-overridable; must be a
         positive integer no greater than 365. Defaults to 90.

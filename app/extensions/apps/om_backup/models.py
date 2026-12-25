@@ -40,8 +40,10 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    JsonValue,
     model_validator,
     NonNegativeInt,
+    PositiveInt,
     SecretStr,
     StringConstraints,
 )
@@ -53,7 +55,12 @@ from app.core.db.models import BaseUUIDSQLModel
 from app.core.utils.fields import NonEmptyStr
 from app.extensions.apps.shared.om.executor_adapter import ExecutorHostName
 from app.extensions.apps.shared.om.host_step import HostStepStatus
-from app.extensions.apps.shared.om.pbm import is_supported_release, pbm_version
+from app.extensions.apps.shared.om.pbm import (
+    is_supported_release,
+    pbm_version,
+    PbmBackupErrorCode,
+    PbmBackupStatus,
+)
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
 from app.extensions.apps.shared.om.secret_route import StepPassword
 from app.extensions.apps.shared.om.step_contract import AgentElevation
@@ -67,21 +74,41 @@ __all__ = [
     "PBM_MASK",
     "STEPS_BY_KIND",
     "BackupHostStep",
+    "BackupManifestParams",
+    "BackupManifestResult",
+    "BackupManifestStepWrite",
     "BackupStepKind",
+    "BackupStepResult",
     "ConfigDocument",
     "ConnectionFileForm",
     "HostStepBase",
     "HostStepObservation",
     "HostStepReason",
     "HostStepWrite",
+    "LiveManifestDocument",
+    "LiveNamespaceDocument",
+    "ManifestIndex",
+    "ManifestIndexField",
+    "ManifestNamespace",
+    "ManifestOptions",
+    "ManifestTimeseries",
+    "ManifestWarning",
+    "NamespacesSource",
     "PbmAgentDocument",
     "PbmAgentHeartbeat",
     "PbmAgentsDocument",
     "PbmAgentsResult",
     "PbmAgentsStepWrite",
+    "PbmBackupParams",
+    "PbmBackupStartResult",
+    "PbmBackupStartStepWrite",
     "PbmCheckDocument",
     "PbmConfigApplyParams",
     "PbmConfigApplyStepWrite",
+    "PbmDeleteBackupResult",
+    "PbmDeleteBackupStepWrite",
+    "PbmDescribeBackupResult",
+    "PbmDescribeBackupStepWrite",
     "PbmFsCheckParams",
     "PbmFsCheckResult",
     "PbmFsCheckStepWrite",
@@ -89,6 +116,12 @@ __all__ = [
     "PbmInstallResult",
     "PbmInstallStepWrite",
     "PbmOperationKind",
+    "PbmReplsetBackup",
+    "PbmRunningOperation",
+    "PbmSnapshot",
+    "PbmStatusAgent",
+    "PbmStatusResult",
+    "PbmStatusStepWrite",
     "PbmStepParams",
     "PbmUninstallStepWrite",
 ]
@@ -101,8 +134,10 @@ OM_SCHEMA = "om_schema"
 #: The oldest PBM release the install accepts: the agents step reads
 #: ``admin.pbmAgents`` in the shape recorded from it, and no older release has one.
 MIN_INSTALL_RELEASE = (2, 17, 0)
-#: The longest text an agents step may report for one field of an agent.
-_MAX_AGENT_TEXT = 512
+#: The longest text a step may report for one field PBM names.
+_MAX_PBM_TEXT = 512
+#: The latest time a BSON timestamp's seconds hold.
+MAX_TIMESTAMP = 2**32 - 1
 #: What ``pbm config`` prints in place of each stored key. A document holding it as a
 #: value would store it as the key.
 PBM_MASK = "***"
@@ -123,6 +158,8 @@ class PbmOperationKind(StrEnum):
     INSTALL = "pbm.install"
     UNINSTALL = "pbm.uninstall"
     CONFIGURE = "pbm.configure"
+    BACKUP_RUN = "backup.run"
+    BACKUP_DELETE = "backup.delete"
 
 
 class BackupStepKind(StrEnum):
@@ -144,6 +181,15 @@ class BackupStepKind(StrEnum):
         member's directory.
     :cvar PBM_FS_CHECK_CLEANUP: As pbm-agent's user, create and remove a file in the
         directory of each member named, then remove what the check created.
+    :cvar PBM_STATUS: Read ``pbm status`` and whether PBM's newest storage resync
+        initialized the storage.
+    :cvar PBM_BACKUP_START: Start a logical backup without waiting for its end. The one
+        step a repeat under another dispatch key does not converge: it starts another
+        backup.
+    :cvar PBM_DESCRIBE_BACKUP: Read where one backup stands.
+    :cvar PBM_DELETE_BACKUP: Delete one backup and its files.
+    :cvar BACKUP_MANIFEST: Read a finished backup's namespaces and the indexes and
+        options the member has for them.
     """
 
     PBM_INSTALL_MEMBER = "pbm_install_member"
@@ -153,6 +199,11 @@ class BackupStepKind(StrEnum):
     PBM_FS_CHECK_WRITE = "pbm_fs_check_write"
     PBM_FS_CHECK_READ = "pbm_fs_check_read"
     PBM_FS_CHECK_CLEANUP = "pbm_fs_check_cleanup"
+    PBM_STATUS = "pbm_status"
+    PBM_BACKUP_START = "pbm_backup_start"
+    PBM_DESCRIBE_BACKUP = "pbm_describe_backup"
+    PBM_DELETE_BACKUP = "pbm_delete_backup"
+    BACKUP_MANIFEST = "backup_manifest"
 
 
 #: The steps each operation kind may dispatch; any other pairing is refused.
@@ -169,6 +220,18 @@ STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
             BackupStepKind.PBM_FS_CHECK_CLEANUP,
             BackupStepKind.PBM_CONFIG_APPLY,
         }
+    ),
+    PbmOperationKind.BACKUP_RUN: frozenset(
+        {
+            BackupStepKind.PBM_AGENTS,
+            BackupStepKind.PBM_STATUS,
+            BackupStepKind.PBM_BACKUP_START,
+            BackupStepKind.PBM_DESCRIBE_BACKUP,
+            BackupStepKind.BACKUP_MANIFEST,
+        }
+    ),
+    PbmOperationKind.BACKUP_DELETE: frozenset(
+        {BackupStepKind.PBM_DELETE_BACKUP, BackupStepKind.PBM_STATUS}
     ),
 }
 
@@ -394,6 +457,39 @@ class PbmFsCheckParams(PbmStepParams):
     ] = []
 
 
+#: A PBM backup's name: its start time in UTC, such as ``2026-12-09T13:47:28Z``.
+_BackupName = Annotated[
+    str,
+    StringConstraints(
+        pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    ),
+]
+#: A time as the seconds of a BSON timestamp.
+_BackupTimestamp = Annotated[PositiveInt, Field(le=MAX_TIMESTAMP)]
+
+
+class PbmBackupParams(PbmStepParams):
+    """Carry what a step on one backup needs beyond the member's OS.
+
+    :param name: The backup's name, such as ``2026-12-09T13:47:28Z``.
+    """
+
+    name: _BackupName
+
+
+class BackupManifestParams(PbmBackupParams):
+    """Carry what a manifest step needs beyond the backup's name.
+
+    :param start_ts: When the backup started, as a Unix timestamp. A namespace created
+        since then may be missing from the backup.
+    :param last_write_ts: The last write the backup holds, as a Unix timestamp. Drops
+        and renames are counted from ``start_ts`` to it.
+    """
+
+    start_ts: _BackupTimestamp
+    last_write_ts: _BackupTimestamp
+
+
 class HostStepBase(BaseModel):
     """Carry what every PBM host step dispatch shares.
 
@@ -530,13 +626,86 @@ class PbmFsCheckStepWrite(HostStepBase):
         return self
 
 
+class PbmStatusStepWrite(HostStepBase):
+    """Request one ``pbm_status`` step; it carries no secret.
+
+    :param step_kind: ``pbm_status``.
+    :param params: The member's OS.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.PBM_STATUS]
+    params: PbmStepParams
+    secret: None = None
+
+
+class PbmBackupStartStepWrite(HostStepBase):
+    """Request one ``pbm_backup_start`` step; it carries no secret.
+
+    A repeat under the same ``idempotency_key`` returns the first submission. One under
+    another key starts another backup.
+
+    :param step_kind: ``pbm_backup_start``.
+    :param params: The member's OS.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.PBM_BACKUP_START]
+    params: PbmStepParams
+    secret: None = None
+
+
+class PbmDescribeBackupStepWrite(HostStepBase):
+    """Request one ``pbm_describe_backup`` step; it carries no secret.
+
+    :param step_kind: ``pbm_describe_backup``.
+    :param params: The member's OS and the backup's name.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.PBM_DESCRIBE_BACKUP]
+    params: PbmBackupParams
+    secret: None = None
+
+
+class PbmDeleteBackupStepWrite(HostStepBase):
+    """Request one ``pbm_delete_backup`` step; it carries no secret.
+
+    :param step_kind: ``pbm_delete_backup``.
+    :param params: The member's OS and the backup's name.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.PBM_DELETE_BACKUP]
+    params: PbmBackupParams
+    secret: None = None
+
+
+class BackupManifestStepWrite(HostStepBase):
+    """Request one ``backup_manifest`` step; it carries no secret.
+
+    :param step_kind: ``backup_manifest``.
+    :param params: The member's OS, the backup's name and its first and last time.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.BACKUP_MANIFEST]
+    params: BackupManifestParams
+    secret: None = None
+
+
 #: One PBM host step request, told apart by ``step_kind``.
 HostStepWrite = Annotated[
     PbmInstallStepWrite
     | PbmUninstallStepWrite
     | PbmAgentsStepWrite
     | PbmConfigApplyStepWrite
-    | PbmFsCheckStepWrite,
+    | PbmFsCheckStepWrite
+    | PbmStatusStepWrite
+    | PbmBackupStartStepWrite
+    | PbmDescribeBackupStepWrite
+    | PbmDeleteBackupStepWrite
+    | BackupManifestStepWrite,
     Field(discriminator="step_kind"),
 ]
 
@@ -571,6 +740,8 @@ class PbmAgentsResult(BaseModel):
     :param agents: Every agent PBM lists, in the order read.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     configured: bool
     agents: list[PbmAgentHeartbeat]
 
@@ -591,8 +762,8 @@ def _timestamp_seconds(value: Any) -> Any:
 
 #: A BSON timestamp's seconds, read from its canonical Extended JSON form.
 _TimestampSeconds = Annotated[NonNegativeInt, BeforeValidator(_timestamp_seconds)]
-#: One text field of an agent, bounded.
-_AgentText = Annotated[str, StringConstraints(min_length=1, max_length=_MAX_AGENT_TEXT)]
+#: One text field PBM names, bounded.
+_PbmText = Annotated[str, StringConstraints(min_length=1, max_length=_MAX_PBM_TEXT)]
 
 
 class PbmCheckDocument(BaseModel):
@@ -620,9 +791,9 @@ class PbmAgentDocument(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    n: _AgentText
-    rs: _AgentText
-    v: _AgentText
+    n: _PbmText
+    rs: _PbmText
+    v: _PbmText
     hb: _TimestampSeconds
     pbms: PbmCheckDocument
     nodes: PbmCheckDocument
@@ -651,6 +822,8 @@ class PbmInstallResult(BaseModel):
     :param path: The file on the member host.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     form: ConnectionFileForm
     path: str
 
@@ -664,12 +837,429 @@ class PbmFsCheckResult(BaseModel):
     members: list[int]
 
 
+#: PBM's own word for a backup's status, such as ``dumpDone``; ``unknown`` in place of a
+#: word that is not letters alone.
+_PbmStatusWord = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,20}$")]
+#: A namespace as ``<database>.<collection>``, at most the 63 bytes of a database's name
+#: and the 255 of a namespace, with room to spare.
+_Namespace = Annotated[str, StringConstraints(min_length=1, max_length=_MAX_PBM_TEXT)]
+
+
+class PbmStatusAgent(BaseModel):
+    """Report one member's pbm-agent as ``pbm status`` lists it, without its error text.
+
+    :param node: The member, ``host:port``.
+    :param version: The agent's PBM release as PBM spells it, such as ``v2.17.0``, or
+        ``None`` when the member has no agent.
+    :param role: The member's role as PBM abbreviates it, such as ``P``, ``S`` or ``A``,
+        or ``None``. PBM runs no agent beside an arbiter, ``A``, so its ``ok`` is
+        ``false``.
+    :param ok: PBM's own check of the agent.
+    :param storage_error: Whether PBM's check of the agent failed on the storage.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    node: _PbmText
+    version: _PbmText | None
+    role: _PbmText | None
+    ok: bool
+    storage_error: bool
+
+
+class PbmRunningOperation(BaseModel):
+    """Report the operation PBM is running.
+
+    PBM names a backup whose agent died here until another operation runs; its snapshot
+    then has the error code ``stalled``.
+
+    :param type: The operation, such as ``backup``, ``restore`` or ``resync``, or
+        ``None`` when PBM names none.
+    :param name: The backup it takes or restores, or ``None`` when it names none.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: _PbmText | None
+    name: _PbmText | None
+
+
+class PbmSnapshot(BaseModel):
+    """Report one backup as ``pbm status`` lists it.
+
+    :param name: The backup's name.
+    :param type: ``logical``, ``physical``, ``incremental`` or ``external``, or
+        ``None``.
+    :param status: Where the backup stands.
+    :param pbm_status: PBM's own word for that, or ``unknown``.
+    :param size: The backup's size in bytes, or ``None`` while PBM gives none.
+    :param restore_to: The time the backup restores to, as a Unix timestamp, or
+        ``None``.
+    :param pbm_version: The PBM release that took the backup, or ``None``.
+    :param selective: Whether the backup holds only some namespaces, or ``None`` when
+        that could not be read.
+    :param error_code: Why ``status`` is ``error``, or ``None`` for any other status. Only
+        a ``failed`` backup failed: an ``incompatible`` one is done, and
+        ``pbm_describe_backup`` reads a ``stalled`` one as still running. PBM before
+        2.16.0 also lists a finished backup as ``failed`` when it recorded no size for it
+        and cannot read its files, and ``pbm_describe_backup`` reads that one as done.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: _PbmText
+    type: _PbmText | None
+    status: PbmBackupStatus
+    pbm_status: _PbmStatusWord
+    size: NonNegativeInt | None
+    restore_to: NonNegativeInt | None
+    pbm_version: _PbmText | None
+    selective: bool | None
+    error_code: PbmBackupErrorCode | None
+
+
+class PbmStatusResult(BaseModel):
+    """Report what a ``pbm_status`` step read.
+
+    :param kind: ``pbm_status``.
+    :param configured: Whether PBM names a storage.
+    :param storage_not_initialized: Whether PBM's newest storage resync failed to
+        initialize the storage, or ``None`` when its log was not read.
+    :param agents: Every member's agent.
+    :param running: The operation PBM is running, or ``None``.
+    :param snapshots: Every backup PBM lists, running, failed and canceled ones
+        included. The list is never shortened.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.PBM_STATUS]
+    configured: bool
+    storage_not_initialized: bool | None
+    agents: list[PbmStatusAgent]
+    running: PbmRunningOperation | None
+    snapshots: list[PbmSnapshot]
+
+
+class PbmBackupStartResult(BaseModel):
+    """Report the backup a ``pbm_backup_start`` step started.
+
+    A step that failed as ``start_unconfirmed`` carries it too when ``pbm`` named the
+    backup before it failed: that backup may run.
+
+    :param kind: ``pbm_backup_start``.
+    :param name: The backup's name.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.PBM_BACKUP_START]
+    name: _BackupName
+
+
+class PbmReplsetBackup(BaseModel):
+    """Report one replica set's part of a backup.
+
+    :param name: The replica set.
+    :param status: Where its part stands.
+    :param node: The member PBM reads the backup from, ``host:port``, or ``None`` before
+        PBM picked one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: _PbmText
+    status: PbmBackupStatus
+    node: _PbmText | None
+
+
+class PbmDescribeBackupResult(BaseModel):
+    """Report where one backup stands, without PBM's error text.
+
+    :param kind: ``pbm_describe_backup``.
+    :param name: The backup's name.
+    :param status: Where the backup stands.
+    :param pbm_status: PBM's own word for that, or ``unknown``.
+    :param size: The backup's size in bytes; ``0`` until it is done.
+    :param size_uncompressed: Its size before compression in bytes; ``0`` when PBM
+        recorded none.
+    :param start: When it started, as a Unix timestamp, or ``None``.
+    :param finish: When it ended, as a Unix timestamp, or ``None`` while it runs.
+    :param last_write: The last write it holds, as a Unix timestamp, or ``None`` until
+        PBM knows it.
+    :param mongodb_version: The MongoDB release it was taken from, or ``None``.
+    :param fcv: The feature compatibility version it was taken at, or ``None``.
+    :param pbm_version: The PBM release that took it, or ``None``.
+    :param replsets: Each replica set's part.
+    :param has_error: Whether PBM recorded an error.
+    :param selective: Whether the backup holds only some namespaces, or ``None`` when
+        that could not be read.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.PBM_DESCRIBE_BACKUP]
+    name: _BackupName
+    status: PbmBackupStatus
+    pbm_status: _PbmStatusWord
+    size: NonNegativeInt
+    size_uncompressed: NonNegativeInt
+    start: NonNegativeInt | None
+    finish: NonNegativeInt | None
+    last_write: NonNegativeInt | None
+    mongodb_version: _PbmText | None
+    fcv: _PbmText | None
+    pbm_version: _PbmText | None
+    replsets: list[PbmReplsetBackup]
+    has_error: bool
+    selective: bool | None
+
+
+class PbmDeleteBackupResult(BaseModel):
+    """Report what PBM showed once a ``pbm_delete_backup`` step's command ended.
+
+    :param kind: ``pbm_delete_backup``.
+    :param absent: Whether PBM no longer lists the backup, or never knew it. ``False``
+        too when ``pbm`` failed after it may have asked for the delete. The list it prints
+        leaves out failed and canceled backups, and PBM may end the command before the
+        delete, so only a later ``pbm_status`` proves the backup gone.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.PBM_DELETE_BACKUP]
+    absent: bool
+
+
+class NamespacesSource(StrEnum):
+    """Name where a manifest's list of namespaces comes from.
+
+    :cvar ARCHIVE: The backup's own files, read by PBM.
+    :cvar LIVE: The member's databases, when PBM could not read the backup's files.
+    """
+
+    ARCHIVE = "archive"
+    LIVE = "live"
+
+
+class ManifestWarning(StrEnum):
+    """Name what a reader of a manifest should know about it.
+
+    :cvar DDL_DURING_BACKUP: A collection or database was dropped or renamed while the
+        backup ran.
+    :cvar DDL_UNKNOWN: The member's oplog no longer reaches back to the backup's start,
+        or could not be read in time, so neither drops and renames nor missing namespaces are known.
+    :cvar NAMESPACES_FROM_LIVE_READ: PBM could not read the backup's files, so the
+        namespaces are the member's own and no missing one is known.
+    :cvar MANIFEST_TRUNCATED: The manifest was too large, so it holds names and types
+        without options and indexes.
+    :cvar NAMESPACES_TRUNCATED: The member has too many namespaces to list even their
+        names, so the ones left out are only counted: a live list lacks them, a backup's
+        list lacks their types and indexes, and they are not looked for among the missing
+        ones.
+    """
+
+    DDL_DURING_BACKUP = "ddl_during_backup"
+    DDL_UNKNOWN = "ddl_unknown"
+    NAMESPACES_FROM_LIVE_READ = "namespaces_from_live_read"
+    MANIFEST_TRUNCATED = "manifest_truncated"
+    NAMESPACES_TRUNCATED = "namespaces_truncated"
+
+
+class ManifestIndexField(BaseModel):
+    """Name one field of an index's key.
+
+    :param field: The field's path.
+    :param order: ``1``, ``-1`` or the index type, such as ``hashed`` or ``2dsphere``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    field: str
+    order: JsonValue
+
+
+class ManifestIndex(BaseModel):
+    """Describe one index as the member has it.
+
+    :param name: The index's name.
+    :param key: The key's fields, in the key's order.
+    :param unique: Whether it is unique.
+    :param sparse: Whether it is sparse.
+    :param hidden: Whether the query planner ignores it.
+    :param partial: Whether it is a partial index, whose filter is not carried.
+    :param partial_filter_fields: The fields a partial index's filter names, sorted.
+    :param expire_after_seconds: The TTL of a TTL index, or ``None``.
+    :param collation: The index's collation, or ``None`` for the simple one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    key: list[ManifestIndexField]
+    unique: bool
+    sparse: bool
+    hidden: bool
+    partial: bool
+    partial_filter_fields: list[str]
+    expire_after_seconds: int | None
+    collation: dict[str, JsonValue] | None
+
+
+class ManifestTimeseries(BaseModel):
+    """Describe a time series collection's buckets.
+
+    :param time_field: The field holding each measurement's time.
+    :param meta_field: The field holding its metadata, or ``None``.
+    :param granularity: ``seconds``, ``minutes`` or ``hours``, or ``None``.
+    :param bucket_max_span_seconds: The most seconds one bucket spans, or ``None``.
+    :param bucket_rounding_seconds: What a bucket's start is rounded down to, in seconds,
+        or ``None``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    time_field: str
+    meta_field: str | None
+    granularity: str | None
+    bucket_max_span_seconds: int | None
+    bucket_rounding_seconds: int | None
+
+
+class ManifestOptions(BaseModel):
+    """Describe the options a collection or view was created with.
+
+    :param timeseries: A time series collection's buckets, or ``None``.
+    :param expire_after_seconds: After how many seconds its documents expire, or
+        ``None``.
+    :param capped: Whether it is capped.
+    :param clustered: Whether it is clustered.
+    :param has_validator: Whether it validates documents; the rules are not carried.
+    :param has_collation: Whether it has a collation of its own.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    timeseries: ManifestTimeseries | None
+    expire_after_seconds: int | None
+    capped: bool
+    clustered: bool
+    has_validator: bool
+    has_collation: bool
+
+
+class ManifestNamespace(BaseModel):
+    """Describe one namespace of a backup.
+
+    :param ns: The namespace, ``<database>.<collection>``.
+    :param type: ``collection``, ``view`` or ``timeseries``, or ``None`` when the member
+        no longer has the namespace.
+    :param options: The options the member's collection was created with; ``None`` when
+        the member no longer has the namespace or the manifest is truncated.
+    :param indexes: The member's indexes on it; empty when the manifest is truncated.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ns: _Namespace
+    type: _PbmText | None
+    options: ManifestOptions | None
+    indexes: list[ManifestIndex]
+
+
+class BackupManifestResult(BaseModel):
+    """Report a finished backup's namespaces, with their indexes and options.
+
+    Neither system collections nor the ``local`` and ``config`` databases nor PBM's own
+    collections are listed, apart from each database's ``system.js``.
+
+    :param kind: ``backup_manifest``.
+    :param namespaces_source: Where the list of namespaces comes from.
+    :param namespaces: The namespaces, sorted by name.
+    :param namespace_count: How many namespaces there are, listed or not.
+    :param index_count: How many indexes the member has on them, listed or not.
+    :param missing_namespaces: The namespaces the member has, that existed when the
+        backup started and that the backup's files lack, sorted.
+    :param ddl_count: How many drops and renames ran while the backup did, or ``None``
+        when the oplog no longer reaches back to its start or was not read in time.
+    :param warnings: What a reader should know about the manifest.
+    :param truncated: Whether options and indexes were left out.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.BACKUP_MANIFEST]
+    namespaces_source: NamespacesSource
+    namespaces: list[ManifestNamespace]
+    namespace_count: NonNegativeInt
+    index_count: NonNegativeInt
+    missing_namespaces: list[_Namespace]
+    ddl_count: NonNegativeInt | None
+    warnings: list[ManifestWarning]
+    truncated: bool
+
+
+class LiveNamespaceDocument(BaseModel):
+    """Read one of the member's namespaces as the manifest step's query writes it.
+
+    :param ns: The namespace.
+    :param type: Its type, as ``listCollections`` names it.
+    :param options: Its options, or ``None`` in a truncated document.
+    :param indexes: Its indexes; empty in a truncated document.
+    :param index_count: How many indexes it has, in a truncated document too.
+    :param created: Whether it was created, or renamed to its name, since the backup
+        started.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ns: _Namespace
+    type: _PbmText
+    options: ManifestOptions | None
+    indexes: list[ManifestIndex]
+    index_count: NonNegativeInt
+    created: bool
+
+
+class LiveManifestDocument(BaseModel):
+    """Read the one line the manifest step's query writes.
+
+    :param namespaces: The member's namespaces, or as many of them as fit.
+    :param namespace_count: How many namespaces the member has.
+    :param index_count: How many indexes the member has on them.
+    :param ddl_count: The drops and renames between the backup's start and last write.
+    :param oplog_complete: Whether the oplog reaches back to the backup's start and was
+        read whole, without which ``created`` and ``ddl_count`` say nothing.
+    :param truncated: Whether options and indexes were left out.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    namespaces: list[LiveNamespaceDocument]
+    namespace_count: NonNegativeInt
+    index_count: NonNegativeInt
+    ddl_count: NonNegativeInt
+    oplog_complete: bool
+    truncated: bool
+
+
+#: What a backup step that finished reports, told apart by ``kind``.
+BackupStepResult = Annotated[
+    PbmStatusResult
+    | PbmBackupStartResult
+    | PbmDescribeBackupResult
+    | PbmDeleteBackupResult
+    | BackupManifestResult,
+    Field(discriminator="kind"),
+]
+
+
 class HostStepReason(StrEnum):
     """Name why a host step ended without its effect.
 
     PMM maps each value to its own text, so no text from the member reaches it. Every
-    value but ``no_outcome`` and ``invalid_result`` is also the report the step's
-    script ended with.
+    value but ``no_outcome``, ``invalid_result`` and those read from what PBM printed is
+    also the report the step's script ended with.
 
     :cvar AGENT_NOT_RUNNING: pbm-agent is not running as its unit sets: the unit is
         not active, its main process is not ``/usr/bin/pbm-agent`` or could not be
@@ -696,6 +1286,19 @@ class HostStepReason(StrEnum):
         storage directory does not answer.
     :cvar STORAGE_CHECK_FAILED: The check did not run as pbm-agent's user, or the
         unit's main process changed during the step.
+    :cvar NOT_CONFIGURED: PBM has no storage configuration.
+    :cvar PBM_UNREAD: ``pbm`` gave no answer that could be read; a later try may.
+    :cvar BACKUP_REFUSED: PBM did not start the backup, or its start failed at once.
+    :cvar START_UNCONFIRMED: PBM may have started a backup and did not confirm it; the
+        result names the backup when PBM did.
+    :cvar BACKUP_MISSING: PBM does not know the backup.
+    :cvar BACKUP_RUNNING: PBM did not delete the backup, as it still runs.
+    :cvar PITR_BASE: PBM did not delete the backup, the last base of its point-in-time
+        recovery.
+    :cvar DELETE_REFUSED: ``pbm`` failed for any other reason before it asked for the
+        delete.
+    :cvar MANIFEST_UNREADABLE: ``mongosh`` did not read the member's namespaces and
+        indexes.
     :cvar NO_OUTCOME: The script stopped before it reported an outcome.
     :cvar INVALID_RESULT: The script's result did not validate.
     """
@@ -723,6 +1326,15 @@ class HostStepReason(StrEnum):
     STORAGE_OWNER_MISMATCH = "storage_owner_mismatch"
     STORAGE_CHECK_TIMED_OUT = "storage_check_timed_out"
     STORAGE_CHECK_FAILED = "storage_check_failed"
+    NOT_CONFIGURED = "not_configured"
+    PBM_UNREAD = "pbm_unread"
+    BACKUP_REFUSED = "backup_refused"
+    START_UNCONFIRMED = "start_unconfirmed"
+    BACKUP_MISSING = "backup_missing"
+    BACKUP_RUNNING = "backup_running"
+    PITR_BASE = "pitr_base"
+    DELETE_REFUSED = "delete_refused"
+    MANIFEST_UNREADABLE = "manifest_unreadable"
     NO_OUTCOME = "no_outcome"
     INVALID_RESULT = "invalid_result"
 
@@ -738,15 +1350,27 @@ class HostStepObservation(BaseModel):
     :param task_history_id: The Tasks history id backing the step, or ``None``.
     :param result: For a finished ``pbm_agents`` step, the agents it read; for a
         finished ``pbm_install_member`` step, where it stored the connection string;
+        for a finished backup step, what it read or did, named by ``kind``, and for a
+        start that failed as ``start_unconfirmed`` the backup ``pbm`` named, if any;
         for a clean-up that ended with ``storage_owner_mismatch``, the members it
         names; otherwise ``None``.
+    :param command_started_at: For a ``pbm_backup_start`` step that ended, the member's
+        clock just before it ran ``pbm backup``, as a Unix timestamp. PBM names a backup
+        by the same clock. ``None`` when the step's log does not hold it, which does not
+        prove that the command never ran.
+    :param command_ended_at: The member's clock just after that command ended, or
+        ``None``, also when the step was stopped while the command ran.
     """
 
     status: HostStepStatus
     detail: str | None
     reason: HostStepReason | None = None
     task_history_id: int | None
-    result: PbmAgentsResult | PbmInstallResult | PbmFsCheckResult | None = None
+    result: (
+        PbmAgentsResult | PbmInstallResult | PbmFsCheckResult | BackupStepResult | None
+    ) = None
+    command_started_at: NonNegativeInt | None = None
+    command_ended_at: NonNegativeInt | None = None
 
 
 class BackupHostStep(BaseUUIDSQLModel, table=True):

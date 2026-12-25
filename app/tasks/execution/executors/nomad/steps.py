@@ -106,6 +106,15 @@ NOMAD_STEP_ANONYMIZE: dict[NomadStep, bool] = {
 #: executor that reads it back, so the two cannot drift apart.
 LAUNCH_CHECK_EXIT_CODE = 78
 
+#: Exit code the steps that may act on the host first abort with when another allocation of
+#: the same dispatched job had started on the host, mapped to ``LOST``: this one ran
+#: nothing and the outcome of the other is not known from it.
+ALREADY_STARTED_EXIT_CODE = 76
+
+#: Exit code the same steps abort with when the host cannot record that the run
+#: started. It is an ordinary failure with a reason of its own, as nothing ran.
+CLAIM_FAILED_EXIT_CODE = 77
+
 #: Hold duration a job dispatched without the meta key falls back to, in
 #: seconds. Spans three 30 s sync cadences so a beat delayed by worker backlog
 #: still lands inside the hold.

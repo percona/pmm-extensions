@@ -17,10 +17,13 @@
 
 import functools
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TypedDict
 
@@ -34,6 +37,7 @@ from app.tasks.db.seed import (
     _CHECK_STALENESS_TASK,
     _launch_check_shell,
     _LOG_CAPTURE_HOLD_TASK,
+    CLAIM_RUN_SHELL,
     EFFECTIVE_INTERPRETER_PATH,
     LOG_CAPTURE_HOLD_SHELL,
     NOMAD_EXEC_ARTIFACT,
@@ -45,11 +49,14 @@ from app.tasks.db.seed import (
     SYSTEM_TASKS,
 )
 from app.tasks.execution.executors.nomad.constants import (
+    ALLOCATION_LOST_AFTER,
     CHECK_NOMAD_CERT_EXPIRY_TASK_NAME,
     SYNC_FINISHING_TASKS_TASK_NAME,
 )
 from app.tasks.execution.executors.nomad.models import NomadExecutor
 from app.tasks.execution.executors.nomad.steps import (
+    ALREADY_STARTED_EXIT_CODE,
+    CLAIM_FAILED_EXIT_CODE,
     LAUNCH_CHECK_EXIT_CODE,
     NomadStep,
 )
@@ -83,6 +90,7 @@ NOMAD_TEMPLATES_WITH_LAUNCH_CHECK = [
 # The subset whose ``run-script`` launches from the effective interpreter, which
 # is what makes stripping a redundant ``sudo`` prefix observable.
 ARTIFACT_TEMPLATES_WITH_STRIP = [NOMAD_EXEC_ARTIFACT, NOMAD_EXEC_PYTHON_ARTIFACT]
+SEVEN_DAYS_IN_NS = 604_800 * 10**9
 STALE_EXIT_CODE = 75
 COMMAND_NOT_FOUND_EXIT_CODE = 127
 # Generous next to the sub-second release measured against live Nomad, but far
@@ -270,12 +278,24 @@ class TestStalenessTemplateShape:
 
     @pytest.mark.parametrize("template", PYTHON_TEMPLATES_WITH_PREPARE_ENV)
     def test_prepare_env_is_guarded_by_preamble(self, template) -> None:
-        """Assert ``prepare-env`` prepends the staleness preamble to its command."""
+        """Assert ``prepare-env`` claims the run and checks its age first."""
         prepare_env = next(
             t for t in template["TaskGroups"][0]["Tasks"] if t["Name"] == "prepare-env"
         )
         script = prepare_env["Config"]["args"][1]
-        assert script.startswith(STALENESS_PREAMBLE_SHELL)
+        assert script.startswith(f"{CLAIM_RUN_SHELL}; {STALENESS_PREAMBLE_SHELL}; ")
+
+    @pytest.mark.parametrize("template", NOMAD_TEMPLATES_WITH_STALENESS)
+    def test_first_step_claims_the_run_before_the_staleness_check(
+        self, template
+    ) -> None:
+        """Assert a late second allocation is refused as such, not as stale."""
+        first = template["TaskGroups"][0]["Tasks"][0]
+
+        assert first["Config"]["args"] == [
+            "-c",
+            f"{CLAIM_RUN_SHELL}; {STALENESS_PREAMBLE_SHELL}",
+        ]
 
 
 class TestLogCaptureHoldTemplateShape:
@@ -315,6 +335,21 @@ class TestLogCaptureHoldTemplateShape:
         """
         for group in template["TaskGroups"]:
             assert group["ReschedulePolicy"] == {"Attempts": 0}
+
+    @pytest.mark.parametrize("template", NOMAD_TEMPLATES_WITH_STALENESS)
+    def test_unreachable_host_never_gets_a_second_run(self, template) -> None:
+        """Assert a run is not replaced when its host stops answering for a while.
+
+        ``LostAfter`` has to outlast the longest wait for a host: with none, Nomad
+        gives the allocation up as soon as it is ``unknown`` and replaces it.
+        ``PreventRescheduleOnLost`` is ignored since Nomad 1.10.
+        """
+        for group in template["TaskGroups"]:
+            assert group["Disconnect"] == {
+                "Replace": False,
+                "LostAfter": SEVEN_DAYS_IN_NS,
+            }
+            assert "PreventRescheduleOnLost" not in group
 
     @pytest.mark.parametrize("template", NOMAD_TEMPLATES_WITH_STALENESS)
     def test_hold_task_is_not_shared_between_templates(self, template) -> None:
@@ -410,6 +445,213 @@ class TestLogCaptureHoldShell:
         finally:
             process.terminate()
             assert process.wait(timeout=10) == 0
+
+
+class TestClaimRunShell:
+    """Test the run-once claim by executing it under each named shell."""
+
+    JOB_ID = "exec-python-artifact/dispatch-backup-1-1798172869-3db08abe"
+
+    @staticmethod
+    def _run(
+        shell: list[str],
+        data_dir: Path,
+        alloc_id: str,
+        *,
+        job_id: str = JOB_ID,
+        parent_id: str = "exec-python-artifact",
+        path: str = "/usr/bin:/bin",
+    ) -> subprocess.CompletedProcess:
+        """Run the claim as a prestart step of an allocation, then a payload.
+
+        :param shell: The shell to run it under.
+        :param data_dir: The data directory of the Nomad client.
+        :param alloc_id: The allocation the step belongs to.
+        :param job_id: The job of the allocation.
+        :param parent_id: The job it was dispatched from; empty for any other job.
+        :param path: Where the shell finds its commands.
+        :return: The finished process, which prints ``payload`` when it was let through.
+        """
+        alloc_dir = data_dir / "alloc" / alloc_id / "alloc"
+        alloc_dir.mkdir(parents=True, exist_ok=True)
+        return subprocess.run(
+            [*shell, "-c", f"{CLAIM_RUN_SHELL}; echo payload"],
+            env={
+                "PATH": path,
+                "NOMAD_ALLOC_DIR": str(alloc_dir),
+                "NOMAD_ALLOC_ID": alloc_id,
+                "NOMAD_JOB_ID": job_id,
+                "NOMAD_JOB_PARENT_ID": parent_id,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_same_allocation_starts_again(
+        self, shell: list[str], tmp_path: Path
+    ) -> None:
+        """Assert Nomad can restart an allocation, as it does after a reboot."""
+        results = [self._run(shell, tmp_path, "first") for _ in range(2)]
+
+        assert [result.returncode for result in results] == [0, 0]
+        assert [result.stdout for result in results] == ["payload\n"] * 2
+
+    def test_another_allocation_of_the_job_is_refused(
+        self, shell: list[str], tmp_path: Path
+    ) -> None:
+        """Assert a second allocation aborts with the sentinel and names the first."""
+        self._run(shell, tmp_path, "first")
+
+        result = self._run(shell, tmp_path, "second")
+
+        assert result.returncode == ALREADY_STARTED_EXIT_CODE
+        assert result.stdout == "EXTENSIONS_ALREADY_STARTED: allocation=first\n"
+
+    @pytest.mark.parametrize("prefix", ["", "x" * 300], ids=["short", "long"])
+    def test_another_job_starts(
+        self, shell: list[str], tmp_path: Path, prefix: str
+    ) -> None:
+        """Assert jobs do not share a claim, however long their ids are.
+
+        :param prefix: What both job ids begin with.
+        """
+        results = [
+            self._run(shell, tmp_path, alloc_id, job_id=f"{prefix}job/{alloc_id}")
+            for alloc_id in ("first", "second")
+        ]
+
+        assert [result.returncode for result in results] == [0, 0]
+
+    def test_job_that_was_not_dispatched_is_not_claimed(
+        self, shell: list[str], tmp_path: Path
+    ) -> None:
+        """Assert a job that keeps its id from run to run is let through."""
+        results = [
+            self._run(shell, tmp_path, alloc_id, job_id="shared", parent_id="")
+            for alloc_id in ("first", "second")
+        ]
+
+        assert [result.stdout for result in results] == ["payload\n"] * 2
+        assert [path.name for path in tmp_path.iterdir()] == ["alloc"]
+
+    def test_nothing_starts_without_a_claim(
+        self, shell: list[str], tmp_path: Path
+    ) -> None:
+        """Assert a claim directory that cannot be made stops the run and is named."""
+        (tmp_path / "pmm-extensions-claims").write_text("")
+
+        result = self._run(shell, tmp_path, "first")
+
+        assert result.returncode == CLAIM_FAILED_EXIT_CODE
+        assert result.stdout.startswith(
+            f"EXTENSIONS_CLAIM_FAILED: directory={tmp_path}/pmm-extensions-claims "
+        )
+        assert "payload" not in result.stdout
+
+    def test_the_error_of_a_failed_claim_is_shown(
+        self, shell: list[str], tmp_path: Path
+    ) -> None:
+        """Assert the step's output says why ``ln`` could not make the claim."""
+        stubs = tmp_path / "stubs"
+        stubs.mkdir()
+        (stubs / "ln").write_text(
+            "#!/bin/sh\necho 'ln: No space left on device' >&2\nexit 1\n"
+        )
+        (stubs / "ln").chmod(0o755)
+
+        result = self._run(shell, tmp_path, "first", path=f"{stubs}:/usr/bin:/bin")
+
+        assert result.returncode == CLAIM_FAILED_EXIT_CODE
+        assert result.stdout.endswith(" error=ln: No space left on device\n")
+
+    def test_data_directory_with_a_space(
+        self, shell: list[str], tmp_path: Path
+    ) -> None:
+        """Assert the claim is found again under a path the shell could split."""
+        data_dir = tmp_path / "nomad data"
+
+        results = [self._run(shell, data_dir, alloc) for alloc in ("first", "second")]
+
+        assert [result.returncode for result in results] == [
+            0,
+            ALREADY_STARTED_EXIT_CODE,
+        ]
+
+    def test_steps_of_one_allocation_claim_at_once(
+        self, shell: list[str], tmp_path: Path
+    ) -> None:
+        """Assert parallel steps of an allocation do not refuse each other."""
+        with ThreadPoolExecutor() as pool:
+            results = list(
+                pool.map(lambda _: self._run(shell, tmp_path, "first"), range(8))
+            )
+
+        assert [result.stdout for result in results] == ["payload\n"] * 8
+
+    def test_only_the_owner_can_enter_the_claims(
+        self, shell: list[str], tmp_path: Path
+    ) -> None:
+        """Assert no other local user can plant or remove a claim."""
+        self._run(shell, tmp_path, "first")
+
+        mode = (tmp_path / "pmm-extensions-claims").stat().st_mode
+        assert stat.S_IMODE(mode) == stat.S_IRWXU
+
+    @pytest.mark.parametrize(
+        ("age_days", "collected", "is_kept"),
+        [
+            (2 * ALLOCATION_LOST_AFTER.days + 2, "earlier", False),
+            (2 * ALLOCATION_LOST_AFTER.days + 2, "other", True),
+            (ALLOCATION_LOST_AFTER.days + 2, "earlier", True),
+        ],
+        ids=["old", "old-with-its-allocation", "still-replaceable"],
+    )
+    def test_only_a_claim_nothing_can_follow_is_removed(
+        self,
+        shell: list[str],
+        tmp_path: Path,
+        *,
+        age_days: int,
+        collected: str,
+        is_kept: bool,
+    ) -> None:
+        """Assert the cleanup spares each claim that may still matter.
+
+        :param age_days: How old the claim of an earlier job is.
+        :param collected: The allocation Nomad has removed from the host.
+        :param is_kept: Whether the claim outlives the next run.
+        """
+        for alloc_id in ("earlier", "other"):
+            self._run(shell, tmp_path, alloc_id, job_id=f"job/{alloc_id}")
+        claim = tmp_path / "pmm-extensions-claims" / "job_earlier"
+        made_at = time.time() - age_days * 86400
+        os.utime(claim, (made_at, made_at), follow_symlinks=False)
+        shutil.rmtree(tmp_path / "alloc" / collected)
+
+        assert self._run(shell, tmp_path, "first").returncode == 0
+        assert claim.is_symlink() is is_kept
+
+    def test_one_run_removes_a_bounded_number_of_claims(
+        self, shell: list[str], tmp_path: Path
+    ) -> None:
+        """Assert a large backlog of old claims cannot hold up a run."""
+        backlog, limit = 103, 100
+        claims = tmp_path / "pmm-extensions-claims"
+        claims.mkdir(mode=0o700)
+        made_at = time.time() - 3 * ALLOCATION_LOST_AFTER.total_seconds()
+        for number in range(backlog):
+            claim = claims / f"job_{number}"
+            claim.symlink_to(f"gone-{number}")
+            os.utime(claim, (made_at, made_at), follow_symlinks=False)
+
+        self._run(shell, tmp_path, "first", job_id="new")
+
+        assert len(list(claims.glob("job_*"))) == backlog - limit
+
+    def test_no_unbraced_nomad_unknown_references(self) -> None:
+        """Assert Nomad knows the only name the shell gives in the ``${...}`` form."""
+        assert set(re.findall(r"\$\{(\w+)", CLAIM_RUN_SHELL)) == {"NOMAD_ALLOC_DIR"}
 
 
 class TestStalenessPreambleShell:

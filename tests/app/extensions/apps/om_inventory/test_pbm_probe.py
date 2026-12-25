@@ -725,6 +725,23 @@ class TestCollectPbmCluster:
         assert cluster["resync_log"] == probe.reduce_pbm_log(_MISSING_BUCKET_LOG)
         assert _STORAGE_BUCKET not in json.dumps(cluster)
 
+    def test_the_running_operation_is_read_before_the_backups(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Read the backup list last, so a deleted backup has left it by then."""
+        reads: list[str] = []
+
+        def fake_run_pbm(args: list[str], *_: object) -> dict[str, Any]:
+            reads.append(args[-1])
+            return {"stdout": "{}", "stderr": "", "exit": 0, "truncated": False}
+
+        monkeypatch.setattr(probe, "run_pbm", fake_run_pbm)
+        monkeypatch.setattr(probe, "_pbm_cli_version", lambda: "2.17.0")
+
+        probe.collect_pbm_cluster(URI)
+
+        assert reads.index("--sections=running") < reads.index("--sections=backups")
+
     def test_the_resync_log_is_read_before_the_budget_is_spent(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

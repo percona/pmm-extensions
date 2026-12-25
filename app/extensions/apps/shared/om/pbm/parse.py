@@ -15,8 +15,9 @@
 
 """Parse ``pbm`` CLI JSON output into non-secret structured data, release by release.
 
-The parser reads ``pbm version``, ``pbm status``, ``pbm config`` and ``pbm logs`` output
-recorded from every PBM release from 2.6.0 to 2.17.0. PBM only ever adds fields to these
+The parser reads ``pbm version``, ``pbm status``, ``pbm config``, ``pbm logs``, ``pbm
+backup``, ``pbm describe-backup`` and ``pbm delete-backup`` output recorded from every PBM
+release from 2.6.0 to 2.17.0. PBM only ever adds fields to these
 outputs, so a tolerant read over the documents handles every release without branching on
 the version; the one release difference the parser encodes is the error channel, which
 moved from stdout to stderr at 2.9.0 (:func:`read_pbm_json`). A version is compared
@@ -27,33 +28,54 @@ Nothing here reads a credential. :class:`PbmConfig` reports whether storage keys
 never their value, and carries the storage location as data for the server to classify as
 admin-only; no field is a credential and none is hashed or logged here. A log message can
 quote the storage location, so it is only compared with fixed PBM texts and never returned
-(:func:`storage_not_initialized`).
+(:func:`storage_not_initialized`). An error message can quote it too, so a refusal is
+named by the fixed PBM text it carries (:func:`pbm_refusal`), and a backup's own error is
+reported only as present or not (:attr:`PbmBackupDescription.has_error`).
 """
 
 import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, NamedTuple
 
 __all__ = [
     "MIN_SUPPORTED_RELEASE",
+    "PBM_BUSY_TEXT",
+    "PBM_KNOWN_ERRORS",
+    "PBM_UNRECOGNIZED_ERROR",
+    "RESYNC_INIT_FAILED",
+    "RESYNC_SUCCEEDED",
     "PbmAgent",
     "PbmBackup",
+    "PbmBackupDescription",
+    "PbmBackupErrorCode",
+    "PbmBackupReplset",
+    "PbmBackupStatus",
     "PbmConfig",
     "PbmError",
     "PbmErrorKind",
+    "PbmKnownError",
+    "PbmRefusal",
     "PbmRunningOp",
     "PbmStatus",
     "PbmStorageLocation",
     "PbmVersion",
+    "backup_status",
     "is_supported_release",
+    "parse_backup_start",
     "parse_config",
+    "parse_delete_backup",
+    "parse_describe_backup",
     "parse_status",
     "parse_version",
+    "pbm_error_text",
+    "pbm_refusal",
     "pbm_version",
     "read_pbm_json",
+    "read_pbm_trailing_json",
     "storage_not_initialized",
 ]
 
@@ -65,18 +87,26 @@ _STORAGE_ERROR_PREFIX = "storage:"
 
 #: Prefix PBM puts before an error on stderr from 2.9.0 (``Error: <message>``).
 _STDERR_ERROR_PREFIX = "Error:"
+#: The key of an error document on stdout: the second one is a busy cluster's, up to
+#: 2.8.0.
+_ERROR_KEYS = ("Error", "error")
 
 #: The log event of a storage resync, and the message its agent logs when it completes.
 _RESYNC_EVENT = "resync"
-_RESYNC_SUCCEEDED = "succeed"
+RESYNC_SUCCEEDED = "succeed"
 #: The error a resync logs, then ``:`` and the cause, when the storage has no init file
 #: and the resync cannot write one; the same text in every release from 2.6.0 to 2.17.0.
-_RESYNC_INIT_FAILED = "resync: init storage"
+RESYNC_INIT_FAILED = "resync: init storage"
 #: A ``pbm status`` section's error when its internal config read finds no config:
 #: ``get config:`` wrapping the MongoDB driver's ``mongo: no documents in result``.
 _MISSING_CONFIG = re.compile(
-    r"(?:^|: )get config: (?:get: )?mongo: no documents in result$"
+    r"(^|: )get config: (get: )?mongo: no documents in result$"
 )
+
+#: What every release prints when another PBM operation holds the lock.
+PBM_BUSY_TEXT = "another operation in progress"
+#: The seconds of the placeholder PBM keeps as a backup's last write until it is known.
+_UNSET_LAST_WRITE = 1
 
 
 class PbmErrorKind(StrEnum):
@@ -105,6 +135,204 @@ class PbmError:
 
     kind: PbmErrorKind
     message: str
+
+
+class PbmRefusal(StrEnum):
+    """Name why PBM refused a backup command, by the fixed text of its error.
+
+    :cvar BUSY: Another PBM operation holds the lock.
+    :cvar NOT_CONFIGURED: The cluster has no PBM configuration.
+    :cvar BACKUP_NOT_FOUND: PBM does not know the backup.
+    :cvar BACKUP_RUNNING: The backup to delete still runs.
+    :cvar PITR_BASE: The backup to delete is the last base snapshot of enabled
+        point-in-time recovery.
+    :cvar BACKUP_UNREAD: PBM could not read the backup's record, which ``pbm backup``
+        does after it sent its command and ``pbm delete-backup`` before.
+    :cvar START_UNCONFIRMED: ``pbm backup`` may have started the backup and could not
+        tell.
+    :cvar NOT_SENT: ``pbm`` ended before it sent the agents any command.
+    :cvar OTHER: Any other error.
+    """
+
+    BUSY = "busy"
+    NOT_CONFIGURED = "not_configured"
+    BACKUP_NOT_FOUND = "backup_not_found"
+    BACKUP_RUNNING = "backup_running"
+    PITR_BASE = "pitr_base"
+    BACKUP_UNREAD = "backup_unread"
+    START_UNCONFIRMED = "start_unconfirmed"
+    NOT_SENT = "not_sent"
+    OTHER = "other"
+
+
+class PbmKnownError(NamedTuple):
+    """Name one error ``pbm`` prints by its fixed text.
+
+    :param refusal: What the error says.
+    :param pattern: The extended regular expression that finds it in ``pbm``'s error
+        text, in the syntax Python and bash share.
+    :param text: The fixed words to keep of it, which the pattern finds too.
+    """
+
+    refusal: PbmRefusal
+    pattern: str
+    text: str
+
+
+class PbmBackupErrorCode(StrEnum):
+    """Name why ``pbm status`` lists a backup with the status ``error``.
+
+    :cvar STALLED: The backup has not ended and its last heartbeat is more than 30
+        seconds old. PBM stores no error for it, so ``pbm describe-backup`` still names
+        the stage it reached.
+    :cvar INCOMPATIBLE: The backup finished, and PBM would not restore it to the
+        cluster as it is now, for its release, feature compatibility version or replica
+        set names.
+    :cvar FAILED: The backup failed, or its error is none PBM is known to work out.
+        ``pbm status`` before 2.16.0 also lists a finished backup so when its size was
+        never recorded and its files cannot be read; ``pbm describe-backup`` still names
+        the status PBM stored.
+    """
+
+    STALLED = "stalled"
+    INCOMPATIBLE = "incompatible"
+    FAILED = "failed"
+
+
+class _PbmBackupError(NamedTuple):
+    """Name one error ``pbm status`` itself gives a backup, by its fixed text.
+
+    :param code: What the error says of the backup.
+    :param pattern: The regular expression that finds it, as in :class:`PbmKnownError`.
+    :param text: The fixed words to keep of it, which the pattern finds too.
+    """
+
+    code: PbmBackupErrorCode
+    pattern: str
+    text: str
+
+
+#: The errors ``pbm status`` works out for a backup instead of reading them from its
+#: record; the same texts in every release from 2.6.0 to 2.17.0.
+_BACKUP_ERRORS = (
+    _PbmBackupError(PbmBackupErrorCode.STALLED, "^Backup stuck at", "Backup stuck at"),
+    *(
+        _PbmBackupError(
+            PbmBackupErrorCode.INCOMPATIBLE,
+            f"^{subject} (.* )?{verdict}",
+            f"{subject} {verdict}",
+        )
+        for subject, verdict in (
+            ("backup FCV", "is incompatible with the running mongo FCV"),
+            ("backup mongo version", "is incompatible with the running mongo version"),
+            ("backup version", "is not compatible with PBM"),
+        )
+    ),
+    *(
+        _PbmBackupError(PbmBackupErrorCode.INCOMPATIBLE, f"^{text}", text)
+        for text in (
+            "Backup doesn't match current cluster topology",
+            "Backup has no data for the config server or sole replicaset",
+        )
+    ),
+)
+
+#: What stands for every part of an error that is not a fixed text.
+PBM_UNRECOGNIZED_ERROR = "unrecognized error"
+#: The errors ``pbm`` prints that a reader tells apart, tried in order. The first ones
+#: name the check that failed on an agent, whatever error follows. A backup PBM does
+#: not know is matched whole, so a storage error that ends in ``not found`` is not taken
+#: for it. A start is unconfirmed once ``pbm backup`` may have sent its command, while
+#: the errors of ``NOT_SENT`` come before any command is sent.
+PBM_KNOWN_ERRORS = (
+    *(
+        PbmKnownError(
+            PbmRefusal.OTHER, f"^{text}:", f"{text}: {PBM_UNRECOGNIZED_ERROR}"
+        )
+        for text in ("storage", "PBM connection", "node connection")
+    ),
+    PbmKnownError(PbmRefusal.BUSY, PBM_BUSY_TEXT, PBM_BUSY_TEXT),
+    PbmKnownError(
+        PbmRefusal.NOT_CONFIGURED,
+        _MISSING_CONFIG.pattern,
+        "get config: mongo: no documents in result",
+    ),
+    PbmKnownError(
+        PbmRefusal.NOT_CONFIGURED,
+        "^no config set|(^|: )missed config$",
+        "no config set",
+    ),
+    PbmKnownError(
+        PbmRefusal.BACKUP_NOT_FOUND,
+        "^(get backup meta(data)?: )+not found$",
+        "get backup meta: not found",
+    ),
+    PbmKnownError(
+        PbmRefusal.BACKUP_RUNNING,
+        "(^|: )backup is in progress$",
+        "backup is in progress",
+    ),
+    PbmKnownError(
+        PbmRefusal.PITR_BASE,
+        "cannot delete the last PITR base snapshot",
+        "cannot delete the last PITR base snapshot",
+    ),
+    PbmKnownError(
+        PbmRefusal.BACKUP_UNREAD,
+        "^(wait for backup status: )?get backup metadata: ",
+        f"get backup metadata: {PBM_UNRECOGNIZED_ERROR}",
+    ),
+    *(
+        PbmKnownError(
+            PbmRefusal.START_UNCONFIRMED, f"^(wait for backup status: )?{text}", text
+        )
+        for text in (
+            "send command",
+            "read cluster time",
+            "backup stuck at",
+            "no progress from leader",
+            "no confirmation that backup has successfully started",
+            "context deadline exceeded",
+            "context canceled",
+        )
+    ),
+    *(
+        PbmKnownError(PbmRefusal.NOT_SENT, f"^{text}", text)
+        for text in (
+            "connect to mongodb",
+            "init sdk",
+            "unable to obtain node info",
+            "get operation lock",
+            "get cluster time",
+            "backup pre-check",
+            "backup cannot be deleted",
+            "Removing a single incremental backup is not allowed",
+        )
+    ),
+    *(
+        PbmKnownError(PbmRefusal.OTHER, f"^{text}", text)
+        for text in ("wait for backup status", "get storage", "check read access")
+    ),
+    *(
+        PbmKnownError(PbmRefusal.OTHER, error.pattern, error.text)
+        for error in _BACKUP_ERRORS
+    ),
+)
+
+
+class PbmBackupStatus(StrEnum):
+    """Name where a backup stands, from PBM's status word.
+
+    :cvar RUNNING: The backup has not ended: any word but the three below.
+    :cvar DONE: The backup finished.
+    :cvar CANCELED: The backup was canceled.
+    :cvar ERROR: The backup failed.
+    """
+
+    RUNNING = "running"
+    DONE = "done"
+    CANCELED = "canceled"
+    ERROR = "error"
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,12 +383,82 @@ class PbmBackup:
     :param restore_to: The snapshot's restore point as a Unix timestamp, or ``None`` when
         absent; the newest snapshot is the one whose ``restore_to`` is greatest, not the
         first in PBM's list.
+    :param size: The snapshot's size in bytes, or ``None`` when absent, as it is while
+        the backup runs.
+    :param pbm_version: The PBM release that took the backup, or ``None`` when absent.
+    :param selective: Whether the backup holds only the namespaces it was asked for, or
+        ``None`` when PBM's list of them could not be read.
+    :param error_code: Why ``status`` is ``error``, or ``None`` for any other status.
     """
 
     name: str
     status: str | None
     backup_type: str | None
     restore_to: int | None
+    size: int | None
+    pbm_version: str | None
+    selective: bool | None
+    error_code: PbmBackupErrorCode | None
+
+
+@dataclass(frozen=True, slots=True)
+class PbmBackupReplset:
+    """Represent one replica set's part of a backup.
+
+    :param name: The replica set.
+    :param status: Where its part stands.
+    :param node: The member PBM reads the backup from, ``host:port``, or ``None`` when
+        absent.
+    """
+
+    name: str
+    status: PbmBackupStatus
+    node: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PbmBackupDescription:
+    """Represent one backup as ``pbm describe-backup -o json`` reports it.
+
+    :param name: The backup's name.
+    :param status: Where the backup stands.
+    :param pbm_status: PBM's own status word, such as ``dumpDone``.
+    :param size: The backup's size in bytes; ``0`` while a logical backup runs.
+    :param size_uncompressed: Its size before compression in bytes; ``0`` when PBM did
+        not record one.
+    :param start: When it started, as a Unix timestamp, or ``None`` on a release that
+        does not report it (before 2.16.0).
+    :param finish: When it ended, as a Unix timestamp, or ``None`` while it runs and on
+        a release that does not report it (before 2.16.0).
+    :param last_write: The last write it holds, as a Unix timestamp, or ``None`` until
+        PBM knows it.
+    :param mongodb_version: The MongoDB release it was taken from, or ``None``.
+    :param fcv: The feature compatibility version it was taken at, or ``None``.
+    :param pbm_version: The PBM release that took it, or ``None``.
+    :param replsets: Each replica set's part, in PBM's order.
+    :param has_error: Whether PBM recorded an error; its text can quote the storage
+        endpoint, so it is not carried.
+    :param selective: Whether the backup holds only the namespaces it was asked for, or
+        ``None`` when PBM's list of them could not be read.
+    :param collections: Every namespace in the archives, sorted and without repeats, or
+        ``None`` when the command was not asked for them.
+    """
+
+    name: str
+    status: PbmBackupStatus
+    pbm_status: str
+    size: int
+    size_uncompressed: int
+    start: int | None
+    finish: int | None
+    last_write: int | None
+    mongodb_version: str | None
+    fcv: str | None
+    pbm_version: str | None
+    replsets: tuple[PbmBackupReplset, ...]
+    has_error: bool
+    selective: bool | None
+    collections: tuple[str, ...] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,10 +468,13 @@ class PbmRunningOp:
     :param op_type: The operation kind (``backup``, ``restore``, ``resync``), or ``None``
         when PBM did not name one; it tells a backup from a restore.
     :param status: PBM's status text for the operation, or ``None`` when absent.
+    :param name: The backup being taken or restored, or ``None`` when the operation
+        names none.
     """
 
     op_type: str | None
     status: str | None
+    name: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +496,8 @@ class PbmStatus:
     :param pitr_running: Whether point-in-time capture is currently running.
     :param backup_count: How many snapshots PBM listed.
     :param last_backup: The newest snapshot by restore point, or ``None`` when none exist.
+    :param snapshots: Every snapshot PBM listed, in its order; a backup still running is
+        one of them.
     """
 
     configured: bool
@@ -206,6 +509,7 @@ class PbmStatus:
     pitr_running: bool
     backup_count: int
     last_backup: PbmBackup | None
+    snapshots: tuple[PbmBackup, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,7 +623,7 @@ def read_pbm_json(
         return _read_pbm_error(out, stderr)
     try:
         return json.loads(out)
-    except json.JSONDecodeError:
+    except ValueError, RecursionError:
         return PbmError(
             kind=PbmErrorKind.BAD_OUTPUT, message=out or "pbm produced no output"
         )
@@ -357,6 +661,7 @@ def parse_status(document: Mapping[str, Any]) -> PbmStatus:
         pitr_running=bool(pitr.get("run")),
         backup_count=len(snapshots),
         last_backup=_newest_backup(snapshots),
+        snapshots=tuple(snapshots),
     )
 
 
@@ -421,10 +726,154 @@ def storage_not_initialized(document: Any) -> bool | None:
     if not order:
         return False
     newest = messages[max(order)[2]]
-    return _RESYNC_SUCCEEDED not in newest and any(
-        message == _RESYNC_INIT_FAILED or message.startswith(f"{_RESYNC_INIT_FAILED}:")
+    return RESYNC_SUCCEEDED not in newest and any(
+        message == RESYNC_INIT_FAILED or message.startswith(f"{RESYNC_INIT_FAILED}:")
         for message in newest
     )
+
+
+def read_pbm_trailing_json(
+    exit_code: int | None, stdout: str | None, stderr: str | None
+) -> Any | PbmError:
+    """Return the JSON document a ``pbm`` command printed after its progress text.
+
+    ``pbm delete-backup --yes -o json`` prints what it deletes and its progress as text,
+    then one JSON object ending the last line, which may start with progress dots. A
+    failure reads as :func:`read_pbm_json` reads it, with an error document taken from
+    that last line too.
+
+    :param exit_code: The command's exit status, or ``None`` when it returned none.
+    :param stdout: The command's captured standard output, or ``None``.
+    :param stderr: The command's captured standard error, or ``None``.
+    :return: The last line's parsed JSON object on success, or a :class:`PbmError`.
+    """
+    last_line = (stdout or "").strip().rpartition("\n")[2]
+    text, brace, rest = last_line.partition("{")
+    return read_pbm_json(exit_code, f"{brace}{rest}" if brace else text, stderr)
+
+
+def pbm_refusal(error: PbmError) -> PbmRefusal:
+    """Return why PBM refused a backup command, by the fixed text of its error.
+
+    :param error: The error a ``pbm`` command yielded.
+    :return: The refusal the text names, or :attr:`PbmRefusal.OTHER`.
+    """
+    if error.kind is PbmErrorKind.NOT_CONFIGURED:
+        return PbmRefusal.NOT_CONFIGURED
+    return next(
+        (
+            known.refusal
+            for known in PBM_KNOWN_ERRORS
+            if re.search(known.pattern, error.message)
+        ),
+        PbmRefusal.OTHER,
+    )
+
+
+def backup_status(word: str | None) -> PbmBackupStatus:
+    """Return where a backup stands from PBM's status word.
+
+    :param word: PBM's word, such as ``dumpDone``, or ``None`` when absent.
+    :return: The status; :attr:`PbmBackupStatus.RUNNING` for any word that does not end
+        a backup, one this parser does not know included.
+    """
+    return (
+        PbmBackupStatus(word)
+        if word is not None and word in PbmBackupStatus
+        else PbmBackupStatus.RUNNING
+    )
+
+
+def parse_backup_start(document: Any) -> str | None:
+    """Return the name of the backup a ``pbm backup -o json`` document says it started.
+
+    The document also carries the storage location, as ``storage`` up to 2.12.0 and
+    ``storagePath`` later, which is not read.
+
+    :param document: The parsed ``pbm backup -o json`` output.
+    :return: The backup's name, or ``None`` when the document names none.
+    """
+    return _as_optional_str(_as_mapping(document).get("name")) or None
+
+
+def parse_describe_backup(document: Any) -> PbmBackupDescription | None:
+    """Return a backup from a parsed ``pbm describe-backup -o json`` document.
+
+    :param document: The parsed output, with or without ``--with-collections``.
+    :return: The backup, or ``None`` when the document names no backup or no status.
+    """
+    entry = _as_mapping(document)
+    name = _as_optional_str(entry.get("name"))
+    word = _as_optional_str(entry.get("status"))
+    if not name or not word:
+        return None
+    replsets = [_as_mapping(value) for value in _as_sequence(entry.get("replsets"))]
+    last_write = _as_int(entry.get("last_write_ts")) or 0
+    return PbmBackupDescription(
+        name=name,
+        status=backup_status(word),
+        pbm_status=word,
+        size=_as_int(entry.get("size")) or 0,
+        size_uncompressed=_as_int(entry.get("size_uncompressed")) or 0,
+        start=_as_unix_time(entry.get("start")),
+        finish=_as_unix_time(entry.get("finish")),
+        last_write=last_write if last_write > _UNSET_LAST_WRITE else None,
+        mongodb_version=_as_optional_str(entry.get("mongodb_version")),
+        fcv=_as_optional_str(entry.get("fcv")),
+        pbm_version=_as_optional_str(entry.get("pbm_version")),
+        replsets=tuple(
+            PbmBackupReplset(
+                name=_as_optional_str(replset.get("name")) or "",
+                status=backup_status(_as_optional_str(replset.get("status"))),
+                node=_as_optional_str(replset.get("node")) or None,
+            )
+            for replset in replsets
+        ),
+        has_error=bool(entry.get("error"))
+        or any(replset.get("error") for replset in replsets),
+        selective=_is_selective(entry.get("namespaces")),
+        collections=_parse_collections(replsets),
+    )
+
+
+def parse_delete_backup(document: Any) -> tuple[str, ...] | None:
+    """Return the backups PBM still lists after a ``pbm delete-backup``.
+
+    :param document: The document :func:`read_pbm_trailing_json` read from the command's
+        output: the ``pbm list`` PBM prints once the delete has ended, or a message that
+        it still runs.
+    :return: The listed names, or ``None`` when PBM printed no list, so the delete has
+        not ended. PBM lists no backup that failed or was canceled.
+    """
+    entry = _as_mapping(document)
+    if "snapshots" not in entry:
+        return None
+    return tuple(
+        _parse_backup(snapshot).name for snapshot in _as_sequence(entry["snapshots"])
+    )
+
+
+def pbm_error_text(stdout: str | None, stderr: str | None) -> str | None:
+    """Return the error text a failed ``pbm`` command printed, from either channel.
+
+    :param stdout: The command's captured standard output, or ``None``.
+    :param stderr: The command's captured standard error, or ``None``.
+    :return: The ``Error`` of a JSON document on stdout, else the first stderr line that
+        starts with ``Error:``, without that prefix, as a warning may come before it;
+        ``None`` when the command printed neither.
+    """
+    try:
+        document = json.loads(stdout or "")
+    except ValueError, RecursionError:
+        document = None
+    if isinstance(document, Mapping):
+        for key in _ERROR_KEYS:
+            if key in document:
+                return str(document[key])
+    for line in (stderr or "").splitlines():
+        if line.startswith(_STDERR_ERROR_PREFIX):
+            return line.removeprefix(_STDERR_ERROR_PREFIX).strip()
+    return None
 
 
 def _read_pbm_error(stdout: str, stderr: str | None) -> PbmError:
@@ -434,36 +883,20 @@ def _read_pbm_error(stdout: str, stderr: str | None) -> PbmError:
     :param stderr: The command's captured standard error, or ``None``.
     :return: A :attr:`PbmErrorKind.NOT_CONFIGURED` error when PBM could not read a
         config the cluster does not have, else a :attr:`PbmErrorKind.COMMAND_ERROR`;
-        either carries PBM's text.
+        either carries PBM's text, or what the command printed instead of one.
     """
-    message = _pbm_error_text(stdout, stderr)
+    message = (
+        pbm_error_text(stdout, stderr)
+        or (stderr or "").strip()
+        or stdout
+        or "pbm exited with a non-zero status"
+    )
     kind = (
         PbmErrorKind.NOT_CONFIGURED
         if _MISSING_CONFIG.search(message)
         else PbmErrorKind.COMMAND_ERROR
     )
     return PbmError(kind=kind, message=message)
-
-
-def _pbm_error_text(stdout: str, stderr: str | None) -> str:
-    """Return a failed ``pbm`` command's error text, from either channel.
-
-    :param stdout: The command's stripped standard output.
-    :param stderr: The command's captured standard error, or ``None``.
-    :return: The ``Error`` of a JSON document on stdout, else the stderr line without
-        its ``Error:`` prefix, else a short reason.
-    """
-    if stdout:
-        try:
-            document = json.loads(stdout)
-        except json.JSONDecodeError:
-            document = None
-        if isinstance(document, Mapping) and "Error" in document:
-            return str(document["Error"])
-    err = (stderr or "").strip()
-    if err.startswith(_STDERR_ERROR_PREFIX):
-        err = err[len(_STDERR_ERROR_PREFIX) :].strip()
-    return err or stdout or "pbm exited with a non-zero status"
 
 
 def _parse_agents(cluster: Any) -> list[PbmAgent]:
@@ -500,19 +933,86 @@ def _parse_agent(node: Mapping[str, Any]) -> PbmAgent:
     )
 
 
+def _is_selective(namespaces: Any) -> bool | None:
+    """Return whether the namespaces PBM lists for a backup make it a selective one.
+
+    :param namespaces: PBM's list, or ``None`` when absent, as every release leaves it
+        out for a full backup.
+    :return: Whether the list names more than every namespace (``*.*``), or ``None`` when
+        it is not a list of texts.
+    """
+    if namespaces is None:
+        return False
+    if not isinstance(namespaces, list) or not all(
+        isinstance(namespace, str) for namespace in namespaces
+    ):
+        return None
+    return any(namespace not in {"", "*.*"} for namespace in namespaces)
+
+
+def _backup_error_code(
+    status: str | None, error: str | None
+) -> PbmBackupErrorCode | None:
+    """Return why ``pbm status`` lists a backup as failed.
+
+    :param status: PBM's status for the backup.
+    :param error: PBM's error for it, whole or reduced to its known words.
+    :return: The code, or ``None`` when the status is not ``error``.
+    """
+    if status != PbmBackupStatus.ERROR:
+        return None
+    return next(
+        (
+            known.code
+            for known in _BACKUP_ERRORS
+            if re.search(known.pattern, error or "")
+        ),
+        PbmBackupErrorCode.FAILED,
+    )
+
+
 def _parse_backup(snapshot: Any) -> PbmBackup:
     """Return one snapshot's summary from a ``pbm status`` snapshot entry.
 
     :param snapshot: One entry from ``backups.snapshot``.
-    :return: The snapshot's name, status, type and restore point.
+    :return: The snapshot's summary.
     """
     entry = _as_mapping(snapshot)
-    restore_to = entry.get("restoreTo")
+    status = _as_optional_str(entry.get("status"))
     return PbmBackup(
         name=_as_optional_str(entry.get("name")) or "",
-        status=_as_optional_str(entry.get("status")),
+        status=status,
         backup_type=_as_optional_str(entry.get("type")),
-        restore_to=restore_to if isinstance(restore_to, int) else None,
+        restore_to=_as_int(entry.get("restoreTo")),
+        size=_as_int(entry.get("size")),
+        pbm_version=_as_optional_str(entry.get("pbmVersion")),
+        selective=_is_selective(entry.get("nss")),
+        error_code=_backup_error_code(status, _as_optional_str(entry.get("error"))),
+    )
+
+
+def _parse_collections(
+    replsets: list[Mapping[str, Any]],
+) -> tuple[str, ...] | None:
+    """Return the namespaces ``pbm describe-backup --with-collections`` read.
+
+    :param replsets: The document's ``replsets`` entries.
+    :return: Every replica set's namespaces, sorted and without repeats, or ``None``
+        when an entry carries no list or there is no entry.
+    """
+    if not replsets or not all(
+        isinstance(replset.get("collections"), list) for replset in replsets
+    ):
+        return None
+    return tuple(
+        sorted(
+            {
+                namespace
+                for replset in replsets
+                for namespace in replset["collections"]
+                if isinstance(namespace, str)
+            }
+        )
     )
 
 
@@ -527,6 +1027,7 @@ def _parse_running(running: Mapping[str, Any]) -> PbmRunningOp | None:
     return PbmRunningOp(
         op_type=_as_optional_str(running.get("type")),
         status=_as_optional_str(running.get("status")),
+        name=_as_optional_str(running.get("name")) or None,
     )
 
 
@@ -588,3 +1089,25 @@ def _as_optional_str(value: Any) -> str | None:
     :return: The string, or ``None`` when PBM carried another type.
     """
     return value if isinstance(value, str) else None
+
+
+def _as_int(value: Any) -> int | None:
+    """Return ``value`` when it is an integer, otherwise ``None``.
+
+    :param value: A value read from parsed PBM output.
+    :return: The integer, or ``None`` when PBM carried another type, a boolean included.
+    """
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _as_unix_time(value: Any) -> int | None:
+    """Return an RFC 3339 time PBM printed as a Unix timestamp, otherwise ``None``.
+
+    :param value: A value read from parsed PBM output.
+    :return: The timestamp, or ``None`` when the value is not a time with its offset.
+    """
+    try:
+        parsed = datetime.fromisoformat(_as_optional_str(value) or "")
+    except ValueError:
+        return None
+    return int(parsed.timestamp()) if parsed.tzinfo is not None else None

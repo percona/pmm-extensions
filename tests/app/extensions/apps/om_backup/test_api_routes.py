@@ -33,7 +33,7 @@ import pytest
 from fastapi import status
 from fastapi.routing import APIRoute
 from pydantic import SecretStr
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.deps import (
@@ -43,6 +43,7 @@ from app.api.deps import (
 )
 from app.core.auth.models import UserRole
 from app.core.auth.providers.casdoor.models import CasdoorUser
+from app.core.db.utils import AdvisoryLockTimeoutError
 from app.core.exceptions import HTTPBadRequestException, HTTPNotFoundException
 from app.extensions.apps.om_backup.api_routes import (
     dispatch_backup_host_step,
@@ -58,12 +59,14 @@ from app.extensions.apps.om_backup.models import (
 )
 from app.extensions.apps.om_backup.scripts import connection_uri, REPORT_PREFIX
 from app.extensions.apps.shared.om import exec_artifact
-from app.extensions.apps.shared.om.dispatch import HostStepDispatch
+from app.extensions.apps.shared.om.dispatch import HostStepDispatch, HostStepRequest
 from app.extensions.apps.shared.om.exec_artifact import (
+    ExecArtifactRunner,
     STDOUT_STREAM,
     SWEEP_SLACK_S,
     TargetUnavailableError,
 )
+from app.extensions.apps.shared.om.executor_adapter import ExecutorTarget
 from app.extensions.apps.shared.om.host_step import (
     HostStepRefusalReason,
     HostStepStatus,
@@ -79,6 +82,7 @@ from app.tasks.task_status import TaskHistoryStatusEnum
 from tests.app.extensions.apps.conftest import api_client, fake_tasks_api
 from tests.app.extensions.apps.om_backup.conftest import (
     AGENTS_ONE_STOPPED,
+    BACKUP_NAME,
     BASE,
     CHECK_ID,
     CHECK_TOKEN,
@@ -360,6 +364,47 @@ class TestDispatch:
         assert body["submission_id"] is None
         assert body["refusal"]["kind"] == StepResultKind.BLOCKED.value
         assert body["refusal"]["reason"] == HostStepRefusalReason.PRIVILEGE.value
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            AdvisoryLockTimeoutError("busy"),
+            OperationalError("SELECT 1", {}, Exception("gone")),
+            ConnectionRefusedError("refused"),
+        ],
+        ids=["held", "database-error", "no-connection"],
+    )
+    def test_a_submission_that_cannot_be_locked_is_unavailable(
+        self, admin_user: CasdoorUser, session: AsyncSession, failure: Exception
+    ) -> None:
+        """Answer 503, not the refused dispatch's 409, and post no job."""
+        tasks_api = fake_tasks_api()
+
+        async def submit_through(
+            _session: AsyncSession,
+            runner: ExecArtifactRunner,
+            request: HostStepRequest,
+            *,
+            target: ExecutorTarget,
+            **_recorded: Any,
+        ) -> HostStepDispatch:
+            """Submit the recorded step through the route's own runner."""
+            submission_id = await runner.submit(str(uuid4()), target, request.argv)
+            return HostStepDispatch(submission_id=submission_id, refusal=None)
+
+        with (
+            patch(_DISPATCH, submit_through),
+            patch.object(
+                exec_artifact, "pg_advisory_xact_lock", side_effect=failure
+            ) as lock,
+        ):
+            response = _client(admin_user, session, tasks_api).post(
+                f"{BASE}/host-steps", json=plain_body(BackupStepKind.PBM_AGENTS)
+            )
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        lock.assert_called_once()
+        tasks_api.post.assert_not_called()
 
     @pytest.mark.parametrize(
         "body",
@@ -691,6 +736,81 @@ class TestObserve:
                 {"node": "localhost:27019", "heartbeat_age_s": 0, **agent},
             ],
         }
+
+    @pytest.mark.asyncio
+    async def test_a_finished_backup_start_names_the_backup(
+        self, admin_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Answer the backup's name tagged with the step, without the storage's path."""
+        await self.recorded(session, BackupStepKind.PBM_BACKUP_START)
+        stdout = "\n".join(
+            [
+                f"{REPORT_PREFIX}:beef:pbm_stdout_begin",
+                f'{{"name":"{BACKUP_NAME}","storagePath":"s3://bucket/prefix"}}',
+                f"{REPORT_PREFIX}:beef:pbm_stdout_end",
+                f"{REPORT_PREFIX}:beef:pbm_exit:0",
+            ]
+        )
+
+        body, _ = self.observe(
+            admin_user, session, observing(TaskHistoryStatusEnum.SUCCESS.value), stdout
+        )
+
+        assert body["status"] == HostStepStatus.OK.value
+        assert body["result"] == {"kind": "pbm_backup_start", "name": BACKUP_NAME}
+        assert body["command_started_at"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("after", "status_value", "reason", "ended_at"),
+        [
+            (
+                [
+                    "command_ended:1798128160",
+                    "pbm_stdout_begin",
+                    f'{{"name":"{BACKUP_NAME}"}}',
+                    "pbm_stdout_end",
+                    "pbm_exit:0",
+                ],
+                HostStepStatus.OK,
+                None,
+                1798128160,
+            ),
+            (
+                ["command_ended:1798128160", "pbm_exit:1"],
+                HostStepStatus.FAILED,
+                HostStepReason.START_UNCONFIRMED,
+                1798128160,
+            ),
+            ([], HostStepStatus.FAILED, HostStepReason.NO_OUTCOME, None),
+        ],
+        ids=["ok", "unconfirmed", "no-outcome"],
+    )
+    async def test_a_start_says_when_it_ran(
+        self,
+        admin_user: CasdoorUser,
+        session: AsyncSession,
+        after: list[str],
+        status_value: HostStepStatus,
+        reason: HostStepReason | None,
+        ended_at: int | None,
+    ) -> None:
+        """Answer the member's clock around the start, however the step ended."""
+        started_at = 1798128156
+        await self.recorded(session, BackupStepKind.PBM_BACKUP_START)
+        stdout = "\n".join(
+            line if line.startswith("{") else f"{REPORT_PREFIX}:beef:{line}"
+            for line in [f"command_started:{started_at}", *after]
+        )
+
+        body, _ = self.observe(
+            admin_user, session, observing(TaskHistoryStatusEnum.FAILED.value), stdout
+        )
+
+        assert body["status"] == status_value.value
+        assert body["reason"] == reason
+        assert body["command_started_at"] == started_at
+        assert body["command_ended_at"] == ended_at
 
     @pytest.mark.asyncio
     async def test_a_vanished_history_reads_gone(

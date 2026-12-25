@@ -55,6 +55,19 @@ reporting success. The storage directory reaches the script as a base64 literal 
 that process through its environment, never as shell text. The process prints one
 word from a fixed set, which a clean-up may follow with member numbers, and nothing
 else, so a step never reports the directory or anything a command printed.
+
+The backup steps, which read the status, start, describe or delete a backup and read its
+manifest, read no secret from the request. Each hands the agent's connection string to
+its ``pbm`` commands, and the manifest step to one ``mongosh`` running a fixed query, in
+an environment variable set for that process alone, and names a backup only as a
+positional parameter. Between their reports they print, with ``pbm``'s exit status, the
+JSON document it answered with, for :mod:`~app.extensions.apps.om_backup.outcome` to
+parse: a storage location among it reaches the task log and goes no further. A document
+holding the connection string or its password is withheld whole. Of an error they print
+only the fixed words of :data:`~app.extensions.apps.shared.om.pbm.PBM_KNOWN_ERRORS` it
+matches, of the storage resync log only fixed texts, and of anything else ``pbm`` printed
+nothing. An error a printed document carries, such as an agent's or a backup's, is reduced
+the same way.
 """
 
 import base64
@@ -78,6 +91,13 @@ from app.extensions.apps.om_backup.models import (
     PbmCheckDocument,
 )
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR
+from app.extensions.apps.shared.om.pbm import (
+    PBM_BUSY_TEXT,
+    PBM_KNOWN_ERRORS,
+    PBM_UNRECOGNIZED_ERROR,
+    RESYNC_INIT_FAILED,
+    RESYNC_SUCCEEDED,
+)
 from app.extensions.apps.shared.om.percona_release import (
     APT_LOCK_TIMEOUT_S,
     enable_repository_script,
@@ -95,9 +115,14 @@ __all__ = [
     "STORAGE_KEY_FILE",
     "StepReport",
     "build_agents_script",
+    "build_backup_start_script",
     "build_config_apply_script",
+    "build_delete_backup_script",
+    "build_describe_backup_script",
     "build_fs_check_script",
     "build_install_script",
+    "build_manifest_script",
+    "build_status_script",
     "build_uninstall_script",
     "connection_uri",
 ]
@@ -197,9 +222,173 @@ _RESYNC_QUERY = (
     f'require("fs").writeFileSync(process.env.{_QUERY_OUT_VAR}, '
     'String(sent) + "\\n");\n'
 )
-#: What ``pbm`` prints when another PBM operation holds the lock, in every release
-#: this app installs.
-_PBM_BUSY_TEXT = "another operation in progress"
+#: The most a backup step prints of one document, in bytes. A longer one is cut, so it no
+#: longer parses and the step fails rather than answering from a part.
+_OUTPUT_MAX = 4 * 1024 * 1024
+#: The largest manifest that keeps options and indexes, and the most a list of names
+#: alone takes, in characters: below :data:`_OUTPUT_MAX`, so a manifest is never cut.
+_MANIFEST_MAX = 3 * 1024 * 1024
+#: How long the server may take to read the oplog for the manifest, in milliseconds: with
+#: the wait for the backup's files, half of the step's time.
+_OPLOG_READ_MAX_MS = 120_000
+#: The most of an error's line that is searched for a known error, in bytes.
+_ERROR_LINE_MAX = 4096
+#: The shortest password a document is searched for: a shorter one matches by chance.
+_WITHHELD_PASSWORD_MIN = 8
+#: How long ``pbm`` may take to read a backup's files, in seconds, before the manifest
+#: step goes on without them.
+_ARCHIVE_READ_WAIT_S = 180
+#: A JSON string's characters, to its closing quote.
+_JSON_STRING = r'([^"\\]|\\.)*'
+#: The ``sed`` program that empties every message of a ``pbm logs -o json`` document but
+#: the fixed texts :func:`~app.extensions.apps.shared.om.pbm.storage_not_initialized`
+#: compares: those two are renamed to a key no other can carry, the rest emptied, and
+#: the two named back.
+_RESYNC_REDUCTION = (
+    f's/"msg":"{RESYNC_SUCCEEDED}"/"kept":"{RESYNC_SUCCEEDED}"/g;'
+    f's/"msg":"{RESYNC_INIT_FAILED}(:{_JSON_STRING})?"/"kept":"{RESYNC_INIT_FAILED}"/g;'
+    f's/"msg":"{_JSON_STRING}"/"msg":""/g;'
+    's/"kept":"/"msg":"/g'
+)
+#: The variables the manifest step's query reads the backup's start and last write from.
+_QUERY_LAST_VAR = "OM_QUERY_LAST"
+#: The query the manifest step runs, after ``pbm`` read the backup's files. It lists the
+#: member's namespaces a backup holds, with facts of their options and indexes, then reads
+#: from the oplog, in one pass, the names created or renamed to since the backup's start
+#: and how many drops and renames ran up to its last write. No literal a user wrote in a
+#: validator, a view's pipeline or an index's filter is written: of the options only a time
+#: series' and the expiry are, the others as whether they are set, and of a partial filter
+#: the fields it names. The namespaces are read first, so one created meanwhile is among
+#: the created ones. A view, and a time series' view, is created by an insert into
+#: ``system.views``. PBM drops collections of its own in ``admin`` during every backup, so
+#: those do not count. A collection dropped before its indexes are read is left out. An
+#: oplog not read in :data:`_OPLOG_READ_MAX_MS`, or overwritten under the reader, is
+#: reported as incomplete. Past :data:`_MANIFEST_MAX` the options and indexes are left out,
+#: then names, which are still counted. A key's fields are written as a list, as a reader
+#: may not keep an object's order, and every other character than ASCII is escaped, so
+#: nothing splits the line.
+_MANIFEST_QUERY = (
+    f"const conn = new Mongo(process.env.{_QUERY_URI_VAR});\n"
+    'conn.setReadPref("secondaryPreferred");\n'
+    f"const start = Number(process.env.{_QUERY_SINCE_VAR});\n"
+    f"const last = Number(process.env.{_QUERY_LAST_VAR});\n"
+    f"const max = {_MANIFEST_MAX};\n"
+    'const own = (db, name) => db === "admin" && name.startsWith("pbm");\n'
+    "const text = (value) => EJSON.stringify(value, {relaxed: true}).replace(\n"
+    "  /[\\u007f-\\uffff]/g,\n"
+    '  (c) => "\\\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));\n'
+    "const whole = (value) => {\n"
+    "  const number = Number(value ?? NaN);\n"
+    "  return Number.isSafeInteger(number) ? number : null;\n"
+    "};\n"
+    "const optionsOf = (options) => {\n"
+    "  const series = options.timeseries;\n"
+    "  return {\n"
+    "    timeseries: series ? {time_field: series.timeField,\n"
+    "      meta_field: series.metaField ?? null,\n"
+    "      granularity: series.granularity ?? null,\n"
+    "      bucket_max_span_seconds: whole(series.bucketMaxSpanSeconds),\n"
+    "      bucket_rounding_seconds: whole(series.bucketRoundingSeconds)} : null,\n"
+    "    expire_after_seconds: whole(options.expireAfterSeconds),\n"
+    "    capped: !!options.capped, clustered: !!options.clusteredIndex,\n"
+    "    has_validator: !!options.validator, has_collation: !!options.collation};\n"
+    "};\n"
+    "const fieldsOf = (filter) => Object.entries(filter).flatMap(([key, value]) =>\n"
+    '  !key.startsWith("$") ? [key]\n'
+    '    : ["$and", "$or", "$nor"].includes(key) ? value.flatMap(fieldsOf) : []);\n'
+    "const indexOf = (index) => ({\n"
+    "  name: index.name,\n"
+    "  key: Object.entries(index.key).map(([field, order]) => ({field, order})),\n"
+    "  unique: !!index.unique, sparse: !!index.sparse, hidden: !!index.hidden,\n"
+    "  partial: !!index.partialFilterExpression,\n"
+    "  partial_filter_fields:\n"
+    "    [...new Set(fieldsOf(index.partialFilterExpression ?? {}))].sort(),\n"
+    "  expire_after_seconds: whole(index.expireAfterSeconds),\n"
+    "  collation: index.collation ?? null});\n"
+    "const strip = (entry) => { entry.options = null; entry.indexes = []; };\n"
+    'const listed = conn.getDB("admin").adminCommand({listDatabases: 1, nameOnly: true})\n'
+    "  .databases.map((d) => d.name)\n"
+    '  .filter((name) => name !== "local" && name !== "config");\n'
+    "const namespaces = [];\n"
+    "let namespaceCount = 0;\n"
+    "let indexCount = 0;\n"
+    "let size = 0;\n"
+    "let names = 0;\n"
+    "for (const name of listed) {\n"
+    "  const db = conn.getDB(name);\n"
+    "  for (const info of db.getCollectionInfos()) {\n"
+    '    if (own(name, info.name) || (info.name.startsWith("system.")\n'
+    '        && (name === "admin" || info.name !== "system.js"))) continue;\n'
+    "    let indexes = [];\n"
+    '    if (info.type !== "view") {\n'
+    "      try {\n"
+    "        indexes = db.getCollection(info.name).getIndexes();\n"
+    "      } catch (error) {\n"
+    '        if (error.codeName === "NamespaceNotFound") continue;\n'
+    "        throw error;\n"
+    "      }\n"
+    "    }\n"
+    '    const entry = {ns: name + "." + info.name, type: info.type,\n'
+    "      options: optionsOf(info.options ?? {}), indexes: indexes.map(indexOf),\n"
+    "      index_count: indexes.length, created: false};\n"
+    "    namespaceCount += 1;\n"
+    "    indexCount += indexes.length;\n"
+    "    size += text(entry).length;\n"
+    "    if (size > max) strip(entry);\n"
+    "    names += text({...entry, options: null, indexes: []}).length + 1;\n"
+    "    if (names <= max) namespaces.push(entry);\n"
+    "  }\n"
+    "}\n"
+    "const truncated = size > max;\n"
+    "if (truncated) namespaces.forEach(strip);\n"
+    'const oplog = conn.getDB("local").getCollection("oplog.rs");\n'
+    "const created = new Set();\n"
+    "let ddl = 0;\n"
+    "let read = true;\n"
+    'const fields = ["create", "drop", "renameCollection", "to", "dropDatabase"];\n'
+    'const projection = {ts: 1, op: 1, ns: 1, "o._id": 1, "o.applyOps.op": 1,\n'
+    '  "o.applyOps.ns": 1};\n'
+    "for (const field of fields) {\n"
+    '  projection["o." + field] = 1;\n'
+    '  projection["o.applyOps.o." + field] = 1;\n'
+    "}\n"
+    'const acts = fields.filter((field) => field !== "to")\n'
+    '  .map((field) => ({op: "c", ["o." + field]: {$exists: true}}));\n'
+    "const changes = {ts: {$gte: Timestamp({t: start, i: 0})}, $or: acts.concat([\n"
+    '  {op: "c", "o.applyOps": {$elemMatch: {op: "c"}}},\n'
+    '  {op: "i", ns: {$in: listed.map((name) => name + ".system.views")}}])};\n'
+    "try {\n"
+    f"  const cursor = oplog.find(changes, projection).maxTimeMS({_OPLOG_READ_MAX_MS});\n"
+    "  while (cursor.hasNext()) {\n"
+    "    const entry = cursor.next();\n"
+    '    if (entry.op === "i") {\n'
+    "      created.add(entry.o._id);\n"
+    "      continue;\n"
+    "    }\n"
+    "    const parts = entry.o.applyOps\n"
+    '      ? entry.o.applyOps.filter((part) => part.op === "c") : [entry];\n'
+    "    for (const part of parts) {\n"
+    '      const db = part.ns.slice(0, part.ns.indexOf("."));\n'
+    "      const o = part.o;\n"
+    '      if (typeof o.create === "string") created.add(db + "." + o.create);\n'
+    '      if (typeof o.renameCollection === "string") created.add(o.to);\n'
+    "      if ((o.drop || o.renameCollection || o.dropDatabase)\n"
+    '          && db !== "config" && !own(db, String(o.drop))\n'
+    "          && entry.ts.getHighBitsUnsigned() <= last) ddl += 1;\n"
+    "    }\n"
+    "  }\n"
+    "} catch (error) {\n"
+    '  if (!["MaxTimeMSExpired", "CappedPositionLost"].includes(error.codeName)) throw error;\n'
+    "  read = false;\n"
+    "}\n"
+    "const oldest = oplog.find({}, {ts: 1}).sort({$natural: 1}).limit(1).next();\n"
+    "for (const entry of namespaces) entry.created = created.has(entry.ns);\n"
+    "const result = {namespaces: namespaces, namespace_count: namespaceCount,\n"
+    "  index_count: indexCount, ddl_count: ddl,\n"
+    "  oplog_complete: read && oldest.ts.getHighBitsUnsigned() < start,\n"
+    "  truncated: truncated};\n"
+    f'require("fs").writeFileSync(process.env.{_QUERY_OUT_VAR}, text(result) + "\\n");\n'
+)
 #: The start of the name of every file the shared-directory check creates.
 _FS_CHECK_PREFIX = ".pmm-storage-check."
 #: The path ``find`` gives a marker: the prefix and the check's id.
@@ -347,6 +536,21 @@ class StepReport(StrEnum):
     :cvar STORAGE_CHECK_TIMED_OUT: The check's process did not end within its limit.
     :cvar STORAGE_CHECK_FAILED: The check did not run as pbm-agent's user, or the
         unit's main process changed during the step.
+    :cvar BACKUP_NAME: The step works on one backup; followed by ``:<name>``.
+    :cvar COMMAND_STARTED: The step is about to run ``pbm``; followed by ``:<time>``, the
+        member's clock as a Unix timestamp.
+    :cvar COMMAND_ENDED: That ``pbm`` ended; followed by ``:<time>``.
+    :cvar PBM_STDOUT_BEGIN: The document ``pbm`` printed on stdout follows, or the known
+        words of its error.
+    :cvar PBM_STDOUT_END: That document ended.
+    :cvar PBM_STDERR_BEGIN: The known words of the error ``pbm`` printed on stderr follow.
+    :cvar PBM_STDERR_END: Those words ended.
+    :cvar PBM_EXIT: ``pbm`` ended; followed by ``:<exit status>``.
+    :cvar RESYNC_LOG_BEGIN: The reduced log of PBM's storage resyncs follows.
+    :cvar RESYNC_LOG_END: The reduced log ended.
+    :cvar MANIFEST_BEGIN: The member's namespaces follow, as one line of JSON.
+    :cvar MANIFEST_END: The member's namespaces ended.
+    :cvar MANIFEST_UNREADABLE: ``mongosh`` did not read the member's namespaces.
     """
 
     INSTALLED = "installed"
@@ -380,6 +584,19 @@ class StepReport(StrEnum):
     STORAGE_OWNER_MISMATCH = HostStepReason.STORAGE_OWNER_MISMATCH.value
     STORAGE_CHECK_TIMED_OUT = HostStepReason.STORAGE_CHECK_TIMED_OUT.value
     STORAGE_CHECK_FAILED = HostStepReason.STORAGE_CHECK_FAILED.value
+    BACKUP_NAME = "backup_name"
+    COMMAND_STARTED = "command_started"
+    COMMAND_ENDED = "command_ended"
+    PBM_STDOUT_BEGIN = "pbm_stdout_begin"
+    PBM_STDOUT_END = "pbm_stdout_end"
+    PBM_STDERR_BEGIN = "pbm_stderr_begin"
+    PBM_STDERR_END = "pbm_stderr_end"
+    PBM_EXIT = "pbm_exit"
+    RESYNC_LOG_BEGIN = "resync_log_begin"
+    RESYNC_LOG_END = "resync_log_end"
+    MANIFEST_BEGIN = "manifest_begin"
+    MANIFEST_END = "manifest_end"
+    MANIFEST_UNREADABLE = HostStepReason.MANIFEST_UNREADABLE.value
 
 
 def connection_uri(password: SecretStr, port: int) -> SecretStr:
@@ -836,7 +1053,7 @@ def build_config_apply_script(*, nonce: str) -> str:
         f"case ${CREDENTIAL_VAR} in *'\"{PBM_MASK}\"'*) "
         f"report {StepReport.MASKED_VALUE}; exit 1;; esac\n"
         "refused() {\n"
-        f"  if grep -q '{_PBM_BUSY_TEXT}' \"$1\"; then report {StepReport.PBM_BUSY}; "
+        f"  if grep -q '{PBM_BUSY_TEXT}' \"$1\"; then report {StepReport.PBM_BUSY}; "
         'else report "$2"; fi\n'
         "  exit 1\n"
         "}\n"
@@ -1406,4 +1623,314 @@ def build_fs_check_script(
         f"{barred}"
         f"  *) report {StepReport.STORAGE_CHECK_FAILED}; exit 1 ;;\n"
         "esac\n"
+    )
+
+
+def _known_error() -> str:
+    """Return the bash function that reduces one of ``pbm``'s errors to fixed words.
+
+    :return: Bash defining ``known_error``, which sets ``known`` to the text of the first
+        of :data:`~app.extensions.apps.shared.om.pbm.PBM_KNOWN_ERRORS` its argument
+        matches, or to
+        :data:`~app.extensions.apps.shared.om.pbm.PBM_UNRECOGNIZED_ERROR`.
+    """
+    known = "".join(
+        f"  re={shlex.quote(error.pattern)}\n"
+        f"  if [[ $1 =~ $re ]]; then known={shlex.quote(error.text)}; return; fi\n"
+        for error in PBM_KNOWN_ERRORS
+    )
+    return (
+        "known_error() {\n"
+        "  local re\n"
+        f"{known}"
+        f"  known={shlex.quote(PBM_UNRECOGNIZED_ERROR)}\n"
+        "}\n"
+    )
+
+
+def _reduce_errors() -> str:
+    """Return the bash function that reduces the errors a ``pbm`` document carries.
+
+    :return: Bash defining ``reduce_errors``, which prints the one-line JSON document in
+        its argument with the string in every ``error`` key, and each one in every
+        ``errors`` list, replaced by its known words (:func:`_known_error`). It fails, and
+        what it printed is not to be used, when such a key holds anything else than
+        those, ``null`` or an empty object, right after the colon. A key counts with a
+        capital first letter and with blanks before its colon too. In a JSON line a quoted
+        word before a colon is always a key, as a quote inside a string is escaped.
+    """
+    return (
+        "reduce_errors() {\n"
+        "  local LC_ALL=C known key line rest comma re "
+        'string=\'"(([^"\\]|\\\\.)*)"\'\n'
+        '  while IFS= read -r line || [ -n "$line" ]; do\n'
+        "    re='^(\"[Ee]rror\"[[:blank:]]*:)'$string\n"
+        "    if [[ $line =~ $re ]]; then\n"
+        "      rest=${line:${#BASH_REMATCH[0]}}\n"
+        "      known=\n"
+        "      key=${BASH_REMATCH[1]}\n"
+        '      if [ -n "${BASH_REMATCH[2]}" ]; then known_error "${BASH_REMATCH[2]}"; fi\n'
+        '      printf \'%s"%s"%s\' "$key" "$known" "$rest"\n'
+        """    elif re='^"[Ee]rrors"[[:blank:]]*:\\['; [[ $line =~ $re ]]; then\n"""
+        "      rest=${line:${#BASH_REMATCH[0]}} comma=\n"
+        "      printf '%s' \"${BASH_REMATCH[0]}\"\n"
+        '      re="^,?$string"\n'
+        "      while [[ $rest =~ $re ]]; do\n"
+        "        rest=${rest:${#BASH_REMATCH[0]}}\n"
+        '        known_error "${BASH_REMATCH[1]}"\n'
+        '        printf \'%s"%s"\' "$comma" "$known"\n'
+        "        comma=,\n"
+        "      done\n"
+        '      if [[ $rest != "]"* ]]; then return 1; fi\n'
+        "      printf '%s' \"$rest\"\n"
+        """    elif re='^"[Ee]rrors?"[[:blank:]]*:'; [[ $line =~ $re ]] """
+        """&& re='^"[Ee]rrors?"[[:blank:]]*:(null|[{][}])' && ! [[ $line =~ $re ]]; then\n"""
+        "      return 1\n"
+        "    else\n"
+        "      printf '%s' \"$line\"\n"
+        "    fi\n"
+        '  done < <(LC_ALL=C sed \'s/"[Ee]rrors\\{0,1\\}"[[:blank:]]*:/\\n&/g\' "$1")\n'
+        "  printf '\\n'\n"
+        "}\n"
+    )
+
+
+def _backup_head(nonce: str) -> str:
+    """Return the lines every backup step's body starts with.
+
+    :param nonce: The dispatch's nonce.
+    :return: The preamble, bash's own temporary files moved to the private directory,
+        ``uri`` read, and the functions that print what ``pbm`` answered. ``section``
+        prints a file between two reports, withholding one that holds the connection
+        string or, from :data:`_WITHHELD_PASSWORD_MIN` characters on, its password, and one
+        that was not searched for both to its end, and cutting one at :data:`_OUTPUT_MAX`
+        bytes. ``answer`` takes a ``pbm`` command's exit status and the first key of the
+        document it prints, and prints both its streams reduced: of stdout, the document
+        ending its last line, which is all ``-o json`` promises, when it starts with that
+        key, with the errors in it as their known words (:func:`_reduce_errors`), and, when
+        the command failed, only the backup that document names or its error's known words
+        (:func:`_known_error`); of stderr, the known words of the first line
+        that starts with ``Error:``, or, for a failure without one, that its error was not
+        recognized.
+    """
+    unrecognized = shlex.quote(PBM_UNRECOGNIZED_ERROR)
+    return (
+        f"{_preamble(nonce)}"
+        "TMPDIR=$work\n"
+        f"{_read_connection()}"
+        "password=${uri#*://}\n"
+        "password=${password%%@*}\n"
+        "password=${password#*:}\n"
+        "withheld() {\n"
+        "  printf '%s\\n' \"$uri\" || return\n"
+        f'  if [ "${{#password}}" -ge {_WITHHELD_PASSWORD_MIN} ]; then '
+        "printf '%s\\n' \"$password\"; fi\n"
+        "}\n"
+        "section() {\n"
+        "  local found=\n"
+        '  report "$2"\n'
+        '  withheld | LC_ALL=C grep -caF -f - -- "$1" >/dev/null '
+        '|| found="${PIPESTATUS[*]}"\n'
+        '  if [ "$found" = "0 1" ]; then\n'
+        f'    head -c {_OUTPUT_MAX} -- "$1"\n'
+        "    printf '\\n'\n"
+        "  fi\n"
+        '  report "$3"\n'
+        "}\n"
+        f"{_known_error()}"
+        f"{_reduce_errors()}"
+        "answer() {\n"
+        "  local known line re\n"
+        "  LC_ALL=C tail -n 1 -- \"$work/pbm.out\" | LC_ALL=C sed 's/^[^{]*//' "
+        '> "$work/answer.out"\n'
+        '  : > "$work/answer.err"\n'
+        f"  line=$(head -c {_ERROR_LINE_MAX} -- \"$work/answer.out\" | tr -d '\\0')\n"
+        '  re=\'^\\{"[Ee]rror":"?(([^"\\\\]|\\\\.)*)\'\n'
+        "  if [[ $line =~ $re ]]; then\n"
+        '    known_error "${BASH_REMATCH[1]}"\n'
+        '    printf \'{"Error":"%s"}\\n\' "$known" > "$work/answer.out"\n'
+        '  elif [ "$1" -ne 0 ]; then\n'
+        '    : > "$work/answer.out"\n'
+        '    re=\'^\\{"name":"([0-9TZ:-]+)"\'\n'
+        "    if [[ $line =~ $re ]]; then\n"
+        '      printf \'{"name":"%s"}\\n\' "${BASH_REMATCH[1]}" > "$work/answer.out"\n'
+        "    fi\n"
+        '  elif [[ $line != "{\\"$2\\":"* ]] '
+        '|| ! reduce_errors "$work/answer.out" > "$work/answer.reduced"; then\n'
+        '    : > "$work/answer.out"\n'
+        "  else\n"
+        '    mv -- "$work/answer.reduced" "$work/answer.out"\n'
+        "  fi\n"
+        '  if [ "$1" -ne 0 ]; then\n'
+        "    line=$(LC_ALL=C grep -a -m 1 '^Error:' -- \"$work/pbm.err\" "
+        f"| head -c {_ERROR_LINE_MAX} | tr -d '\\0') || line=\n"
+        '    if [ -n "$line" ]; then\n'
+        "      line=${line#Error:}\n"
+        '      known_error "${line#"${line%%[![:space:]]*}"}"\n'
+        '      printf \'Error: %s\\n\' "$known" > "$work/answer.err"\n'
+        '    elif [ -s "$work/pbm.err" ]; then\n'
+        f"      printf '%s\\n' {unrecognized} > \"$work/answer.err\"\n"
+        "    fi\n"
+        "  fi\n"
+        f'  section "$work/answer.out" {StepReport.PBM_STDOUT_BEGIN} '
+        f"{StepReport.PBM_STDOUT_END}\n"
+        f'  section "$work/answer.err" {StepReport.PBM_STDERR_BEGIN} '
+        f"{StepReport.PBM_STDERR_END}\n"
+        f'  report "{StepReport.PBM_EXIT}:$1"\n'
+        "}\n"
+    )
+
+
+def _report_time(name: StepReport) -> str:
+    """Return the bash that reports the member's clock.
+
+    :param name: The report that carries the time.
+    :return: Bash that goes on without a time when the clock cannot be read.
+    """
+    return f'report "{name}:$(date +%s)"\n'
+
+
+def _run_pbm(command: str, first_key: str, *, timed: bool = False) -> str:
+    """Return the bash that runs one ``pbm`` command and prints its answer.
+
+    :param command: The command's arguments, as shell text without a value of its own.
+    :param first_key: The first key of the document the command prints.
+    :param timed: Whether to report the member's clock right before and after it.
+    :return: Bash that leaves the exit status in ``rc``.
+    """
+    return (
+        "rc=0\n"
+        f"{_report_time(StepReport.COMMAND_STARTED) if timed else ''}"
+        f"PBM_MONGODB_URI=$uri pbm {command} -o json "
+        '</dev/null >"$work/pbm.out" 2>"$work/pbm.err" || rc=$?\n'
+        f"{_report_time(StepReport.COMMAND_ENDED) if timed else ''}"
+        f'answer "$rc" {first_key}\n'
+    )
+
+
+def _name_backup(name: str) -> str:
+    """Return the bash that names the step's backup, as ``$1`` and in a report.
+
+    :param name: The backup's name, validated as a time.
+    :return: The bash.
+    """
+    return f'set -- {shlex.quote(name)}\nreport "{StepReport.BACKUP_NAME}:$1"\n'
+
+
+#: How a backup step's body ends: with a failure when ``pbm`` failed.
+_BACKUP_TAIL = 'if [ "$rc" -ne 0 ]; then exit 1; fi\n'
+
+
+def build_status_script(*, nonce: str) -> str:
+    """Render the ``pbm_status`` step's body.
+
+    Prints ``pbm status``, then, when that succeeded, PBM's log of its storage resyncs
+    with every message but the fixed texts emptied (:data:`_RESYNC_REDUCTION`). A log
+    that cannot be read prints nothing and fails nothing.
+
+    :param nonce: The dispatch's nonce.
+    :return: The body.
+    """
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_run_pbm('status', 'backups')}"
+        f"{_BACKUP_TAIL}"
+        "if PBM_MONGODB_URI=$uri pbm logs -e resync -s I -t 100 -o json "
+        '</dev/null >"$work/resync.out" 2>/dev/null; then\n'
+        f"  sed -E {shlex.quote(_RESYNC_REDUCTION)} "
+        '"$work/resync.out" > "$work/resync.json"\n'
+        f'  section "$work/resync.json" {StepReport.RESYNC_LOG_BEGIN} '
+        f"{StepReport.RESYNC_LOG_END}\n"
+        "fi\n"
+    )
+
+
+def build_backup_start_script(*, nonce: str) -> str:
+    """Render the ``pbm_backup_start`` step's body.
+
+    Runs ``pbm backup`` once, for a logical backup and without waiting for its end, and
+    prints its answer. PBM names the backup by the member's clock, so the time is
+    reported before the command, for a step stopped while it runs, and after it.
+    Re-running starts another backup.
+
+    :param nonce: The dispatch's nonce.
+    :return: The body.
+    """
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_run_pbm('backup --type=logical', 'name', timed=True)}"
+        f"{_BACKUP_TAIL}"
+    )
+
+
+def build_describe_backup_script(*, nonce: str, name: str) -> str:
+    """Render the ``pbm_describe_backup`` step's body.
+
+    :param nonce: The dispatch's nonce.
+    :param name: The backup's name, validated as a time.
+    :return: The body.
+    """
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_name_backup(name)}"
+        f"{_run_pbm('describe-backup "$1"', 'name')}"
+        f"{_BACKUP_TAIL}"
+    )
+
+
+def build_delete_backup_script(*, nonce: str, name: str) -> str:
+    """Render the ``pbm_delete_backup`` step's body.
+
+    :param nonce: The dispatch's nonce.
+    :param name: The backup's name, validated as a time.
+    :return: The body.
+    """
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_name_backup(name)}"
+        f"{_run_pbm('delete-backup --yes "$1"', 'snapshots')}"
+        f"{_BACKUP_TAIL}"
+    )
+
+
+def build_manifest_script(
+    *, nonce: str, name: str, start_ts: int, last_write_ts: int
+) -> str:
+    """Render the ``backup_manifest`` step's body.
+
+    Has ``pbm`` read the backup's namespaces from its files, for at most
+    :data:`_ARCHIVE_READ_WAIT_S` seconds, after which it is killed and its exit status
+    reported as that of a killed command, then runs :data:`_MANIFEST_QUERY` in one
+    ``mongosh`` (:func:`_run_query`) whether or not ``pbm`` could.
+
+    :param nonce: The dispatch's nonce.
+    :param name: The backup's name, validated as a time.
+    :param start_ts: When the backup started, as a Unix timestamp.
+    :param last_write_ts: The last write the backup holds, as a Unix timestamp.
+    :return: The body.
+    """
+    query = _run_query(
+        "manifest",
+        _MANIFEST_QUERY,
+        StepReport.MANIFEST_UNREADABLE,
+        env=f"{_QUERY_SINCE_VAR}={start_ts} {_QUERY_LAST_VAR}={last_write_ts} ",
+    )
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_require_mongosh()}"
+        f"{_name_backup(name)}"
+        "rc=0\n"
+        'PBM_MONGODB_URI=$uri pbm describe-backup "$1" --with-collections -o json '
+        '</dev/null >"$work/pbm.out" 2>"$work/pbm.err" &\n'
+        "pid=$! alive=yes\n"
+        f"for _ in $(seq 1 {_ARCHIVE_READ_WAIT_S}); do\n"
+        '  if ! kill -0 "$pid" 2>/dev/null; then alive=; break; fi\n'
+        "  sleep 1\n"
+        "done\n"
+        'if [ -n "$alive" ]; then kill -KILL "$pid" 2>/dev/null || true; fi\n'
+        'wait "$pid" 2>/dev/null || rc=$?\n'
+        'answer "$rc" name\n'
+        f"{query}"
+        f'section "$work/manifest.json" {StepReport.MANIFEST_BEGIN} '
+        f"{StepReport.MANIFEST_END}\n"
     )

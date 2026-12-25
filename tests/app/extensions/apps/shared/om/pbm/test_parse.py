@@ -32,15 +32,30 @@ from typing import Any
 import pytest
 
 from app.extensions.apps.shared.om.pbm import (
+    backup_status,
     is_supported_release,
     MIN_SUPPORTED_RELEASE,
+    parse_backup_start,
     parse_config,
+    parse_delete_backup,
+    parse_describe_backup,
     parse_status,
     parse_version,
+    PBM_BUSY_TEXT,
+    pbm_error_text,
+    PBM_KNOWN_ERRORS,
+    pbm_refusal,
+    PBM_UNRECOGNIZED_ERROR,
     pbm_version,
+    PbmBackupErrorCode,
+    PbmBackupReplset,
+    PbmBackupStatus,
     PbmError,
     PbmErrorKind,
+    PbmKnownError,
+    PbmRefusal,
     read_pbm_json,
+    read_pbm_trailing_json,
     storage_not_initialized,
 )
 
@@ -62,6 +77,14 @@ _CREDENTIALS_RELEASE = (2, 13, 0)
 
 #: The release at which ``pbm config`` began reporting lifecycle retention.
 _LIFECYCLE_RELEASE = (2, 16, 0)
+
+#: The release at which ``pbm describe-backup`` began reporting start and finish.
+_START_RELEASE = (2, 16, 0)
+
+#: The releases that failed to describe a backup canceled before it wrote its files.
+_CANCELED_UNREAD_RELEASES = [
+    release for release in _RELEASES if (pbm_version(release) or (0, 0, 0)) < (2, 15, 0)
+]
 
 #: The resync log fixture of every release and the synthesized missing-bucket one.
 _RESYNC_LOG = "23-logs-resync.json"
@@ -86,6 +109,17 @@ def _load(release: str, filename: str) -> dict[str, Any]:
     :return: The parsed document.
     """
     return json.loads(_read(release, filename))
+
+
+def _stderr(release: str, filename: str) -> str | None:
+    """Return the stderr recorded beside one output file, if there was any.
+
+    :param release: The release directory name, such as ``2.17.0``.
+    :param filename: The recorded output file, such as ``25-broken-backup.json``.
+    :return: The recorded stderr, or ``None``.
+    """
+    path = (_FIXTURES / release / filename).with_suffix(".err")
+    return path.read_text(encoding="utf-8") if path.exists() else None
 
 
 def _exit_code(release: str, filename: str) -> int:
@@ -231,8 +265,7 @@ def test_read_pbm_json_reads_successful_output(release: str) -> None:
 def test_read_pbm_json_reads_the_error_channel(release: str) -> None:
     """Read a failed backup's error from whichever channel the release used."""
     stdout = _read(release, "25-broken-backup.json")
-    stderr_path = _FIXTURES / release / "25-broken-backup.err"
-    stderr = stderr_path.read_text(encoding="utf-8") if stderr_path.exists() else None
+    stderr = _stderr(release, "25-broken-backup.json")
     exit_code = _exit_code(release, "25-broken-backup.json")
     assert exit_code != 0
 
@@ -471,3 +504,524 @@ def test_storage_not_initialized_reads_a_log_naming_no_failed_resync_as_false(
 def test_storage_not_initialized_is_unknown_for_a_log_not_read(document: Any) -> None:
     """Return ``None``, not ``False``, for a document that is not a log PBM printed."""
     assert storage_not_initialized(document) is None
+
+
+@pytest.mark.parametrize("release", _RELEASES)
+@pytest.mark.parametrize("filename", ["06-backup-start.json", "12-cancel-start.json"])
+def test_parse_backup_start_names_the_backup(release: str, filename: str) -> None:
+    """Read the started backup's name whichever key carries the storage beside it."""
+    document = _load(release, filename)
+    assert {"storage", "storagePath"} & document.keys()
+
+    assert parse_backup_start(document) == document["name"]
+
+
+@pytest.mark.parametrize("document", [{}, {"name": ""}, {"name": 7}, [], None])
+def test_parse_backup_start_without_a_name_is_none(document: Any) -> None:
+    """Return ``None`` rather than raising for a document that names no backup."""
+    assert parse_backup_start(document) is None
+
+
+@pytest.mark.parametrize("release", _RELEASES)
+def test_parse_describe_backup_running(release: str) -> None:
+    """Read a running backup with no size and no last write on every release."""
+    started = _load(release, "06-backup-start.json")["name"]
+
+    backup = parse_describe_backup(_load(release, "08-backup-running-describe.json"))
+
+    assert backup is not None
+    assert backup.name == started
+    assert backup.status is PbmBackupStatus.RUNNING
+    assert backup.pbm_status in {"running", "dumpDone"}
+    assert (backup.size, backup.last_write, backup.finish) == (0, None, None)
+    assert backup.has_error is False
+    assert backup.collections is None
+
+
+@pytest.mark.parametrize("release", _RELEASES)
+def test_parse_describe_backup_done(release: str) -> None:
+    """Read a finished backup's size, times, versions and member on every release."""
+    numeric = pbm_version(release)
+    assert numeric is not None
+
+    backup = parse_describe_backup(_load(release, "09-backup-done-describe.json"))
+
+    assert backup is not None
+    assert backup.status is PbmBackupStatus.DONE
+    assert backup.size > 0
+    assert backup.last_write is not None
+    assert (backup.pbm_version, backup.fcv) == (release, "7.0")
+    assert backup.mongodb_version == "7.0.48-25"
+    assert backup.replsets == (
+        PbmBackupReplset(
+            name="replicaset-single",
+            status=PbmBackupStatus.DONE,
+            node="replicaset-single-node00:27017",
+        ),
+    )
+    reports_times = numeric >= _START_RELEASE
+    assert (backup.start is not None) is reports_times
+    assert (backup.finish is not None) is reports_times
+
+
+def test_parse_describe_backup_reads_times_as_unix_seconds() -> None:
+    """Read the start, finish and last write of 2.17.0's recorded backup exactly."""
+    backup = parse_describe_backup(_load("2.17.0", "09-backup-done-describe.json"))
+
+    assert backup is not None
+    assert (backup.start, backup.finish, backup.last_write) == (
+        1796824048,
+        1796824053,
+        1796824052,
+    )
+
+
+def _canceled_describe(release: str) -> Any:
+    """Read a release's recorded description of a backup canceled while it ran.
+
+    :param release: The release directory name, such as ``2.17.0``.
+    :return: The parsed document, or the error the release gave.
+    """
+    filename = "14-cancel-describe.json"
+    return read_pbm_json(
+        _exit_code(release, filename),
+        _read(release, filename),
+        _stderr(release, filename),
+    )
+
+
+@pytest.mark.parametrize("release", _CANCELED_UNREAD_RELEASES)
+def test_an_older_release_cannot_describe_a_canceled_backup(release: str) -> None:
+    """Read the error releases before 2.15.0 give, which names no known refusal."""
+    result = _canceled_describe(release)
+
+    assert isinstance(result, PbmError)
+    assert result.message == "get snapshot size: missed file"
+    assert pbm_refusal(result) is PbmRefusal.OTHER
+
+
+@pytest.mark.parametrize(
+    "release", [r for r in _RELEASES if r not in _CANCELED_UNREAD_RELEASES]
+)
+def test_parse_describe_backup_canceled(release: str) -> None:
+    """Read a canceled backup with its error flagged and never quoted."""
+    backup = parse_describe_backup(_canceled_describe(release))
+
+    assert backup is not None
+    assert backup.status is PbmBackupStatus.CANCELED
+    assert backup.has_error is True
+    assert "context canceled" not in repr(backup)
+
+
+def test_parse_describe_backup_merges_the_archives_collections() -> None:
+    """Merge every replica set's namespaces, sorted and without repeats."""
+    document = _load("2.17.0", "09-backup-done-describe.json")
+    replset = document["replsets"][0]
+    document["replsets"] = [
+        replset | {"collections": ["shop.orders", "shop.items"]},
+        replset | {"collections": ["shop.items", 7]},
+    ]
+
+    backup = parse_describe_backup(document)
+
+    assert backup is not None
+    assert backup.collections == ("shop.items", "shop.orders")
+
+
+@pytest.mark.parametrize(
+    "document", [{}, [], None, {"name": "x"}, {"status": "done"}, {"name": 1}]
+)
+def test_parse_describe_backup_without_a_backup_is_none(document: Any) -> None:
+    """Return ``None`` rather than raising for a document that describes no backup."""
+    assert parse_describe_backup(document) is None
+
+
+@pytest.mark.parametrize(
+    ("word", "status"),
+    [
+        ("done", PbmBackupStatus.DONE),
+        ("canceled", PbmBackupStatus.CANCELED),
+        ("error", PbmBackupStatus.ERROR),
+        ("running", PbmBackupStatus.RUNNING),
+        ("starting", PbmBackupStatus.RUNNING),
+        ("dumpDone", PbmBackupStatus.RUNNING),
+        ("a later release's word", PbmBackupStatus.RUNNING),
+        (None, PbmBackupStatus.RUNNING),
+    ],
+)
+def test_backup_status_ends_only_on_a_known_word(
+    word: str | None, status: PbmBackupStatus
+) -> None:
+    """Read any word that does not end a backup as still running."""
+    assert backup_status(word) is status
+
+
+@pytest.mark.parametrize("release", _RELEASES)
+def test_parse_delete_backup_reads_the_list_after_the_text(release: str) -> None:
+    """Read what PBM still lists from output that mixes text and one JSON line."""
+    stdout = _read(release, "20-delete-backup.json")
+    deleted = _load(release, "06-backup-start.json")["name"]
+    assert deleted in stdout
+
+    left = parse_delete_backup(read_pbm_trailing_json(0, stdout, None))
+
+    assert left is not None
+    assert deleted not in left
+    assert set(left) == {
+        entry["name"]
+        for entry in json.loads(stdout.splitlines()[-1])["snapshots"] or []
+    }
+
+
+def test_a_delete_still_in_progress_lists_nothing() -> None:
+    """Read PBM's message that the delete still runs as no list, not an empty one."""
+    stdout = (
+        'Snapshots:\n - "2026-12-09T13:47:28Z"\nWaiting for delete to be done ....'
+        '{"msg":"Operation is still in progress, please check status in a while"}'
+    )
+
+    document = read_pbm_trailing_json(0, stdout, None)
+
+    assert document == {
+        "msg": "Operation is still in progress, please check status in a while"
+    }
+    assert parse_delete_backup(document) is None
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr"),
+    [
+        ('Snapshots:\n - "x"\nWaiting ..{"Error":"operation stale"}\n', None),
+        ('Snapshots:\n - "x"\nWaiting ..', "Error: operation stale\n"),
+    ],
+    ids=["stdout-form", "stderr-form"],
+)
+def test_a_failed_delete_reads_its_error_after_the_text(
+    stdout: str, stderr: str | None
+) -> None:
+    """Read a delete's error from either channel, past the text printed before it."""
+    result = read_pbm_trailing_json(1, stdout, stderr)
+
+    assert isinstance(result, PbmError)
+    assert result.message == "operation stale"
+
+
+@pytest.mark.parametrize("stdout", ["", None, "Snapshots:\n - x\nWaiting ..[done]\n"])
+def test_a_delete_without_a_document_is_bad_output(stdout: str | None) -> None:
+    """Refuse a successful delete's output that ends without a JSON object."""
+    result = read_pbm_trailing_json(0, stdout, None)
+
+    assert isinstance(result, PbmError)
+    assert result.kind is PbmErrorKind.BAD_OUTPUT
+
+
+@pytest.mark.parametrize("release", _RELEASES)
+def test_parse_status_names_the_running_backup_and_lists_it(release: str) -> None:
+    """Name the running backup and list its snapshot, unfinished and without a size."""
+    started = _load(release, "06-backup-start.json")["name"]
+
+    status = parse_status(_load(release, "07-backup-running-status.json"))
+
+    assert status.running is not None
+    assert status.running.name == started
+    listed = {snapshot.name: snapshot for snapshot in status.snapshots}
+    assert len(listed) == status.backup_count
+    assert backup_status(listed[started].status) is PbmBackupStatus.RUNNING
+    assert listed[started].size is None
+
+
+@pytest.mark.parametrize("release", _RELEASES)
+def test_parse_status_lists_a_finished_backup(release: str) -> None:
+    """List a finished backup with its type, size, restore point and release."""
+    described = parse_describe_backup(_load(release, "09-backup-done-describe.json"))
+    assert described is not None
+
+    status = parse_status(_load(release, "11-backup-done-status.json"))
+
+    snapshot = next(s for s in status.snapshots if s.name == described.name)
+    assert (snapshot.status, snapshot.backup_type) == ("done", "logical")
+    assert snapshot.size == described.size
+    assert snapshot.restore_to == described.last_write
+    assert snapshot.pbm_version == release
+    assert snapshot.error_code is None
+
+
+@pytest.mark.parametrize("release", _RELEASES)
+def test_a_recorded_full_backup_is_not_selective(release: str) -> None:
+    """Read a full backup of every release, which lists no namespaces, as not selective."""
+    described = parse_describe_backup(_load(release, "09-backup-done-describe.json"))
+    listed = parse_status(_load(release, "11-backup-done-status.json")).snapshots
+
+    assert described is not None
+    assert described.selective is False
+    assert {snapshot.selective for snapshot in listed} == {False}
+
+
+@pytest.mark.parametrize(
+    ("namespaces", "selective"),
+    [
+        (["shop.*"], True),
+        (["*.*", "shop.orders"], True),
+        (["*.*"], False),
+        ([""], False),
+        ([], False),
+        (None, False),
+        ("shop.*", None),
+        ([1], None),
+    ],
+)
+def test_a_backup_of_listed_namespaces_is_selective(
+    namespaces: Any, *, selective: bool | None
+) -> None:
+    """Tell a selective backup as PBM does, and leave a list it cannot read unknown."""
+    status = _load("2.17.0", "11-backup-done-status.json")
+    status["backups"]["snapshot"][0]["nss"] = namespaces
+    document = _load("2.17.0", "09-backup-done-describe.json")
+    described = parse_describe_backup(document | {"namespaces": namespaces})
+
+    assert parse_status(status).snapshots[0].selective is selective
+    assert described is not None
+    assert described.selective is selective
+
+
+#: Each error ``pbm status`` works out for a backup, as PBM 2.17.0 writes it.
+_STATUS_ERRORS = [
+    (
+        "Backup stuck at `running` stage, last beat ts: 1798128156",
+        PbmBackupErrorCode.STALLED,
+    ),
+    (
+        'backup FCV "6.0" is incompatible with the running mongo FCV "7.0"',
+        PbmBackupErrorCode.INCOMPATIBLE,
+    ),
+    (
+        (
+            'backup mongo version "v6.0" is incompatible with the running mongo version '
+            '"v7.0"'
+        ),
+        PbmBackupErrorCode.INCOMPATIBLE,
+    ),
+    (
+        "backup version (v2.0.0) is not compatible with PBM v2.17.0",
+        PbmBackupErrorCode.INCOMPATIBLE,
+    ),
+    (
+        (
+            "Backup doesn't match current cluster topology - it has different replica set "
+            "names. Extra shards in the backup will cause this, for a simple example. The "
+            "extra/unknown replica set names found in the backup are: rs9"
+        ),
+        PbmBackupErrorCode.INCOMPATIBLE,
+    ),
+    (
+        "Backup has no data for the config server or sole replicaset",
+        PbmBackupErrorCode.INCOMPATIBLE,
+    ),
+    ("some of pbm-agents were lost during the backup", PbmBackupErrorCode.FAILED),
+    ("backup stuck, last beat ts: 1798128156", PbmBackupErrorCode.FAILED),
+    ("dump: Backup stuck at `running` stage", PbmBackupErrorCode.FAILED),
+    (PBM_UNRECOGNIZED_ERROR, PbmBackupErrorCode.FAILED),
+    (None, PbmBackupErrorCode.FAILED),
+]
+
+
+@pytest.mark.parametrize(("error", "code"), _STATUS_ERRORS)
+def test_a_listed_backups_error_names_its_code(
+    error: str | None, code: PbmBackupErrorCode
+) -> None:
+    """Tell a stalled and an incompatible backup from a failed one, by PBM's texts."""
+    status = _load("2.17.0", "11-backup-done-status.json")
+    status["backups"]["snapshot"][0] |= {"status": "error", "error": error}
+
+    assert parse_status(status).snapshots[0].error_code is code
+
+
+@pytest.mark.parametrize("word", ["done", "running", "canceled", None])
+def test_only_a_backup_in_error_has_an_error_code(word: str | None) -> None:
+    """Give no code for another status, whatever text comes with it."""
+    status = _load("2.17.0", "11-backup-done-status.json")
+    status["backups"]["snapshot"][0] |= {"status": word, "error": "Backup stuck at"}
+
+    assert parse_status(status).snapshots[0].error_code is None
+
+
+#: The error each release recorded for a backup on a storage it could not reach.
+_BROKEN_BACKUP_REFUSALS = {
+    "2.8.0": PbmRefusal.NOT_SENT,
+    "2.9.1": PbmRefusal.BACKUP_UNREAD,
+    "2.11.0": PbmRefusal.BUSY,
+}
+
+
+@pytest.mark.parametrize("release", _RELEASES)
+def test_a_recorded_failed_start_names_its_refusal(release: str) -> None:
+    """Tell a busy cluster and an unread record from a definite refusal."""
+    filename = "25-broken-backup.json"
+
+    error = read_pbm_json(
+        _exit_code(release, filename),
+        _read(release, filename),
+        _stderr(release, filename),
+    )
+
+    assert isinstance(error, PbmError)
+    assert pbm_refusal(error) is _BROKEN_BACKUP_REFUSALS.get(release, PbmRefusal.OTHER)
+
+
+@pytest.mark.parametrize(
+    ("message", "refusal"),
+    [
+        (
+            "another operation in progress, Snapshot backup/6b [rs0/node:27017]",
+            PbmRefusal.BUSY,
+        ),
+        ("no config set. Set config with <pbm config>", PbmRefusal.NOT_CONFIGURED),
+        (
+            (
+                "backup cannot be deleted: check pitr requirements: get config: "
+                "missed config"
+            ),
+            PbmRefusal.NOT_CONFIGURED,
+        ),
+        ("get backup meta: get backup meta: not found", PbmRefusal.BACKUP_NOT_FOUND),
+        (
+            "get backup metadata: get backup meta: not found",
+            PbmRefusal.BACKUP_NOT_FOUND,
+        ),
+        ("check read access: bucket not found", PbmRefusal.OTHER),
+        ("backup cannot be deleted: backup is in progress", PbmRefusal.BACKUP_RUNNING),
+        (
+            (
+                "backup cannot be deleted: cannot delete the last PITR base "
+                "snapshot while PITR is enabled"
+            ),
+            PbmRefusal.PITR_BASE,
+        ),
+        (
+            "wait for backup status: no progress from leader, backup metadata not found",
+            PbmRefusal.START_UNCONFIRMED,
+        ),
+        (
+            "no confirmation that backup has successfully started. Replsets status:\n",
+            PbmRefusal.START_UNCONFIRMED,
+        ),
+        (
+            "send command: (NotWritablePrimary) not primary",
+            PbmRefusal.START_UNCONFIRMED,
+        ),
+        (
+            "wait for backup status: get backup metadata: not found",
+            PbmRefusal.BACKUP_UNREAD,
+        ),
+        (
+            "wait for backup status: read cluster time: EOF",
+            PbmRefusal.START_UNCONFIRMED,
+        ),
+        (
+            'wait for backup status: backup stuck at "starting" status, last heartbeat: 9',
+            PbmRefusal.START_UNCONFIRMED,
+        ),
+        ("connect to mongodb: server selection timeout", PbmRefusal.NOT_SENT),
+        (
+            "backup cannot be deleted: check pitr requirements: EOF",
+            PbmRefusal.NOT_SENT,
+        ),
+        ("schedule delete: EOF", PbmRefusal.OTHER),
+        ("wait for backup status: storage is full", PbmRefusal.OTHER),
+    ],
+)
+def test_pbm_refusal_reads_pbms_fixed_texts(message: str, refusal: PbmRefusal) -> None:
+    """Name each refusal by the text PBM's source gives it, and nothing else."""
+    error = PbmError(kind=PbmErrorKind.COMMAND_ERROR, message=message)
+
+    assert pbm_refusal(error) is refusal
+
+
+@pytest.mark.parametrize("known", PBM_KNOWN_ERRORS, ids=lambda known: known.text)
+def test_the_kept_words_of_an_error_say_the_same(known: PbmKnownError) -> None:
+    """Read an error reduced to its fixed words as the refusal the whole error names."""
+    error = read_pbm_json(1, "", f"Error: {known.text}\n")
+
+    assert isinstance(error, PbmError)
+    assert pbm_refusal(error) is known.refusal
+
+
+def test_an_unrecognized_error_names_no_refusal() -> None:
+    """Read the words that stand for any other error as no known refusal."""
+    error = read_pbm_json(1, "", f"Error: {PBM_UNRECOGNIZED_ERROR}\n")
+
+    assert isinstance(error, PbmError)
+    assert pbm_refusal(error) is PbmRefusal.OTHER
+
+
+def test_an_error_after_a_warning_is_read() -> None:
+    """Read the error PBM prints after its warning of an untested MongoDB release."""
+    stderr = (
+        "WARNING: This PBM works with MongoDB and PSMDB v7.0, v8.0 and you are "
+        "running v6.0. Please upgrade your MongoDB to a supported version.\n"
+        "Error: get backup meta: get backup meta: not found\n"
+        "Error: a later line\n"
+    )
+
+    error = read_pbm_json(1, "", stderr)
+
+    assert isinstance(error, PbmError)
+    assert error.message == "get backup meta: get backup meta: not found"
+    assert pbm_refusal(error) is PbmRefusal.BACKUP_NOT_FOUND
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "text"),
+    [
+        ('{"Error":"EOF"}', "Error: later", "EOF"),
+        ('{"error":"another operation in progress"}', None, PBM_BUSY_TEXT),
+        ('{"name":"2026-12-24T10:00:00Z"}', "Error: EOF", "EOF"),
+        ('{"name":"2026-12-24T10:00:00Z"}', "", None),
+        ("half a docu", "Terminated", None),
+        (None, None, None),
+    ],
+    ids=["document", "busy-document", "stderr", "another-document", "neither", "none"],
+)
+def test_only_pbms_own_error_is_an_error_text(
+    stdout: str | None, stderr: str | None, text: str | None
+) -> None:
+    """Return the text PBM marks as an error, and nothing for other output."""
+    assert pbm_error_text(stdout, stderr) == text
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize(
+    "stdout",
+    ["[" * 200_000, '{"size":' + "9" * 5000 + "}"],
+    ids=["deep", "long-number"],
+)
+def test_a_document_python_cannot_read_is_an_error(stdout: str, exit_code: int) -> None:
+    """Return an error for JSON past the interpreter's limits instead of raising."""
+    kinds = {0: PbmErrorKind.BAD_OUTPUT, 1: PbmErrorKind.COMMAND_ERROR}
+
+    result = read_pbm_json(exit_code, stdout, None)
+
+    assert isinstance(result, PbmError)
+    assert result.kind is kinds[exit_code]
+
+
+def test_pbm_refusal_reads_the_busy_document_older_releases_print() -> None:
+    """Read the lowercase ``error`` document releases up to 2.8.0 print when busy."""
+    stdout = json.dumps(
+        {"error": "another operation in progress", "operation": {"type": "backup"}}
+    )
+
+    error = read_pbm_json(1, stdout, None)
+
+    assert isinstance(error, PbmError)
+    assert pbm_refusal(error) is PbmRefusal.BUSY
+
+
+def test_a_status_without_a_configuration_is_refused_as_not_configured() -> None:
+    """Name a status section's missing configuration as the start's own is named."""
+    filename = "27-unconfigured-backups-status.json"
+
+    error = read_pbm_json(1, _read("2.17.0", filename), _stderr("2.17.0", filename))
+
+    assert isinstance(error, PbmError)
+    assert pbm_refusal(error) is PbmRefusal.NOT_CONFIGURED

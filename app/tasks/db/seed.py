@@ -41,10 +41,13 @@ from app.tasks.crud import TaskManager
 from app.tasks.db import get_async_session_maker
 from app.tasks.db.engine import engine
 from app.tasks.execution.executors.nomad.constants import (
+    ALLOCATION_LOST_AFTER,
     CHECK_NOMAD_CERT_EXPIRY_TASK_NAME,
     SYNC_FINISHING_TASKS_TASK_NAME,
 )
 from app.tasks.execution.executors.nomad.steps import (
+    ALREADY_STARTED_EXIT_CODE,
+    CLAIM_FAILED_EXIT_CODE,
     LAUNCH_CHECK_EXIT_CODE,
     LOG_CAPTURE_HOLD_DEFAULT_SECONDS,
     NomadStep,
@@ -88,6 +91,36 @@ STALENESS_PREAMBLE_SHELL = (
     "fi"
 )
 
+#: POSIX sh that lets only one allocation of a dispatched job start on a host.
+#:
+#: Nomad places another one when a script failed while its host was away, whatever the
+#: job says. The first allocation leaves a symbolic link that names it, made by ``ln``
+#: in one step. The same allocation passes again, as Nomad restarts it after a reboot.
+#: Without a claim nothing starts: Nomad's own files need the same disk.
+#:
+#: The links are beside the client's allocation directory, in a directory only the user
+#: Nomad runs as can enter. That is Nomad's data directory, unless the client sets an
+#: ``alloc_dir`` of its own. A link goes when it is twice as old as Nomad keeps a
+#: disconnected allocation and its allocation is gone, 100 at most in one run.
+CLAIM_RUN_SHELL = (
+    'if [ -n "$NOMAD_JOB_PARENT_ID" ]; then allocs="${NOMAD_ALLOC_DIR}/../.."; '
+    'claims="$(cd "$allocs/.." && pwd -P)/pmm-extensions-claims"; '
+    'claim="$claims/$(printf %s "$NOMAD_JOB_ID" | tr / _ | tail -c 200)"; '
+    'error=$(mkdir -p -m 700 "$claims" 2>&1; ln -s "$NOMAD_ALLOC_ID" "$claim" 2>&1); '
+    'case "$(readlink "$claim")" in "$NOMAD_ALLOC_ID") ;; '
+    '"") echo "EXTENSIONS_CLAIM_FAILED: directory=$claims error=$error"; '
+    f"exit {CLAIM_FAILED_EXIT_CODE};; "
+    '*) echo "EXTENSIONS_ALREADY_STARTED: allocation=$(readlink "$claim")"; '
+    f"exit {ALREADY_STARTED_EXIT_CODE};; esac; "
+    f'find "$claims" -type l -mtime +{2 * ALLOCATION_LOST_AFTER.days} 2>/dev/null '
+    '| head -n 100 | while read -r old; do [ -d "$allocs/$(readlink "$old")" ] || rm -f "$old"; '
+    "done; fi"
+)
+
+#: What every step that may act on the host runs first. The claim comes before the
+#: staleness check, since a second allocation is often late too and is not ``STALE``.
+_START_CHECK_SHELL = f"{CLAIM_RUN_SHELL}; {STALENESS_PREAMBLE_SHELL}"
+
 _CHECK_STALENESS_TASK = {
     "Name": NomadStep.CHECK_STALENESS,
     "Lifecycle": {"hook": "prestart", "sidecar": False},
@@ -95,7 +128,7 @@ _CHECK_STALENESS_TASK = {
     "User": "",
     "Config": {
         "command": "sh",
-        "args": ["-c", STALENESS_PREAMBLE_SHELL],
+        "args": ["-c", _START_CHECK_SHELL],
     },
     "Meta": {},
     "RestartPolicy": {"Attempts": 0, "Mode": "fail"},
@@ -385,6 +418,17 @@ _LOG_CAPTURE_HOLD_TASK = {
 
 _LOG_CAPTURE_HOLD_META_OPTIONAL = ["log_capture_hold_seconds"]
 
+#: Keep Nomad from running a script again when its host is out of reach for a while.
+#:
+#: ``Replace`` alone is not enough: with no ``LostAfter`` Nomad gives the allocation
+#: up as lost right after it becomes ``unknown``, and places a second one once the host
+#: is back. The executor ends such a run before that time is up. Nomad takes the
+#: duration in nanoseconds.
+_DISCONNECT_STRATEGY = {
+    "Replace": False,
+    "LostAfter": int(ALLOCATION_LOST_AFTER.total_seconds()) * 10**9,
+}
+
 NOMAD_RUN_COMMAND = {
     "ID": "run-command",
     "Name": "run-command",
@@ -411,6 +455,7 @@ NOMAD_RUN_COMMAND = {
             "Name": "execution",
             "RestartPolicy": {"Attempts": 0, "Mode": "fail"},
             "ReschedulePolicy": {"Attempts": 0},
+            "Disconnect": deepcopy(_DISCONNECT_STRATEGY),
             "Tasks": [
                 deepcopy(_CHECK_STALENESS_TASK),
                 _check_launchable_task("command", allow_strip=False),
@@ -467,8 +512,8 @@ NOMAD_RUN_PYTHON = {
         {
             "Name": "execution",
             "RestartPolicy": {"Attempts": 0, "Mode": "fail"},
-            "PreventRescheduleOnLost": True,
             "ReschedulePolicy": {"Attempts": 0},
+            "Disconnect": deepcopy(_DISCONNECT_STRATEGY),
             "Tasks": [
                 deepcopy(_CHECK_STALENESS_TASK),
                 {
@@ -481,7 +526,7 @@ NOMAD_RUN_PYTHON = {
                         "args": [
                             "-c",
                             (
-                                f"{STALENESS_PREAMBLE_SHELL}; "
+                                f"{_START_CHECK_SHELL}; "
                                 "python3 -m venv --copies ${NOMAD_ALLOC_DIR}/venv;"
                                 "${NOMAD_ALLOC_DIR}/venv/bin/pip install -r requirements.txt"
                             ),
@@ -579,6 +624,7 @@ NOMAD_EXEC_ARTIFACT = {
         {
             "Name": "execution",
             "ReschedulePolicy": {"Attempts": 0},
+            "Disconnect": deepcopy(_DISCONNECT_STRATEGY),
             "Tasks": [
                 deepcopy(_CHECK_STALENESS_TASK),
                 _check_launchable_task("interpreter", allow_strip=True),
@@ -661,8 +707,8 @@ NOMAD_EXEC_PYTHON_ARTIFACT = {
         {
             "Name": "execution",
             "RestartPolicy": {"Attempts": 0, "Mode": "fail"},
-            "PreventRescheduleOnLost": True,
             "ReschedulePolicy": {"Attempts": 0},
+            "Disconnect": deepcopy(_DISCONNECT_STRATEGY),
             "Tasks": [
                 deepcopy(_CHECK_STALENESS_TASK),
                 _check_launchable_task(
@@ -680,7 +726,7 @@ NOMAD_EXEC_PYTHON_ARTIFACT = {
                         "args": [
                             "-c",
                             (
-                                f"{STALENESS_PREAMBLE_SHELL}; "
+                                f"{_START_CHECK_SHELL}; "
                                 f"{_VENV_BUILDER_COMMAND} -m venv --copies "
                                 "${NOMAD_ALLOC_DIR}/venv;"
                                 "${NOMAD_ALLOC_DIR}/venv/bin/pip install -r requirements.txt"
