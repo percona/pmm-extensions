@@ -103,6 +103,8 @@ from app.tasks.execution.executors.nomad.models import (
     RAW_EXEC_DRIVER,
 )
 from app.tasks.execution.executors.nomad.steps import (
+    ALREADY_STARTED_EXIT_CODE,
+    CLAIM_FAILED_EXIT_CODE,
     LAUNCH_CHECK_EXIT_CODE,
     NomadStep,
 )
@@ -4321,6 +4323,174 @@ class TestSyncTaskHistoryAbsentHost:
             )
 
             assert _build_executor()._is_disconnect_timer("gone", {}) is False
+
+    @pytest.mark.parametrize("step", [NomadStep.CHECK_STALENESS, NomadStep.PREPARE_ENV])
+    @pytest.mark.asyncio
+    async def test_refused_second_allocation_ends_lost(self, step: NomadStep) -> None:
+        """Assert a run that had started already is neither a success nor a failure.
+
+        :param step: The step that refused the allocation. Nomad kills the other.
+        """
+        result, _ = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE,
+            job={"Status": NOMAD_DEAD_JOB_STATUS},
+            ClientStatus=NomadAllocStatusEnum.FAILED,
+            FollowupEvalID="",
+            TaskStates={
+                step: {
+                    "State": "dead",
+                    "Failed": True,
+                    "Events": [
+                        {"Type": "Terminated", "ExitCode": ALREADY_STARTED_EXIT_CODE}
+                    ],
+                }
+            },
+        )
+
+        assert result.status == TaskHistoryStatusEnum.LOST
+        assert result.failure_reason == (
+            "The run had already started on the host and was not started again, so its "
+            "outcome is unknown."
+        )
+
+    @pytest.mark.parametrize(
+        ("job", "desired", "status"),
+        [
+            ({}, "stop", TaskHistoryStatusEnum.LOST),
+            ({}, "run", TaskHistoryStatusEnum.SUCCESS),
+            ({"Stop": True}, "stop", TaskHistoryStatusEnum.STOPPED),
+        ],
+        ids=["replaced", "kept", "job-stopped"],
+    )
+    @pytest.mark.parametrize(
+        ("client_status", "steps", "job_status"),
+        [
+            (NomadAllocStatusEnum.RUNNING, ENDED_SCRIPT_STATES, "running"),
+            (
+                NomadAllocStatusEnum.COMPLETE,
+                {NomadStep.RUN_SCRIPT: ENDED_SCRIPT_STATES[NomadStep.RUN_SCRIPT]},
+                NOMAD_DEAD_JOB_STATUS,
+            ),
+        ],
+        ids=["hold-running", "no-hold-step"],
+    )
+    @pytest.mark.asyncio
+    async def test_replaced_allocation_is_no_success(
+        self,
+        client_status: NomadAllocStatusEnum,
+        steps: dict[str, Any],
+        job_status: str,
+        job: dict[str, Any],
+        desired: str,
+        status: TaskHistoryStatusEnum,
+    ) -> None:
+        """Assert steps Nomad killed to replace the allocation prove no success.
+
+        :param client_status: What the host says of the allocation.
+        :param steps: What the host says of the steps. A job sent before the hold
+            step existed has none.
+        :param job_status: The status of the job.
+        :param job: Fields to replace on the job.
+        :param desired: What Nomad wants of the allocation.
+        :param status: The status the row ends with.
+        """
+        result, _ = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE,
+            job={"Status": job_status} | job,
+            ClientStatus=client_status,
+            DesiredStatus=desired,
+            FollowupEvalID="",
+            TaskStates=steps,
+        )
+
+        assert result.status == status
+
+    @pytest.mark.parametrize(
+        ("events", "status"),
+        [
+            (["Started", "Terminated"], TaskHistoryStatusEnum.SUCCESS),
+            (["Started", "Killing", "Terminated"], TaskHistoryStatusEnum.LOST),
+            (["Started"], TaskHistoryStatusEnum.LOST),
+        ],
+        ids=["ended", "killed", "end-not-recorded"],
+    )
+    @pytest.mark.asyncio
+    async def test_replaced_allocation_keeps_a_known_outcome(
+        self, events: list[str], status: TaskHistoryStatusEnum
+    ) -> None:
+        """Assert a script that ended before Nomad stopped it keeps its success.
+
+        :param events: What Nomad recorded of the script.
+        :param status: The status the row ends with.
+        """
+        script = ENDED_SCRIPT_STATES[NomadStep.RUN_SCRIPT] | {
+            "Events": [{"Type": event, "ExitCode": 0} for event in events]
+        }
+        result, _ = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE,
+            ClientStatus=NomadAllocStatusEnum.RUNNING,
+            DesiredStatus="stop",
+            FollowupEvalID="",
+            TaskStates=ENDED_SCRIPT_STATES | {NomadStep.RUN_SCRIPT: script},
+        )
+
+        assert result.status == status
+
+    @pytest.mark.parametrize("step", [NomadStep.CHECK_STALENESS, NomadStep.PREPARE_ENV])
+    @pytest.mark.asyncio
+    async def test_failed_claim_has_a_reason_of_its_own(self, step: NomadStep) -> None:
+        """Assert a host that cannot store the claim is not a script that failed.
+
+        :param step: The step that could not make the claim.
+        """
+        result, _ = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE,
+            job={"Status": NOMAD_DEAD_JOB_STATUS},
+            ClientStatus=NomadAllocStatusEnum.FAILED,
+            FollowupEvalID="",
+            TaskStates={
+                step.value: {
+                    "State": "dead",
+                    "Failed": True,
+                    "Events": [
+                        {"Type": "Terminated", "ExitCode": CLAIM_FAILED_EXIT_CODE}
+                    ],
+                }
+            },
+        )
+
+        assert result.status == TaskHistoryStatusEnum.FAILED
+        assert result.failure_reason == (
+            f"Step '{step}' failed (exit code {CLAIM_FAILED_EXIT_CODE}): the host could "
+            "not record that the run started, so nothing was run."
+        )
+
+    @pytest.mark.parametrize(
+        "events",
+        [
+            None,
+            7,
+            [None, "Terminated"],
+            [{"Type": ["Terminated"]}],
+        ],
+        ids=["none", "number", "text-events", "list-type"],
+    )
+    @pytest.mark.asyncio
+    async def test_malformed_events_prove_no_success(self, events: object) -> None:
+        """Assert events of another shape end the row instead of breaking its sync.
+
+        :param events: What Nomad sent as the script's events.
+        """
+        script = ENDED_SCRIPT_STATES[NomadStep.RUN_SCRIPT] | {"Events": events}
+        result, _ = await self._sync(
+            outage=ABSENT_HOST_SHORT_OUTAGE,
+            ClientStatus=NomadAllocStatusEnum.RUNNING,
+            DesiredStatus="stop",
+            FollowupEvalID="",
+            TaskStates=ENDED_SCRIPT_STATES | {NomadStep.RUN_SCRIPT: script},
+        )
+
+        assert result.status == TaskHistoryStatusEnum.LOST
 
     @pytest.mark.asyncio
     async def test_lost_allocation_does_not_follow_the_timer(self) -> None:

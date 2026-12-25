@@ -91,6 +91,8 @@ from app.tasks.execution.executors.nomad.log_follow import (
     SUBSCRIBER_BACKLOG,
 )
 from app.tasks.execution.executors.nomad.steps import (
+    ALREADY_STARTED_EXIT_CODE,
+    CLAIM_FAILED_EXIT_CODE,
     LAUNCH_CHECK_EXIT_CODE,
     LOG_CAPTURE_HOLD_DEFAULT_SECONDS,
     NomadStep,
@@ -630,8 +632,67 @@ def _detect_unlaunchable(task_states: dict[str, Any] | None) -> bool:
     )
 
 
+def _detect_start_check_exit(alloc: dict[str, Any], exit_code: int) -> bool:
+    """Return whether the check that only one allocation starts the run aborted it.
+
+    :param alloc: The allocation details from Nomad.
+    :param exit_code: The sentinel exit code to look for.
+    :return: ``True`` when a step that checks aborted with that code. ``prepare-env``
+        checks too, and whichever is first makes Nomad kill the other.
+    """
+    return any(
+        _detect_step_sentinel(
+            _alloc_task_states(alloc), task_name=step, exit_code=exit_code
+        )
+        for step in (NomadStep.CHECK_STALENESS, NomadStep.PREPARE_ENV)
+    )
+
+
+def _has_ended_by_itself(step_state: dict[str, Any]) -> bool:
+    """Return whether a step ended before Nomad came to stop it.
+
+    A step that Nomad kills is not marked failed, so its state alone looks like that
+    of a step that ended well.
+
+    :param step_state: The step's entry in the allocation's ``TaskStates``.
+    :return: ``True`` when Nomad recorded its end and never set out to kill it.
+    """
+    recorded = step_state.get("Events")
+    if not isinstance(recorded, list):
+        return False
+    events = [event.get("Type") for event in recorded if isinstance(event, dict)]
+    return "Terminated" in events and "Killing" not in events
+
+
+def _lost_if_replaced[StatusT: TaskHistoryStatusEnum | None](
+    status: StatusT, alloc: dict[str, Any]
+) -> StatusT | TaskHistoryStatusEnum:
+    """Return a run's status, with no unproven success of a replaced allocation.
+
+    Nomad stops an allocation either with its job, whose run is then ``STOPPED`` and
+    not a success, or to replace it. A replaced run of a job that runs share is ``LOST``
+    even when the replacement succeeds.
+
+    :param status: The status the run has otherwise.
+    :param alloc: The allocation details from Nomad.
+    :return: ``LOST`` for the success of a replaced allocation with a producing step
+        that did not end by itself; ``status`` otherwise.
+    """
+    if (
+        status is TaskHistoryStatusEnum.SUCCESS
+        and alloc.get("DesiredStatus") == "stop"
+        and not all(
+            _has_ended_by_itself(_alloc_step_state(alloc, step))
+            for step in _alloc_task_states(alloc)
+            if NomadStep.is_persistable(step)
+        )
+    ):
+        return TaskHistoryStatusEnum.LOST
+    return status
+
+
 def _sentinel_status(
-    *, stale_skip: bool, unlaunchable: bool
+    *, stale_skip: bool, unlaunchable: bool, already_started: bool
 ) -> TaskHistoryStatusEnum | None:
     """Return the terminal status a prestart sentinel abort implies, if any.
 
@@ -642,10 +703,13 @@ def _sentinel_status(
 
     :param stale_skip: Whether the staleness preamble aborted the run.
     :param unlaunchable: Whether the launch check aborted the run.
+    :param already_started: Whether another allocation had started the run.
     :return: The status to stamp, or ``None`` when no sentinel fired.
     """
     if stale_skip:
         return TaskHistoryStatusEnum.STALE
+    if already_started:
+        return TaskHistoryStatusEnum.LOST
     if unlaunchable:
         return TaskHistoryStatusEnum.UNLAUNCHABLE
     return None
@@ -732,7 +796,14 @@ def _terminal_status_reason(
     :return: The reason to store, or ``None`` when the status carries none.
     """
     if status == TaskHistoryStatusEnum.FAILED:
-        return failed_step_reason(alloc)
+        reason = failed_step_reason(alloc)
+        if reason and _detect_start_check_exit(alloc, CLAIM_FAILED_EXIT_CODE):
+            return f"{reason.removesuffix('.')}: {_CLAIM_FAILED_REASON}"
+        return reason
+    if status == TaskHistoryStatusEnum.LOST and _detect_start_check_exit(
+        alloc, ALREADY_STARTED_EXIT_CODE
+    ):
+        return _ALREADY_STARTED_REASON
     summary = status.operator_summary()
     return f"{summary[:1].upper()}{summary[1:]}." if summary else None
 
@@ -847,6 +918,13 @@ class NomadEvalStatusEnum(StrEnum):
     CANCELED = "canceled"
 
 
+_ALREADY_STARTED_REASON = (
+    "The run had already started on the host and was not started again, so its outcome "
+    "is unknown."
+)
+_CLAIM_FAILED_REASON = (
+    "the host could not record that the run started, so nothing was run."
+)
 _ABSENT_HOST_REASON = (
     "The host did not reconnect in time, so the outcome of the run is unknown."
 )
@@ -2477,7 +2555,11 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
             behind a live hold step.
         """
         task_states = _alloc_task_states(alloc)
-        sentinel = _sentinel_status(stale_skip=stale_skip, unlaunchable=unlaunchable)
+        sentinel = _sentinel_status(
+            stale_skip=stale_skip,
+            unlaunchable=unlaunchable,
+            already_started=_detect_start_check_exit(alloc, ALREADY_STARTED_EXIT_CODE),
+        )
         if capture_hold_ready:
             self._stamp_finished_at(queue_item, alloc)
             if sentinel is not None:
@@ -2487,6 +2569,7 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
             status = _status_from_step_states(alloc)
             if job.get("Stop", False) and status is not TaskHistoryStatusEnum.FAILED:
                 status = TaskHistoryStatusEnum.STOPPED
+            status = _lost_if_replaced(status, alloc)
             queue_item.status = status
             queue_item.set_failure_reason(_terminal_status_reason(status, alloc))
             return
@@ -2502,6 +2585,7 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
                 queue_item.status,
                 stopped=job.get("Stop", False),
             )
+            status = _lost_if_replaced(status, alloc)
             queue_item.status = (
                 status
                 if task_states or status in _DEAD_END_ALLOC_STATUSES

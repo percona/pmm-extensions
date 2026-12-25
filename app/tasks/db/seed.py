@@ -46,6 +46,8 @@ from app.tasks.execution.executors.nomad.constants import (
     SYNC_FINISHING_TASKS_TASK_NAME,
 )
 from app.tasks.execution.executors.nomad.steps import (
+    ALREADY_STARTED_EXIT_CODE,
+    CLAIM_FAILED_EXIT_CODE,
     LAUNCH_CHECK_EXIT_CODE,
     LOG_CAPTURE_HOLD_DEFAULT_SECONDS,
     NomadStep,
@@ -89,6 +91,36 @@ STALENESS_PREAMBLE_SHELL = (
     "fi"
 )
 
+#: POSIX sh that lets only one allocation of a dispatched job start on a host.
+#:
+#: Nomad places another one when a script failed while its host was away, whatever the
+#: job says. The first allocation leaves a symbolic link that names it, made by ``ln``
+#: in one step. The same allocation passes again, as Nomad restarts it after a reboot.
+#: Without a claim nothing starts: Nomad's own files need the same disk.
+#:
+#: The links are beside the client's allocation directory, in a directory only the user
+#: Nomad runs as can enter. That is Nomad's data directory, unless the client sets an
+#: ``alloc_dir`` of its own. A link goes when it is twice as old as Nomad keeps a
+#: disconnected allocation and its allocation is gone, 100 at most in one run.
+CLAIM_RUN_SHELL = (
+    'if [ -n "$NOMAD_JOB_PARENT_ID" ]; then allocs="${NOMAD_ALLOC_DIR}/../.."; '
+    'claims="$(cd "$allocs/.." && pwd -P)/pmm-extensions-claims"; '
+    'claim="$claims/$(printf %s "$NOMAD_JOB_ID" | tr / _ | tail -c 200)"; '
+    'error=$(mkdir -p -m 700 "$claims" 2>&1; ln -s "$NOMAD_ALLOC_ID" "$claim" 2>&1); '
+    'case "$(readlink "$claim")" in "$NOMAD_ALLOC_ID") ;; '
+    '"") echo "EXTENSIONS_CLAIM_FAILED: directory=$claims error=$error"; '
+    f"exit {CLAIM_FAILED_EXIT_CODE};; "
+    '*) echo "EXTENSIONS_ALREADY_STARTED: allocation=$(readlink "$claim")"; '
+    f"exit {ALREADY_STARTED_EXIT_CODE};; esac; "
+    f'find "$claims" -type l -mtime +{2 * ALLOCATION_LOST_AFTER.days} 2>/dev/null '
+    '| head -n 100 | while read -r old; do [ -d "$allocs/$(readlink "$old")" ] || rm -f "$old"; '
+    "done; fi"
+)
+
+#: What every step that may act on the host runs first. The claim comes before the
+#: staleness check, since a second allocation is often late too and is not ``STALE``.
+_START_CHECK_SHELL = f"{CLAIM_RUN_SHELL}; {STALENESS_PREAMBLE_SHELL}"
+
 _CHECK_STALENESS_TASK = {
     "Name": NomadStep.CHECK_STALENESS,
     "Lifecycle": {"hook": "prestart", "sidecar": False},
@@ -96,7 +128,7 @@ _CHECK_STALENESS_TASK = {
     "User": "",
     "Config": {
         "command": "sh",
-        "args": ["-c", STALENESS_PREAMBLE_SHELL],
+        "args": ["-c", _START_CHECK_SHELL],
     },
     "Meta": {},
     "RestartPolicy": {"Attempts": 0, "Mode": "fail"},
@@ -494,7 +526,7 @@ NOMAD_RUN_PYTHON = {
                         "args": [
                             "-c",
                             (
-                                f"{STALENESS_PREAMBLE_SHELL}; "
+                                f"{_START_CHECK_SHELL}; "
                                 "python3 -m venv --copies ${NOMAD_ALLOC_DIR}/venv;"
                                 "${NOMAD_ALLOC_DIR}/venv/bin/pip install -r requirements.txt"
                             ),
@@ -694,7 +726,7 @@ NOMAD_EXEC_PYTHON_ARTIFACT = {
                         "args": [
                             "-c",
                             (
-                                f"{STALENESS_PREAMBLE_SHELL}; "
+                                f"{_START_CHECK_SHELL}; "
                                 f"{_VENV_BUILDER_COMMAND} -m venv --copies "
                                 "${NOMAD_ALLOC_DIR}/venv;"
                                 "${NOMAD_ALLOC_DIR}/venv/bin/pip install -r requirements.txt"
