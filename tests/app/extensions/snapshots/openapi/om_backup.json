@@ -4177,8 +4177,20 @@
       },
       "om_backup__BackupManifestResult": {
         "additionalProperties": false,
-        "description": "Report a finished backup's namespaces, with their indexes and options.\n\nNeither system collections nor the ``local`` and ``config`` databases nor PBM's own\ncollections are listed, apart from each database's ``system.js``.\n\n:param kind: ``backup_manifest``.\n:param namespaces_source: Where the list of namespaces comes from.\n:param namespaces: The namespaces, sorted by name.\n:param namespace_count: How many namespaces there are, listed or not.\n:param index_count: How many indexes the member has on them, listed or not.\n:param missing_namespaces: The namespaces the member has, that existed when the\n    backup started and that the backup's files lack, sorted.\n:param ddl_count: How many drops and renames ran while the backup did, or ``None``\n    when the oplog no longer reaches back to its start or was not read in time.\n:param warnings: What a reader should know about the manifest.\n:param truncated: Whether options and indexes were left out.\n:param users: The users the member had when the step ran, sorted, without PBM's own,\n    or ``None`` when they were not recorded or do not all fit.\n:param roles: The roles defined on the member then, sorted, without the one of PBM's\n    user, or ``None`` as for ``users``.",
+        "description": "Report a finished backup's namespaces, with their indexes and options.\n\nNeither system collections nor the ``local`` and ``config`` databases nor PBM's own\ncollections are listed, apart from each database's ``system.js``.\n\n:param kind: ``backup_manifest``.\n:param namespaces_source: Where the list of namespaces comes from.\n:param namespaces: The namespaces, sorted by name.\n:param namespace_count: How many namespaces there are, listed or not.\n:param index_count: How many indexes the member has on them, listed or not.\n:param missing_namespaces: The namespaces the member has, that existed when the\n    backup started and that the backup's files lack, sorted.\n:param ddl_count: How many drops, renames and changes of indexes and options the\n    oplog holds from the backup's start to its last write, or ``None`` when it no\n    longer reaches back to the start or was not read in time, or the member lagged\n    behind the last write. One command can count more than once.\n:param warnings: What a reader should know about the manifest.\n:param truncated: Whether options and indexes were left out.\n:param users: The users the member had when the step ran, sorted, without PBM's own,\n    or ``None`` when they were not recorded or do not all fit.\n:param roles: The roles defined on the member then, sorted, without the one of PBM's\n    user, or ``None`` as for ``users``.\n:param structure_changes_after: How many changes of collections, their options and\n    their indexes the oplog holds from the backup's last write to this reading, which\n    the backup may lack though the manifest shows them. One command can count more\n    than once. ``None`` when they were not recorded, the oplog could not tell or\n    the member lagged behind the backup.\n:param account_changes_after: How many changes of users and roles it holds since\n    then, or ``None`` as for ``structure_changes_after``.",
         "properties": {
+          "account_changes_after": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Changes After"
+          },
           "ddl_count": {
             "anyOf": [
               {
@@ -4240,6 +4252,18 @@
               }
             ],
             "title": "Roles"
+          },
+          "structure_changes_after": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structure Changes After"
           },
           "truncated": {
             "title": "Truncated",
@@ -5239,7 +5263,7 @@
         "type": "object"
       },
       "om_backup__ManifestWarning": {
-        "description": "Name what a reader of a manifest should know about it.\n\n:cvar DDL_DURING_BACKUP: A collection or database was dropped or renamed while the\n    backup ran.\n:cvar DDL_UNKNOWN: The member's oplog no longer reaches back to the backup's start,\n    or could not be read in time, so neither drops and renames nor missing namespaces are known.\n:cvar NAMESPACES_FROM_LIVE_READ: PBM could not read the backup's files, so the\n    namespaces are the member's own and no missing one is known.\n:cvar MANIFEST_TRUNCATED: The manifest was too large, so it holds names and types\n    without options and indexes.\n:cvar NAMESPACES_TRUNCATED: The member has too many namespaces to list even their\n    names, so the ones left out are only counted: a live list lacks them, a backup's\n    list lacks their types and indexes, and they are not looked for among the missing\n    ones.",
+        "description": "Name what a reader of a manifest should know about it.\n\n:cvar DDL_DURING_BACKUP: A collection or database was dropped or renamed, or a\n    collection's indexes or options were changed, while the backup ran.\n:cvar DDL_UNKNOWN: The member's oplog no longer reaches back to the backup's start,\n    or could not be read in time, or the member lagged behind the backup's last\n    write, so neither those changes nor missing namespaces are known.\n:cvar NAMESPACES_FROM_LIVE_READ: PBM could not read the backup's files, so the\n    namespaces are the member's own and no missing one is known.\n:cvar MANIFEST_TRUNCATED: The manifest was too large, so it holds names and types\n    without options and indexes.\n:cvar NAMESPACES_TRUNCATED: The member has too many namespaces to list even their\n    names, so the ones left out are only counted: a live list lacks them, a backup's\n    list lacks their types and indexes, and they are not looked for among the missing\n    ones.",
         "enum": [
           "ddl_during_backup",
           "ddl_unknown",

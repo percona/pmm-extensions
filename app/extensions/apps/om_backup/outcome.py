@@ -949,6 +949,8 @@ def _manifest_result(
         truncated=live.truncated,
         users=live.users,
         roles=live.roles,
+        structure_changes_after=live.structure_changes_after,
+        account_changes_after=live.account_changes_after,
     )
 
 

@@ -1276,6 +1276,35 @@ class TestManifestOutcome:
         assert summary.ddl_count is None
         assert summary.warnings == [ManifestWarning.DDL_UNKNOWN]
 
+    @pytest.mark.parametrize(
+        ("change", "counts"),
+        [
+            ({"structure_changes_after": 3, "account_changes_after": 0}, (3, 0)),
+            (
+                {
+                    "oplog_complete": False,
+                    "structure_changes_after": 0,
+                    "account_changes_after": 1,
+                },
+                (0, 1),
+            ),
+            ({"structure_changes_after": None, "account_changes_after": None}, None),
+            ({}, None),
+        ],
+        ids=["known", "known-from-the-last-write", "unknown", "not-recorded"],
+    )
+    def test_changes_after_the_backup_are_reported(
+        self, change: dict[str, Any], counts: tuple[int, int] | None
+    ) -> None:
+        """Report the counts, and none, never zero, when they are not known."""
+        summary = manifest(["shop.orders"], **change).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert (
+            summary.structure_changes_after,
+            summary.account_changes_after,
+        ) == (counts or (None, None))
+
     def test_unread_files_leave_the_members_namespaces(self) -> None:
         """List the member's namespaces, and say so, when PBM cannot read the files."""
         summary = manifest(None, stderr="Error: storage: refused").summary
@@ -1322,7 +1351,7 @@ class TestManifestOutcome:
     def test_a_manifest_warns_of_what_it_may_miss(
         self, change: dict[str, Any], warnings: list[ManifestWarning]
     ) -> None:
-        """Warn of drops during the backup and of a manifest cut to its names."""
+        """Warn of changes during the backup and of a manifest cut to its names."""
         summary = manifest(["shop.orders"], **change).summary
 
         assert isinstance(summary, BackupManifestResult)

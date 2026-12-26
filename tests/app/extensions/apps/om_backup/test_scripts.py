@@ -97,6 +97,7 @@ from app.extensions.apps.om_backup.scripts import (
     _FS_UNIT_PROPERTIES,
     _INVENTORY_QUERY,
     _INVENTORY_READ_MAX_MS,
+    _LAG_WAIT_S,
     _MANIFEST_QUERY,
     _NAMES_MAX,
     _OUTPUT_MAX,
@@ -4960,7 +4961,8 @@ class TestClusterInventoryRuns:
 #: the answers of a replica set's commands. Each ``hello`` answers with the next of
 #: ``world.hellos``, a database listed again has ``world.later``'s collections, and
 #: ``world.unreachable`` names the connection option whose connections fail. With
-#: ``world.late`` set, every timer has already run out.
+#: ``world.late`` set, every timer has already run out. The member has applied its
+#: oplog, or up to the next time of ``world.applied`` at each ``hello``.
 _MONGOSH_FAKE = """{
 const world = JSON.parse(require("fs").readFileSync(process.env.FAKE_WORLD, "utf8"));
 let timers = 0;
@@ -4969,6 +4971,7 @@ globalThis.setTimeout = (act) => {
   timers += 1;
 };
 globalThis.clearTimeout = () => { timers -= 1; };
+globalThis.sleep = (ms) => { if (ms !== 1000) process.exit(9); };
 process.on("exit", (code) => { if (timers) process.exitCode = code || 9; });
 globalThis.EJSON = {stringify: (value) => JSON.stringify(value)};
 globalThis.Timestamp = ({t}) => ({t: t, getHighBitsUnsigned: () => t});
@@ -5090,8 +5093,10 @@ const aggregate = (pipeline, {enableUtf8Validation = true, maxTimeMS} = {}) => {
 const listings = {};
 const answers = {
   hello: () => {
-    const hello = world.hellos.length > 1 ? world.hellos.shift() : world.hellos[0];
-    return {...hello, localTime: new Date(hello.time * 1000)};
+    const next = (list) => (list.length > 1 ? list.shift() : list[0]);
+    const applied = Timestamp({t: next(world.applied ?? [world.oplog.at(-1).t])});
+    const {time, ...hello} = next(world.hellos ?? [{time: 0}]);
+    return {...hello, localTime: new Date(time * 1000), lastWrite: {opTime: {ts: applied}}};
   },
   listDatabases: () => ({databases: Object.keys(world.databases)
     .map((db) => ({name: db, sizeOnDisk: 4096}))}),
@@ -5199,8 +5204,25 @@ def _oplog(t: int, ns: str, **command: Any) -> dict[str, Any]:
     return {"t": t, "op": "c", "ns": f"{ns}.$cmd", "o": command}
 
 
+def _document(t: int, op: str, ns: str, name: str) -> dict[str, Any]:
+    """Return the oplog entry of one document's write.
+
+    :param t: Its time in seconds.
+    :param op: ``i``, ``u`` or ``d``.
+    :param ns: The document's collection.
+    :param name: The document's ``_id``.
+    :return: The entry, an update's own document without the ``_id``.
+    """
+    head = {"t": t, "op": op, "ns": ns}
+    if op == "u":
+        return head | {"o": {"diff": {"pwd": "a-secret"}}, "o2": {"_id": name}}
+    return head | {"o": {"_id": name, "pwd": "a-secret"}}
+
+
 #: The entry every made-up oplog starts with, older than the backup.
 _OLDEST = {"t": 1, "op": "n", "ns": "", "o": {}}
+#: An entry newer than the backup's last write.
+_NEWEST = _OLDEST | {"t": 1000}
 
 
 @pytest.mark.parametrize(
@@ -5472,6 +5494,21 @@ class TestManifestQuery:
                 ),
                 1,
             ),
+            (_oplog(150, "shop", createIndexes="x"), 1),
+            (_oplog(150, "shop", startIndexBuild="x"), 1),
+            (_oplog(150, "shop", commitIndexBuild="x"), 1),
+            (_oplog(150, "shop", abortIndexBuild="x"), 1),
+            (_oplog(150, "shop", dropIndexes="x"), 1),
+            (_oplog(150, "shop", collMod="x"), 1),
+            (_oplog(150, "shop", collMod="system.buckets.x"), 1),
+            (_document(150, "u", "shop.system.views", "shop.v"), 1),
+            (_document(150, "d", "shop.system.views", "shop.v"), 1),
+            (_document(150, "i", "shop.system.views", "shop.v"), 0),
+            (_document(150, "d", "admin.system.users", "shop.app"), 0),
+            (_oplog(150, "admin", createIndexes="pbmLock"), 0),
+            (_oplog(150, "admin", renameCollection="admin.pbmA", to="admin.pbmB"), 0),
+            (_oplog(150, "admin", createIndexes="system.users"), 0),
+            (_oplog(150, "shop", drop="system.views"), 0),
             (_oplog(99, "shop", drop="x"), 0),
             (_oplog(201, "shop", drop="x"), 0),
             (_oplog(150, "shop", create="x"), 0),
@@ -5479,20 +5516,117 @@ class TestManifestQuery:
             (_oplog(150, "config", drop="x"), 0),
         ],
     )
-    def test_drops_and_renames_within_the_backup_count(
+    def test_changes_within_the_backup_count(
         self, tmp_path: Path, entry: dict[str, Any], counted: int
     ) -> None:
-        """Count from the start to the last write, PBM's own drops aside."""
-        world = {"databases": {"shop": []}, "oplog": [_OLDEST, entry]}
+        """Count from the start to the last write, creations and PBM's own aside."""
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, entry, _NEWEST]}
 
         assert run_manifest_query(tmp_path, world)["ddl_count"] == counted
+
+    @pytest.mark.parametrize(
+        ("entry", "structure", "accounts"),
+        [
+            (_oplog(300, "shop", create="x"), 1, 0),
+            (_oplog(200, "shop", createIndexes="x"), 1, 0),
+            (_oplog(199, "shop", createIndexes="x"), 0, 0),
+            (_oplog(300, "shop", startIndexBuild="x"), 1, 0),
+            (_oplog(300, "shop", renameCollection="shop.x", to="shop.y"), 1, 0),
+            (_oplog(300, "shop", dropDatabase=1), 1, 0),
+            (_oplog(300, "shop", create="system.js"), 1, 0),
+            (_oplog(300, "shop", create="system.views"), 0, 0),
+            (_oplog(300, "shop", dbCheck="shop.x"), 0, 0),
+            (_oplog(300, "admin", create="settings"), 1, 0),
+            (_oplog(300, "admin", create="system.users"), 0, 0),
+            (_oplog(300, "admin", create="system.js"), 0, 0),
+            (_oplog(300, "admin", createIndexes="pbmLock"), 0, 0),
+            (_oplog(300, "config", createIndexes="transactions"), 0, 0),
+            (_document(300, "i", "shop.system.views", "shop.v"), 1, 0),
+            (_document(300, "u", "shop.system.views", "shop.v"), 1, 0),
+            (_document(300, "i", "shop.orders", "shop.v"), 0, 0),
+            (_document(300, "i", "admin.system.users", "shop.app"), 0, 1),
+            (_document(300, "u", "admin.system.users", "shop.app"), 0, 1),
+            (_document(300, "d", "admin.system.roles", "shop.reader"), 0, 1),
+            (_document(200, "d", "admin.system.roles", "shop.reader"), 0, 1),
+            (_document(199, "d", "admin.system.roles", "shop.reader"), 0, 0),
+            (_document(300, "u", "admin.system.users", "admin.om_pbm"), 0, 0),
+            (_document(300, "i", "admin.system.roles", "admin.pbmAnyAction"), 0, 0),
+            (_document(300, "i", "admin.system.users", "admin.pbmAnyAction"), 0, 1),
+            (_document(300, "i", "shop.system.users", "shop.app"), 0, 0),
+        ],
+    )
+    @pytest.mark.parametrize("in_transaction", [False, True], ids=["alone", "together"])
+    def test_changes_after_the_backup_are_counted(
+        self,
+        tmp_path: Path,
+        entry: dict[str, Any],
+        structure: int,
+        accounts: int,
+        *,
+        in_transaction: bool,
+    ) -> None:
+        """Count from the last write's second on, alone and in a transaction."""
+        if in_transaction:
+            other = _document(0, "i", "shop.orders", "an-order")
+            entry = _oplog(entry["t"], "admin", applyOps=[other, entry])
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, entry, _NEWEST]}
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["structure_changes_after"] == structure
+        assert document["account_changes_after"] == accounts
+
+    @pytest.mark.parametrize(
+        ("oldest", "counted"), [(150, 0), (199, 0), (200, None), (300, None)]
+    )
+    def test_changes_after_the_backup_are_unknown_without_its_last_write(
+        self, tmp_path: Path, oldest: int, counted: int | None
+    ) -> None:
+        """Count them once the oplog reaches back to before the last write."""
+        oplog = [_OLDEST | {"t": oldest}, _NEWEST]
+        world = {"databases": {"shop": []}, "oplog": oplog}
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["structure_changes_after"] == counted
+        assert document["account_changes_after"] == counted
+
+    @pytest.mark.parametrize(
+        ("applied", "caught_up"),
+        [
+            ([200], True),
+            ([199], False),
+            ([150, 199, 200], True),
+            ([*[199] * _LAG_WAIT_S, 200], True),
+            ([*[199] * (_LAG_WAIT_S + 1), 200], False),
+        ],
+        ids=["in-time", "behind", "catches-up", "at-the-end", "too-late"],
+    )
+    def test_a_member_behind_the_backup_is_waited_for_and_then_unknown(
+        self, tmp_path: Path, applied: list[int], *, caught_up: bool
+    ) -> None:
+        """Report no count, never zero, from a member without the last write."""
+        world = {
+            "databases": {"shop": [{"name": "orders", "type": "collection"}]},
+            "oplog": [_OLDEST, _NEWEST],
+            "applied": applied,
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        counted = 0 if caught_up else None
+        assert document["structure_changes_after"] == counted
+        assert document["account_changes_after"] == counted
+        assert document["oplog_complete"] is caught_up
+        assert [entry["ns"] for entry in document["namespaces"]] == ["shop.orders"]
 
     @pytest.mark.parametrize(("oldest", "complete"), [(99, True), (100, False)])
     def test_an_oplog_that_starts_too_late_is_incomplete(
         self, tmp_path: Path, oldest: int, *, complete: bool
     ) -> None:
         """Say whether the oplog reaches back to before the backup's start."""
-        world = {"databases": {"shop": []}, "oplog": [_OLDEST | {"t": oldest}]}
+        oplog = [_OLDEST | {"t": oldest}, _NEWEST]
+        world = {"databases": {"shop": []}, "oplog": oplog}
 
         assert run_manifest_query(tmp_path, world)["oplog_complete"] is complete
 
@@ -5503,20 +5637,22 @@ class TestManifestQuery:
         """Write the manifest with the oplog unknown when its one read is cut short."""
         world = {
             "databases": {"shop": [{"name": "orders", "type": "collection"}]},
-            "oplog": [_OLDEST],
+            "oplog": [_OLDEST, _NEWEST],
             "oplog_error": error,
         }
 
         document = run_manifest_query(tmp_path, world)
 
         assert document["oplog_complete"] is False
+        assert document["structure_changes_after"] is None
+        assert document["account_changes_after"] is None
         assert [entry["ns"] for entry in document["namespaces"]] == ["shop.orders"]
 
     def test_any_other_oplog_error_fails_the_query(self, tmp_path: Path) -> None:
         """Write no manifest when the oplog cannot be read at all."""
         world = {
             "databases": {"shop": []},
-            "oplog": [_OLDEST],
+            "oplog": [_OLDEST, _NEWEST],
             "oplog_error": "Unauthorized",
         }
 

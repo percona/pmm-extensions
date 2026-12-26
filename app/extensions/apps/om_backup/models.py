@@ -1113,10 +1113,11 @@ class NamespacesSource(StrEnum):
 class ManifestWarning(StrEnum):
     """Name what a reader of a manifest should know about it.
 
-    :cvar DDL_DURING_BACKUP: A collection or database was dropped or renamed while the
-        backup ran.
+    :cvar DDL_DURING_BACKUP: A collection or database was dropped or renamed, or a
+        collection's indexes or options were changed, while the backup ran.
     :cvar DDL_UNKNOWN: The member's oplog no longer reaches back to the backup's start,
-        or could not be read in time, so neither drops and renames nor missing namespaces are known.
+        or could not be read in time, or the member lagged behind the backup's last
+        write, so neither those changes nor missing namespaces are known.
     :cvar NAMESPACES_FROM_LIVE_READ: PBM could not read the backup's files, so the
         namespaces are the member's own and no missing one is known.
     :cvar MANIFEST_TRUNCATED: The manifest was too large, so it holds names and types
@@ -1258,14 +1259,23 @@ class BackupManifestResult(BaseModel):
     :param index_count: How many indexes the member has on them, listed or not.
     :param missing_namespaces: The namespaces the member has, that existed when the
         backup started and that the backup's files lack, sorted.
-    :param ddl_count: How many drops and renames ran while the backup did, or ``None``
-        when the oplog no longer reaches back to its start or was not read in time.
+    :param ddl_count: How many drops, renames and changes of indexes and options the
+        oplog holds from the backup's start to its last write, or ``None`` when it no
+        longer reaches back to the start or was not read in time, or the member lagged
+        behind the last write. One command can count more than once.
     :param warnings: What a reader should know about the manifest.
     :param truncated: Whether options and indexes were left out.
     :param users: The users the member had when the step ran, sorted, without PBM's own,
         or ``None`` when they were not recorded or do not all fit.
     :param roles: The roles defined on the member then, sorted, without the one of PBM's
         user, or ``None`` as for ``users``.
+    :param structure_changes_after: How many changes of collections, their options and
+        their indexes the oplog holds from the backup's last write to this reading, which
+        the backup may lack though the manifest shows them. One command can count more
+        than once. ``None`` when they were not recorded, the oplog could not tell or
+        the member lagged behind the backup.
+    :param account_changes_after: How many changes of users and roles it holds since
+        then, or ``None`` as for ``structure_changes_after``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1281,6 +1291,8 @@ class BackupManifestResult(BaseModel):
     truncated: bool
     users: list[_AccountName] | None = None
     roles: list[_AccountName] | None = None
+    structure_changes_after: NonNegativeInt | None = None
+    account_changes_after: NonNegativeInt | None = None
 
 
 class LiveNamespaceDocument(BaseModel):
@@ -1311,13 +1323,21 @@ class LiveManifestDocument(BaseModel):
     :param namespaces: The member's namespaces, or as many of them as fit.
     :param namespace_count: How many namespaces the member has.
     :param index_count: How many indexes the member has on them.
-    :param ddl_count: The drops and renames between the backup's start and last write.
+    :param ddl_count: The changes of namespaces, their options and indexes between the
+        backup's start and last write, creations aside.
     :param oplog_complete: Whether the oplog reaches back to the backup's start and was
-        read whole, without which ``created`` and ``ddl_count`` say nothing.
+        read whole, by a member that had the backup's last write before anything was
+        read, without which ``created`` and ``ddl_count`` say nothing.
     :param truncated: Whether options and indexes were left out.
     :param users: The member's users, or ``None`` when they do not all fit or the step
         did not read them.
     :param roles: The roles defined on the member, or ``None`` as for ``users``.
+    :param structure_changes_after: The changes of namespaces, their options and indexes
+        since the backup's last write, creations included, or ``None`` when the oplog
+        does not reach back to it or was not read whole, or the member did not have that
+        write yet.
+    :param account_changes_after: The changes of users and roles since then, or ``None``
+        as for ``structure_changes_after``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1330,6 +1350,8 @@ class LiveManifestDocument(BaseModel):
     truncated: bool
     users: list[_AccountName] | None = None
     roles: list[_AccountName] | None = None
+    structure_changes_after: NonNegativeInt | None = None
+    account_changes_after: NonNegativeInt | None = None
 
 
 class ClusterDatabase(BaseModel):

@@ -234,8 +234,11 @@ _OUTPUT_MAX = 4 * 1024 * 1024
 #: alone takes, in characters: below :data:`_OUTPUT_MAX`, so a manifest is never cut.
 MANIFEST_MAX = 3 * 1024 * 1024
 #: How long the server may take to read the oplog for the manifest, in milliseconds: with
-#: the wait for the backup's files, half of the step's time.
+#: the waits for the backup's files and for the member, a little over half of the step's
+#: time.
 _OPLOG_READ_MAX_MS = 120_000
+#: How long the manifest waits for a member that lags behind the backup, in seconds.
+_LAG_WAIT_S = 30
 #: The most of an error's line that is searched for a known error, in bytes.
 _ERROR_LINE_MAX = 4096
 #: The shortest password a document is searched for: a shorter one matches by chance.
@@ -390,66 +393,122 @@ _ACCOUNTS_QUERY = (
     f'const users = accountsOf("system.users", "admin.{PBM_USER}");\n'
     f'const roles = accountsOf("system.roles", "admin.{_PBM_ROLE}");\n'
 )
+#: The commands the oplog keeps that change a collection, its options or its indexes and
+#: name it without its database. An index on a collection that holds documents is a start
+#: and then a commit or an abort.
+_COLLECTION_COMMANDS = (
+    "create",
+    "drop",
+    "collMod",
+    "createIndexes",
+    "startIndexBuild",
+    "commitIndexBuild",
+    "abortIndexBuild",
+    "dropIndexes",
+)
 #: The query the manifest step runs, after ``pbm`` read the backup's files: the namespaces
 #: (:data:`_NAMESPACES_QUERY`), the users and roles, ``null`` when they do not all fit,
 #: then from the oplog, in one pass, the names created or renamed to since the backup's
-#: start and how many drops and renames ran up to its last write. The namespaces are read
-#: first, so one created meanwhile is among the created ones. A view, and a time series'
-#: view, is created by an insert into ``system.views``. PBM drops collections of its own
-#: in ``admin`` during every backup, so those do not count. An oplog not read in
-#: :data:`_OPLOG_READ_MAX_MS`, or overwritten under the reader, is reported as incomplete.
+#: start, how many entries changed a collection, its options or its indexes up to the
+#: backup's last write, a creation aside, and how many entries did since then, or changed
+#: a user or role. The oplog is read last, so it holds every change the lists show. An
+#: entry of the last write's own second counts on both sides, as the order is not known.
+#:
+#: A view, and a time series' view, is a document of ``system.views``; users and roles are
+#: documents too, and only their names are read, to leave out PBM's own. Changes of
+#: ``config``, of the server's own collections and of PBM's, which it makes during every
+#: backup, do not count. The filter takes every command but a transaction without naming
+#: them, which the server reads faster. An oplog not read in :data:`_OPLOG_READ_MAX_MS`,
+#: or overwritten under the reader, is reported as incomplete, and the changes since as
+#: ``null``.
+#:
+#: What the lists show counts as the backup's only if the member had applied the backup's
+#: last write before they were read, so a member that lags is waited for, up to
+#: :data:`_LAG_WAIT_S`. One still behind then is reported as an oplog not read is.
 _MANIFEST_QUERY = (
     f"const conn = new Mongo(process.env.{_QUERY_URI_VAR});\n"
     'conn.setReadPref("secondaryPreferred");\n'
     f"const start = Number(process.env.{_QUERY_SINCE_VAR});\n"
     f"const last = Number(process.env.{_QUERY_LAST_VAR});\n"
+    'const hasLast = () => conn.getDB("admin").runCommand({hello: 1})\n'
+    "  .lastWrite.opTime.ts.getHighBitsUnsigned() >= last;\n"
+    "let caughtUp = hasLast();\n"
+    f"for (let waited = 0; !caughtUp && waited < {_LAG_WAIT_S}; waited += 1) {{\n"
+    "  sleep(1000);\n"
+    "  caughtUp = hasLast();\n"
+    "}\n"
     f"{_NAMESPACES_QUERY}"
     f"{_ACCOUNTS_QUERY}"
     'const oplog = conn.getDB("local").getCollection("oplog.rs");\n'
     "const created = new Set();\n"
     "let ddl = 0;\n"
-    "let read = true;\n"
-    'const fields = ["create", "drop", "renameCollection", "to", "dropDatabase"];\n'
-    'const projection = {ts: 1, op: 1, ns: 1, "o._id": 1, "o.applyOps.op": 1,\n'
-    '  "o.applyOps.ns": 1};\n'
-    "for (const field of fields) {\n"
-    '  projection["o." + field] = 1;\n'
-    '  projection["o.applyOps.o." + field] = 1;\n'
+    "let structureAfter = 0;\n"
+    "let accountsAfter = 0;\n"
+    "let read = caughtUp;\n"
+    f"const named = {json.dumps(_COLLECTION_COMMANDS)};\n"
+    'const commands = named.concat("renameCollection", "dropDatabase");\n'
+    "const projection = {ts: 1};\n"
+    'for (const field of ["op", "ns", "o2._id", "o._id", "o.to"]\n'
+    '  .concat(commands.map((name) => "o." + name))) {\n'
+    "  projection[field] = 1;\n"
+    '  projection["o.applyOps." + field] = 1;\n'
     "}\n"
-    'const acts = fields.filter((field) => field !== "to")\n'
-    '  .map((field) => ({op: "c", ["o." + field]: {$exists: true}}));\n'
-    "const changes = {ts: {$gte: Timestamp({t: start, i: 0})}, $or: acts.concat([\n"
-    '  {op: "c", "o.applyOps": {$elemMatch: {op: "c"}}},\n'
-    '  {op: "i", ns: {$in: listed.map((name) => name + ".system.views")}}])};\n'
+    f'const ownAccounts = {{"admin.system.users": "admin.{PBM_USER}",\n'
+    f'  "admin.system.roles": "admin.{_PBM_ROLE}"}};\n'
+    "const documents = {ns: {$in: Object.keys(ownAccounts)\n"
+    '  .concat(listed.map((name) => name + ".system.views"))}};\n'
+    "const changes = {ts: {$gte: Timestamp({t: start, i: 0})}, $or: [documents,\n"
+    '  {op: "c", "o.applyOps": {$exists: false}},\n'
+    '  {op: "c", "o.applyOps": {$elemMatch: {$or: [{op: "c"}, documents]}}}]};\n'
+    "const isUsers = (ns) => {\n"
+    '  const db = ns.slice(0, ns.indexOf("."));\n'
+    "  const name = ns.slice(db.length + 1);\n"
+    '  return db !== "config" && !own(db, name) && (!name.startsWith("system.")\n'
+    '    || name.startsWith("system.buckets.") || (db !== "admin" && name === "system.js"));\n'
+    "};\n"
+    "const targetOf = (db, o) => {\n"
+    '  if (typeof o.renameCollection === "string") return o.renameCollection;\n'
+    '  const name = named.find((field) => typeof o[field] === "string");\n'
+    '  return name || o.dropDatabase ? db + "." + (o[name] ?? "") : null;\n'
+    "};\n"
+    "const count = (seconds, ns, isNew) => {\n"
+    "  if (ns === null || !isUsers(ns)) return;\n"
+    "  if (seconds <= last && !isNew) ddl += 1;\n"
+    "  if (seconds >= last) structureAfter += 1;\n"
+    "};\n"
     "try {\n"
     f"  const cursor = oplog.find(changes, projection).maxTimeMS({_OPLOG_READ_MAX_MS});\n"
     "  while (cursor.hasNext()) {\n"
     "    const entry = cursor.next();\n"
-    '    if (entry.op === "i") {\n'
-    "      created.add(entry.o._id);\n"
-    "      continue;\n"
-    "    }\n"
-    "    const parts = entry.o.applyOps\n"
-    '      ? entry.o.applyOps.filter((part) => part.op === "c") : [entry];\n'
-    "    for (const part of parts) {\n"
-    '      const db = part.ns.slice(0, part.ns.indexOf("."));\n'
-    "      const o = part.o;\n"
-    '      if (typeof o.create === "string") created.add(db + "." + o.create);\n'
-    '      if (typeof o.renameCollection === "string") created.add(o.to);\n'
-    "      if ((o.drop || o.renameCollection || o.dropDatabase)\n"
-    '          && db !== "config" && !own(db, String(o.drop))\n'
-    "          && entry.ts.getHighBitsUnsigned() <= last) ddl += 1;\n"
+    "    const seconds = entry.ts.getHighBitsUnsigned();\n"
+    "    for (const {op, ns, o, o2} of entry.o.applyOps ?? [entry]) {\n"
+    '      if (op === "c") {\n'
+    '        const db = ns.slice(0, ns.indexOf("."));\n'
+    '        if (typeof o.create === "string") created.add(db + "." + o.create);\n'
+    '        if (typeof o.renameCollection === "string") created.add(o.to);\n'
+    '        count(seconds, targetOf(db, o), typeof o.create === "string");\n'
+    "        continue;\n"
+    "      }\n"
+    "      const id = o2?._id ?? o._id;\n"
+    '      if (ns.endsWith(".system.views")) {\n'
+    '        if (op === "i") created.add(id);\n'
+    '        count(seconds, id, op === "i");\n'
+    "      } else if (Object.hasOwn(ownAccounts, ns) && id !== ownAccounts[ns]\n"
+    "          && seconds >= last) accountsAfter += 1;\n"
     "    }\n"
     "  }\n"
     "} catch (error) {\n"
     '  if (!["MaxTimeMSExpired", "CappedPositionLost"].includes(error.codeName)) throw error;\n'
     "  read = false;\n"
     "}\n"
-    "const oldest = oplog.find({}, {ts: 1}).sort({$natural: 1}).limit(1).next();\n"
+    "const oldest = oplog.find({}, {ts: 1}).sort({$natural: 1}).limit(1).next()\n"
+    "  .ts.getHighBitsUnsigned();\n"
+    "const readAfter = read && oldest < last;\n"
     "for (const entry of namespaces) entry.created = created.has(entry.ns);\n"
     "const result = {namespaces: namespaces, namespace_count: namespaceCount,\n"
-    "  index_count: indexCount, ddl_count: ddl,\n"
-    "  oplog_complete: read && oldest.ts.getHighBitsUnsigned() < start,\n"
+    "  index_count: indexCount, ddl_count: ddl, oplog_complete: read && oldest < start,\n"
+    "  structure_changes_after: readAfter ? structureAfter : null,\n"
+    "  account_changes_after: readAfter ? accountsAfter : null,\n"
     "  truncated: truncated, users: users.truncated ? null : users.names,\n"
     "  roles: roles.truncated ? null : roles.names};\n"
     f'require("fs").writeFileSync(process.env.{_QUERY_OUT_VAR}, text(result) + "\\n");\n'
@@ -468,15 +527,6 @@ _MONITORING_USER = "pmm"
 #: How long the server may take to list its connections, in milliseconds, before the
 #: inventory goes on without them.
 _CLIENTS_READ_MAX_MS = 30_000
-#: The oplog's commands that change a collection and name it without its database.
-_ADMIN_COMMANDS = (
-    "create",
-    "drop",
-    "collMod",
-    "createIndexes",
-    "commitIndexBuild",
-    "dropIndexes",
-)
 #: How long the inventory's query may take, in milliseconds: less than the step, which
 #: would end it without a reason.
 _INVENTORY_READ_MAX_MS = 540_000
@@ -594,7 +644,7 @@ _INVENTORY_QUERY = (
     "const listedClients = clients && bounded(clients);\n"
     "const user = {$not: /^(config[.]|local[.]|admin[.](pbm|[$]cmd$))/};\n"
     "const notOwn = /^(?!pbm|system[.])/;\n"
-    f"const commands = {json.dumps(_ADMIN_COMMANDS)}\n"
+    f"const commands = {json.dumps(_COLLECTION_COMMANDS)}\n"
     '  .map((name) => ({["o." + name]: notOwn}))\n'
     '  .concat([{"o.renameCollection": /^admin[.](?!pbm|system[.])/}]);\n'
     'const ofUser = {$or: [{ns: user}, {ns: "admin.$cmd", $or: commands}]};\n'
