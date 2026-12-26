@@ -1086,6 +1086,9 @@ def _changed_during(
 ) -> _DuringBackup:
     """Compare the changes made during a backup with what its files hold.
 
+    A replayed rename does nothing when the collection is not there under its old name, so
+    a name renamed to is unsettled unless the files hold it or a former one.
+
     :param changes: What the changes left.
     :param held: The namespaces of the backup's files.
     :return: The namespaces the changes alter, each list sorted. One created and dropped
@@ -1096,6 +1099,11 @@ def _changed_during(
         for ns in held
         if ns.partition(".")[0] in changes.databases
     } | changes.namespaces
+    states |= {
+        ns: NamespaceState.UNSETTLED
+        for ns, former in changes.former_names.items()
+        if held.isdisjoint([ns, *former])
+    }
     of_state = {
         state: {ns for ns, left in states.items() if left is state}
         for state in NamespaceState

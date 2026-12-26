@@ -259,7 +259,10 @@ MANIFEST_MAX = 3 * 1024 * 1024
 #: the waits for the backup's files and for the member, a little over half of the step's
 #: time.
 _OPLOG_READ_MAX_MS = 120_000
-#: How long the manifest waits for a member that lags behind the backup, in seconds.
+#: From how long before the backup's start the manifest follows what became of a name, in
+#: seconds, as that start is by the clock of the agent's host.
+_START_MARGIN_S = 60
+#: How long the manifest waits for a member that is not past the backup, in seconds.
 _LAG_WAIT_S = 30
 #: The most of an error's line that is searched for a known error, in bytes.
 _ERROR_LINE_MAX = 4096
@@ -441,11 +444,16 @@ _COLLECTION_COMMANDS = (
 #: a user or role. The oplog is read last, so it holds every change the lists show. An
 #: entry of the last write's own second counts on both sides, as the order is not known.
 #:
-#: The same pass keeps what the last change up to the backup's last write left of each
-#: name, as a restore replays these entries over the backup's files: there, gone, or, for
-#: an entry of the last write's own second, unsettled. A dropped database's names are all
-#: gone, and those of one that lost its ``system.views`` are unsettled, as any can be a
-#: view. Names that do not all fit are ``null``.
+#: The same pass keeps what the last change up to the backup's last write left of each name,
+#: as a restore replays these entries over the backup's files: there, gone, or, for an entry
+#: of the last write's own second, unsettled. A dropped database's names are all gone, and
+#: those of one that lost its ``system.views`` are unsettled, as any can be a view. This
+#: part begins :data:`_START_MARGIN_S` seconds before the start. A name renamed to is there
+#: only if the replay has something to rename, so with it go the names its collection had
+#: before, back to that time, and none for one created since. All of it is ``null``
+#: when the names do not all fit, when the oplog does not reach back that far, and when
+#: something was dropped since the last write in a database that is gone, as the changes of
+#: its views were not asked for.
 #:
 #: A view, and a time series' view, is a document of ``system.views``; users and roles are
 #: documents too, and only their names are read, to leave out PBM's own. Changes of
@@ -455,20 +463,22 @@ _COLLECTION_COMMANDS = (
 #: or overwritten under the reader, is reported as incomplete, and the changes since as
 #: ``null``.
 #:
-#: What the lists show counts as the backup's only if the member had applied the backup's
-#: last write before they were read, so a member that lags is waited for, up to
-#: :data:`_LAG_WAIT_S`. One still behind then is reported as an oplog not read is.
+#: What the lists show counts as the backup's only if the member had applied all of the
+#: last write's second before they were read, so a write of a later second is waited for,
+#: up to :data:`_LAG_WAIT_S`; an idle primary makes one every 10 seconds. A member without
+#: one then is reported as an oplog not read is.
 _MANIFEST_QUERY = (
     f"const conn = new Mongo(process.env.{_QUERY_URI_VAR});\n"
     'conn.setReadPref("secondaryPreferred");\n'
     f"const start = Number(process.env.{_QUERY_SINCE_VAR});\n"
+    f"const from = start - {_START_MARGIN_S};\n"
     f"const last = Number(process.env.{_QUERY_LAST_VAR});\n"
-    'const hasLast = () => conn.getDB("admin").runCommand({hello: 1})\n'
-    "  .lastWrite.opTime.ts.getHighBitsUnsigned() >= last;\n"
-    "let caughtUp = hasLast();\n"
+    'const isPast = () => conn.getDB("admin").runCommand({hello: 1})\n'
+    "  .lastWrite.opTime.ts.getHighBitsUnsigned() > last;\n"
+    "let caughtUp = isPast();\n"
     f"for (let waited = 0; !caughtUp && waited < {_LAG_WAIT_S}; waited += 1) {{\n"
     "  sleep(1000);\n"
-    "  caughtUp = hasLast();\n"
+    "  caughtUp = isPast();\n"
     "}\n"
     f"{_NAMESPACES_QUERY}"
     f"{_ACCOUNTS_QUERY}"
@@ -490,7 +500,7 @@ _MANIFEST_QUERY = (
     f'  "admin.system.roles": "admin.{_PBM_ROLE}"}};\n'
     "const documents = {ns: {$in: Object.keys(ownAccounts)\n"
     '  .concat(listed.map((name) => name + ".system.views"))}};\n'
-    "const changes = {ts: {$gte: Timestamp({t: start, i: 0})}, $or: [documents,\n"
+    "const changes = {ts: {$gte: Timestamp({t: from, i: 0})}, $or: [documents,\n"
     '  {op: "c", "o.applyOps": {$exists: false}},\n'
     '  {op: "c", "o.applyOps": {$elemMatch: {$or: [{op: "c"}, documents]}}}]};\n'
     "const isUsers = (ns) => {\n"
@@ -506,9 +516,12 @@ _MANIFEST_QUERY = (
     "};\n"
     "const states = new Map();\n"
     "const databases = new Map();\n"
-    "const settle = (seconds, ns, state) => {\n"
+    "const formerNames = new Map();\n"
+    "let viewsAsked = true;\n"
+    "const settle = (seconds, ns, state, former = []) => {\n"
     '  if (seconds > last || !isUsers(ns) || ns.includes(".system.buckets.")) return;\n'
     '  states.set(ns, seconds === last ? "unsettled" : state);\n'
+    '  if (state === "present") formerNames.set(ns, former);\n'
     "};\n"
     "const settleAll = (seconds, db, state) => {\n"
     "  if (seconds > last) return;\n"
@@ -517,9 +530,13 @@ _MANIFEST_QUERY = (
     '    if (ns.startsWith(db + ".")) settle(seconds, ns, state);\n'
     "  }\n"
     "};\n"
+    "const create = (seconds, ns, former) => {\n"
+    "  if (seconds >= start) created.add(ns);\n"
+    '  settle(seconds, ns, "present", former);\n'
+    "};\n"
     "const count = (seconds, ns, isNew) => {\n"
     "  if (ns === null || !isUsers(ns)) return;\n"
-    "  if (seconds <= last && !isNew) ddl += 1;\n"
+    "  if (seconds >= start && seconds <= last && !isNew) ddl += 1;\n"
     "  if (seconds >= last) structureAfter += 1;\n"
     "};\n"
     "try {\n"
@@ -530,13 +547,17 @@ _MANIFEST_QUERY = (
     "    for (const {op, ns, o, o2} of entry.o.applyOps ?? [entry]) {\n"
     '      if (op === "c") {\n'
     '        const db = ns.slice(0, ns.indexOf("."));\n'
-    '        if (typeof o.create === "string") {\n'
-    '          created.add(db + "." + o.create);\n'
-    '          settle(seconds, db + "." + o.create, "present");\n'
-    '        } else if (typeof o.renameCollection === "string") {\n'
-    "          created.add(o.to);\n"
+    "        const drops = o.dropDatabase || o.drop !== undefined;\n"
+    '        if (drops && seconds >= last && db !== "config" && !listed.includes(db)) {\n'
+    "          viewsAsked = false;\n"
+    "        }\n"
+    '        if (typeof o.create === "string") create(seconds, db + "." + o.create);\n'
+    '        else if (typeof o.renameCollection === "string") {\n'
+    "          const before = formerNames.get(o.renameCollection);\n"
+    "          const former = before?.length === 0 ? []\n"
+    "            : [...(before ?? []), o.renameCollection];\n"
     '          settle(seconds, o.renameCollection, "gone");\n'
-    '          settle(seconds, o.to, "present");\n'
+    "          create(seconds, o.to, former);\n"
     '        } else if (o.drop === "system.views") settleAll(seconds, db, "unsettled");\n'
     '        else if (typeof o.drop === "string") settle(seconds, db + "." + o.drop, "gone");\n'
     '        else if (o.dropDatabase) settleAll(seconds, db, "gone");\n'
@@ -545,8 +566,8 @@ _MANIFEST_QUERY = (
     "      }\n"
     "      const id = o2?._id ?? o._id;\n"
     '      if (ns.endsWith(".system.views")) {\n'
-    '        if (op === "i") created.add(id);\n'
-    '        if (op !== "u") settle(seconds, id, op === "i" ? "present" : "gone");\n'
+    '        if (op === "i") create(seconds, id);\n'
+    '        if (op === "d") settle(seconds, id, "gone");\n'
     '        count(seconds, id, op === "i");\n'
     "      } else if (Object.hasOwn(ownAccounts, ns) && id !== ownAccounts[ns]\n"
     "          && seconds >= last) accountsAfter += 1;\n"
@@ -561,9 +582,13 @@ _MANIFEST_QUERY = (
     "const readAfter = read && oldest < last;\n"
     "for (const entry of namespaces) entry.created = created.has(entry.ns);\n"
     "const during = {namespaces: Object.fromEntries(states),\n"
-    "  databases: Object.fromEntries(databases)};\n"
+    "  databases: Object.fromEntries(databases),\n"
+    "  former_names: Object.fromEntries([...formerNames].filter(([ns, former]) =>\n"
+    '    former.length > 0 && states.get(ns) === "present"))};\n'
+    "const duringRead = read && viewsAsked && oldest < from\n"
+    f"  && text(during).length <= {_NAMES_MAX};\n"
     "const result = {namespaces: namespaces, namespace_count: namespaceCount,\n"
-    f"  changed_during: text(during).length <= {_NAMES_MAX} ? during : null,\n"
+    "  changed_during: duringRead ? during : null,\n"
     "  index_count: indexCount, ddl_count: ddl, oplog_complete: read && oldest < start,\n"
     "  structure_changes_after: readAfter ? structureAfter : null,\n"
     "  account_changes_after: readAfter ? accountsAfter : null,\n"

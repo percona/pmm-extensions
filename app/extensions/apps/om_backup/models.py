@@ -1597,8 +1597,8 @@ class BackupManifestResult(BaseModel):
         backup started and that the backup's files lack, sorted.
     :param ddl_count: How many drops, renames and changes of indexes and options the
         oplog holds from the backup's start to its last write, or ``None`` when it no
-        longer reaches back to the start or was not read in time, or the member lagged
-        behind the last write. One command can count more than once.
+        longer reaches back to the start or was not read in time, or the member was not
+        seen past the last write. One command can count more than once.
     :param warnings: What a reader should know about the manifest.
     :param truncated: Whether options and indexes were left out.
     :param users: The users the member had when the step ran, sorted, without PBM's own,
@@ -1609,19 +1609,22 @@ class BackupManifestResult(BaseModel):
         their indexes the oplog holds from the backup's last write to this reading, which
         the backup may lack though the manifest shows them. One command can count more
         than once. ``None`` when they were not recorded, the oplog could not tell or
-        the member lagged behind the backup.
+        the member was not seen past the last write.
     :param account_changes_after: How many changes of users and roles it holds since
         then, or ``None`` as for ``structure_changes_after``.
     :param namespaces_created: The namespaces created, or renamed to, while the backup
         ran, that existed at its last write and that its files lack, sorted. A restore
         brings them back too. ``None`` when they were not recorded or do not all fit,
-        the backup's files could not be read or hold a selection, or as ``ddl_count``.
+        the backup's files could not be read or hold a selection, the oplog does not
+        reach back to a minute before the start, a database was dropped since the last
+        write, or as ``ddl_count``.
     :param namespaces_removed: Those of ``namespaces`` that were dropped or renamed away
         by the backup's last write, sorted. A restore does not leave them. ``None`` as
         for ``namespaces_created``.
     :param namespaces_unsettled: The namespaces that a restore may or may not leave,
-        sorted, as they changed in the very second of the backup's last write or can be
-        a view whose definition was dropped. ``None`` as for ``namespaces_created``.
+        sorted, as they changed in the very second of the backup's last write, can be a
+        view whose definition was dropped, or were renamed from a collection that the
+        backup's files lack. ``None`` as for ``namespaces_created``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1664,12 +1667,15 @@ class LiveChangesDocument(BaseModel):
         namespace created, dropped or renamed.
     :param databases: The same of each database dropped, or whose views were, for its
         namespaces that ``namespaces`` does not name.
+    :param former_names: For each present namespace whose collection is older than the
+        backup, the names it had before, the oldest first.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     namespaces: dict[_Namespace, NamespaceState]
     databases: dict[_PbmText, NamespaceState]
+    former_names: dict[_Namespace, list[_Namespace]]
 
 
 class LiveNamespaceDocument(BaseModel):
@@ -1703,7 +1709,7 @@ class LiveManifestDocument(BaseModel):
     :param ddl_count: The changes of namespaces, their options and indexes between the
         backup's start and last write, creations aside.
     :param oplog_complete: Whether the oplog reaches back to the backup's start and was
-        read whole, by a member that had the backup's last write before anything was
+        read whole, by a member that was past the backup's last write before anything was
         read, without which ``created``, ``ddl_count`` and ``changed_during`` say
         nothing.
     :param truncated: Whether options and indexes were left out.
@@ -1712,12 +1718,13 @@ class LiveManifestDocument(BaseModel):
     :param roles: The roles defined on the member, or ``None`` as for ``users``.
     :param structure_changes_after: The changes of namespaces, their options and indexes
         since the backup's last write, creations included, or ``None`` when the oplog
-        does not reach back to it or was not read whole, or the member did not have that
-        write yet.
+        does not reach back to it or was not read whole, or the member was not past that
+        write.
     :param account_changes_after: The changes of users and roles since then, or ``None``
         as for ``structure_changes_after``.
     :param changed_during: What the changes during the backup left, or ``None`` when the
-        names do not all fit or the step did not read them.
+        names do not all fit, some changes could not be read, or the step did not read
+        them.
     """
 
     model_config = ConfigDict(extra="forbid")

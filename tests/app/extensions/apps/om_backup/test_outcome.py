@@ -1577,6 +1577,49 @@ class TestManifestOutcome:
                 {"databases": {"shop": "unsettled"}},
                 ([], [], ["shop.orders", "shop.other"]),
             ),
+            (
+                {
+                    "namespaces": {"shop.orders": "gone", "shop.b": "present"},
+                    "former_names": {"shop.b": ["shop.orders"]},
+                },
+                (["shop.b"], ["shop.orders"], []),
+            ),
+            (
+                {
+                    "namespaces": {"shop.a": "gone", "shop.b": "present"},
+                    "former_names": {"shop.b": ["shop.a"]},
+                },
+                ([], [], ["shop.b"]),
+            ),
+            (
+                {
+                    "namespaces": {"shop.a": "gone", "shop.orders": "present"},
+                    "former_names": {"shop.orders": ["shop.a"]},
+                },
+                ([], [], []),
+            ),
+            (
+                {
+                    "namespaces": {
+                        "shop.a": "gone",
+                        "shop.orders": "gone",
+                        "shop.c": "present",
+                    },
+                    "former_names": {"shop.c": ["shop.a", "shop.orders"]},
+                },
+                (["shop.c"], ["shop.orders"], []),
+            ),
+            (
+                {
+                    "namespaces": {
+                        "shop.a": "gone",
+                        "shop.b": "gone",
+                        "shop.c": "present",
+                    },
+                    "former_names": {"shop.c": ["shop.a", "shop.b"]},
+                },
+                ([], [], ["shop.c"]),
+            ),
         ],
         ids=[
             "created",
@@ -1587,16 +1630,21 @@ class TestManifestOutcome:
             "in-the-last-second",
             "database-dropped-and-one-created-again",
             "views-dropped",
+            "files-read-before-the-rename",
+            "files-lack-what-was-renamed",
+            "files-read-after-the-rename",
+            "files-read-between-two-renames",
+            "files-lack-every-former-name",
         ],
     )
     def test_changes_during_the_backup_keep_their_own_lists(
         self,
-        changes: dict[str, dict[str, str]],
+        changes: dict[str, dict[str, Any]],
         settled: tuple[list[str], list[str], list[str]],
     ) -> None:
         """Say what a restore adds to the files' list, and leaves out, beside it."""
         held = ["shop.orders", "shop.other", "stock.items"]
-        document = {"namespaces": {}, "databases": {}} | changes
+        document = {"namespaces": {}, "databases": {}, "former_names": {}} | changes
 
         summary = manifest(held, changed_during=document).summary
 
@@ -1623,7 +1671,11 @@ class TestManifestOutcome:
         self, archived: list[str] | None, nss: Any, change: dict[str, Any]
     ) -> None:
         """Report no list, never an empty one, when it could lack a name."""
-        changes = {"namespaces": {"shop.made": "present"}, "databases": {}}
+        changes = {
+            "namespaces": {"shop.made": "present"},
+            "databases": {},
+            "former_names": {},
+        }
 
         summary = manifest(
             archived, nss=nss, **({"changed_during": changes} | change)

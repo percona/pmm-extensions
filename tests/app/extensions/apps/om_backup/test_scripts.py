@@ -5710,10 +5710,155 @@ class TestManifestQuery:
         """Keep what the entries leave of each name, and none written afterwards."""
         world = {"databases": {"shop": []}, "oplog": [_OLDEST, *entries, _NEWEST]}
 
-        assert run_manifest_query(tmp_path, world)["changed_during"] == {
-            "namespaces": namespaces,
-            "databases": databases,
+        changed = run_manifest_query(tmp_path, world)["changed_during"]
+
+        assert changed["namespaces"] == namespaces
+        assert changed["databases"] == databases
+
+    @pytest.mark.parametrize(
+        ("entries", "former_names"),
+        [
+            (
+                [_oplog(150, "shop", renameCollection="shop.a", to="shop.b")],
+                {"shop.b": ["shop.a"]},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", renameCollection="shop.b", to="shop.c"),
+                ],
+                {"shop.c": ["shop.a", "shop.b"]},
+            ),
+            (
+                [
+                    _oplog(140, "shop", create="a"),
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", renameCollection="shop.b", to="shop.c"),
+                ],
+                {},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", create="a"),
+                ],
+                {"shop.b": ["shop.a"]},
+            ),
+            (
+                [
+                    _oplog(140, "shop", drop="a"),
+                    _oplog(145, "shop", create="a"),
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                ],
+                {},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.c"),
+                    _oplog(155, "shop", renameCollection="shop.b", to="shop.a"),
+                    _oplog(160, "shop", renameCollection="shop.c", to="shop.b"),
+                ],
+                {"shop.a": ["shop.b"], "shop.b": ["shop.a", "shop.c"]},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", drop="b"),
+                ],
+                {},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", drop="b"),
+                    _oplog(170, "shop", create="b"),
+                ],
+                {},
+            ),
+            ([_oplog(200, "shop", renameCollection="shop.a", to="shop.b")], {}),
+        ],
+        ids=[
+            "renamed",
+            "renamed-twice",
+            "created-and-renamed-twice",
+            "renamed-and-its-old-name-created",
+            "created-again-and-renamed",
+            "swapped",
+            "renamed-and-dropped",
+            "renamed-dropped-and-created",
+            "last-second",
+        ],
+    )
+    def test_a_renamed_collection_keeps_its_names_since_the_start(
+        self,
+        tmp_path: Path,
+        entries: list[dict[str, Any]],
+        former_names: dict[str, list[str]],
+    ) -> None:
+        """Name what a present name was before, unless it was created meanwhile."""
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, *entries, _NEWEST]}
+
+        changed = run_manifest_query(tmp_path, world)["changed_during"]
+
+        assert changed["former_names"] == former_names
+
+    @pytest.mark.parametrize(
+        ("dropped", "known"),
+        [
+            (_oplog(199, "sold", dropDatabase=1), True),
+            (_oplog(200, "sold", dropDatabase=1), False),
+            (_oplog(300, "sold", dropDatabase=1), False),
+            (_oplog(300, "sold", drop="system.views"), False),
+            (_oplog(300, "shop", dropDatabase=1), True),
+            (_oplog(300, "config", drop="x"), True),
+        ],
+        ids=[
+            "before-the-last-write",
+            "last-second",
+            "after",
+            "emptied",
+            "there-again",
+            "internal",
+        ],
+    )
+    def test_changes_in_a_database_dropped_since_are_not_known(
+        self, tmp_path: Path, dropped: dict[str, Any], *, known: bool
+    ) -> None:
+        """Report nothing when the changes of a dropped database's views were not read."""
+        view = _document(150, "i", "sold.system.views", "sold.v")
+        entries = [_oplog(140, "shop", create="x"), view, dropped]
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, *entries, _NEWEST]}
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert (document["changed_during"] is not None) is known
+        assert document["oplog_complete"] is True
+
+    @pytest.mark.parametrize(("oldest", "known"), [(39, True), (40, False)])
+    def test_names_are_followed_from_a_minute_before_the_start(
+        self, tmp_path: Path, oldest: int, *, known: bool
+    ) -> None:
+        """Follow them from there, and count and mark only from the start."""
+        entries = [
+            _oplog(40, "shop", drop="x"),
+            _oplog(99, "shop", renameCollection="shop.a", to="shop.b"),
+        ]
+        world = {
+            "databases": {"shop": [{"name": "b", "type": "collection"}]},
+            "oplog": [_OLDEST | {"t": oldest}, *entries, _NEWEST],
         }
+
+        document = run_manifest_query(tmp_path, world)
+
+        changed = {
+            "namespaces": {"shop.x": "gone", "shop.a": "gone", "shop.b": "present"},
+            "databases": {},
+            "former_names": {"shop.b": ["shop.a"]},
+        }
+        assert document["changed_during"] == (changed if known else None)
+        assert document["oplog_complete"] is True
+        assert document["ddl_count"] == 0
+        assert [entry["created"] for entry in document["namespaces"]] == [False]
 
     def test_changed_names_that_do_not_fit_are_not_reported(
         self, tmp_path: Path
@@ -5838,18 +5983,19 @@ class TestManifestQuery:
     @pytest.mark.parametrize(
         ("applied", "caught_up"),
         [
-            ([200], True),
+            ([201], True),
             ([199], False),
-            ([150, 199, 200], True),
-            ([*[199] * _LAG_WAIT_S, 200], True),
-            ([*[199] * (_LAG_WAIT_S + 1), 200], False),
+            ([200], False),
+            ([150, 199, 200, 201], True),
+            ([*[200] * _LAG_WAIT_S, 201], True),
+            ([*[200] * (_LAG_WAIT_S + 1), 201], False),
         ],
-        ids=["in-time", "behind", "catches-up", "at-the-end", "too-late"],
+        ids=["in-time", "behind", "idle", "catches-up", "at-the-end", "too-late"],
     )
     def test_a_member_behind_the_backup_is_waited_for_and_then_unknown(
         self, tmp_path: Path, applied: list[int], *, caught_up: bool
     ) -> None:
-        """Report no count, never zero, from a member without the last write."""
+        """Report no count, never zero, from a member not past the last write's second."""
         world = {
             "databases": {"shop": [{"name": "orders", "type": "collection"}]},
             "oplog": [_OLDEST, _NEWEST],
