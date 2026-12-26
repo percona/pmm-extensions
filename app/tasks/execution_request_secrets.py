@@ -58,6 +58,7 @@ __all__ = [
     "MD5_CHECKSUM_META_KEY",
     "PAYLOAD_LEAF",
     "REDACTED_LEAF",
+    "RESTRICTED_OUTPUT_META_KEY",
     "RESTRICTED_RUN_TRACKING_KEYS",
     "SNIPPET_SOURCE_META_KEY",
     "TASKS_CLIENT_LOG_POLICY",
@@ -115,6 +116,10 @@ ENCRYPTED_LEAVES: Final = (ARGS_LEAF, CONFIG_LEAF, PAYLOAD_LEAF)
 ENCRYPTED_META_KEYS: Final = tuple(
     leaf.split(".")[1] for leaf in ENCRYPTED_LEAVES if leaf.startswith("meta.")
 )
+
+#: ``meta`` key a submitter sets on a run whose output only an admin or the service
+#: principal may read. Its presence restricts the run, whatever its value.
+RESTRICTED_OUTPUT_META_KEY: Final = "_restricted_output"
 
 #: ``meta`` key holding the rendering of ``meta.args`` with every credential
 #: value masked, recorded by the submitter beside the raw arguments. It is what

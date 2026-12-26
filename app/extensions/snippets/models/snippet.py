@@ -88,8 +88,10 @@ from app.extensions.snippets.models.meta import (
     SnippetMetaParametersValidationResult,
 )
 from app.extensions.snippets.utils import generate_unique_identifiers, guess_mime_type
-from app.tasks.execution_request_secrets import MASKED_ARGS_META_KEY
-from app.tasks.models.constants import RESTRICTED_OUTPUT_META_KEY
+from app.tasks.execution_request_secrets import (
+    MASKED_ARGS_META_KEY,
+    RESTRICTED_OUTPUT_META_KEY,
+)
 
 _ONE_HOUR = 60 * 60
 _SEVEN_DAYS = 7 * 24 * _ONE_HOUR

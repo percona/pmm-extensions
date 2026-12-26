@@ -43,9 +43,9 @@ from app.tasks.db import get_async_session_maker
 from app.tasks.execution.executors.celery.models import CeleryExecutor
 from app.tasks.execution.models import BaseExecutor
 from app.tasks.execution.nomad_lifecycle import normalize_nomad_config_value
+from app.tasks.execution_request_secrets import RESTRICTED_OUTPUT_META_KEY
 from app.tasks.models import (
     normalize_requirements_meta,
-    RESTRICTED_OUTPUT_META_KEY,
     Task,
     TaskBackendEnum,
     TaskExecuteRequest,
@@ -363,7 +363,7 @@ async def get_task_history_with_readable_output(
     """Return a task history whose output the caller may read.
 
     Any authenticated user may, unless the run was submitted with
-    :data:`~app.tasks.models.RESTRICTED_OUTPUT_META_KEY`.
+    :data:`~app.tasks.execution_request_secrets.RESTRICTED_OUTPUT_META_KEY`.
 
     :param task_history: The task history, with its task.
     :param user: The authenticated caller.

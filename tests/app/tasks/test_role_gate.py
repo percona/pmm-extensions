@@ -36,11 +36,11 @@ from app.tasks.deps import get_request_executor, get_session
 from app.tasks.execution.models import BaseExecutor
 from app.tasks.execution_request_secrets import (
     MD5_CHECKSUM_META_KEY,
+    RESTRICTED_OUTPUT_META_KEY,
     SNIPPET_SOURCE_META_KEY,
 )
 from app.tasks.main import tasks_app
 from app.tasks.models import (
-    RESTRICTED_OUTPUT_META_KEY,
     TaskExecutionRequest,
     TaskHistory,
     TaskHistoryResponse,

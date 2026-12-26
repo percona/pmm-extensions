@@ -79,11 +79,11 @@ from app.tasks.execution_request_secrets import (
     ENCRYPTED_META_KEYS,
     MASKED_ARGS_META_KEY,
     PAYLOAD_LEAF,
+    RESTRICTED_OUTPUT_META_KEY,
 )
 from app.tasks.logs.log_writer import TaskHistoryLogWriter
 from app.tasks.models import (
     INVENTORY_SYNC_FIRST_RUN_KEY,
-    RESTRICTED_OUTPUT_META_KEY,
     Task,
     TaskBackendEnum,
     TaskExecutionRequest,

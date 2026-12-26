@@ -92,11 +92,11 @@ from app.tasks.execution.nomad_lifecycle import (
 from app.tasks.execution_request_secrets import (
     DISPLAY_ONLY_META_KEYS,
     ENCRYPTED_META_KEYS,
+    RESTRICTED_OUTPUT_META_KEY,
 )
 from app.tasks.logs.log_writer import TaskHistoryLogWriter
 from app.tasks.models import (
     DispatchLock,
-    RESTRICTED_OUTPUT_META_KEY,
     SYSTEM_USER,
     Task,
     TaskBackendEnum,

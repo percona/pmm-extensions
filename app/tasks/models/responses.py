@@ -31,11 +31,11 @@ from app.tasks.execution_request_secrets import (
     publish_masked_args,
     publish_restricted_request,
     redact_request_leaves,
+    RESTRICTED_OUTPUT_META_KEY,
 )
 from app.tasks.models.bases import TaskBase, TaskHistoryBase
 from app.tasks.models.constants import (
     GENERIC_EXECUTOR_TASK_NAMES,
-    RESTRICTED_OUTPUT_META_KEY,
     STORED_REQUEST_CONTEXT,
 )
 from app.tasks.models.enums import LogCaptureStatusEnum, TaskBackendEnum

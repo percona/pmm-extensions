@@ -83,9 +83,9 @@ from app.tasks.db.seed import NOMAD_EXEC_ARTIFACT
 from app.tasks.deps import get_session
 from app.tasks.execution.executors.nomad.steps import NomadStep
 from app.tasks.execution.models import BaseExecutor
+from app.tasks.execution_request_secrets import RESTRICTED_OUTPUT_META_KEY
 from app.tasks.main import tasks_app
 from app.tasks.models import (
-    RESTRICTED_OUTPUT_META_KEY,
     TaskLog,
     TaskLogType,
     TaskWrite,
