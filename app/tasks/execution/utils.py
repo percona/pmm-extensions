@@ -16,12 +16,16 @@
 """Define utilities shared across the task executors."""
 
 import ast
+from functools import lru_cache
 from gzip import GzipFile
 from io import BytesIO
+from threading import Lock
 
 from python_minifier import minify
 
 MINIFIER_ERRORS = (SyntaxError, ValueError, RuntimeError, TypeError, AssertionError)
+# One script is sent to every host of a scan, and minifying it takes up to half a second.
+MINIFIED_SCRIPTS_KEPT = 16
 
 
 def holds_requotable_f_string(content: str) -> bool:
@@ -84,6 +88,24 @@ def minify_file_content(content: str, file_ext: str = "") -> str:
         )
     except MINIFIER_ERRORS:
         return content
+
+
+_minify_lock = Lock()
+_minify_kept = lru_cache(maxsize=MINIFIED_SCRIPTS_KEPT)(minify_file_content)
+
+
+def minify_shipped_script(content: str) -> str:
+    """Return a shipped script minified, once per process for all its hosts.
+
+    One caller minifies at a time, so hosts sent the same script together share
+    one result. The latest sources and results stay in memory: pass no text that
+    a submitter wrote, which may hold a secret.
+
+    :param content: The source of a script that ships with the application.
+    :return: What :func:`minify_file_content` returns for it.
+    """
+    with _minify_lock:
+        return _minify_kept(content)
 
 
 def gzip_compress(data: str, encoding: str = "utf-8") -> bytes:

@@ -264,6 +264,14 @@ class TaskExecutionRequest(BaseModel):
         for name, value in super().__repr_args__():
             yield name, redacted.get(name, value)
 
+    @property
+    def is_payload_reference(self) -> bool:
+        """Return whether the payload names a shipped file instead of holding text.
+
+        :return: Whether the payload is a ``file://`` reference.
+        """
+        return bool(self.payload) and self.payload.strip().startswith("file://")
+
     @cached_property
     def payload_content(self) -> str | None:
         """Return the payload content, resolving a ``file://`` reference to file text.
@@ -276,7 +284,7 @@ class TaskExecutionRequest(BaseModel):
         :raises PayloadReferenceError: If a ``file://`` reference cannot be
             resolved to an existing file.
         """
-        if self.payload and self.payload.strip().startswith("file://"):
+        if self.payload and self.is_payload_reference:
             return resolve_payload_reference(self.payload).read_text()
         return self.payload
 
