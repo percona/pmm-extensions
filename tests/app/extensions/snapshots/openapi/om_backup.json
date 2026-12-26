@@ -7760,7 +7760,7 @@
       },
       "om_backup__UserLoginResult": {
         "additionalProperties": false,
-        "description": "Report whether a member let a user log in.\n\n:param kind: ``user_login``.\n:param username: The user, in ``admin``.\n:param logged_in: Whether the login worked from the member itself; ``false`` only when\n    the member refused it.",
+        "description": "Report whether a member let a user log in.\n\n:param kind: ``user_login``.\n:param username: The user, in ``admin``.\n:param logged_in: Whether the login worked from the member itself; ``false`` only when\n    the member refused it twice, a few seconds apart.\n:param primary: Whether the member was the primary then. A secondary may still know\n    the users of before a restore.",
         "properties": {
           "kind": {
             "const": "user_login",
@@ -7769,6 +7769,10 @@
           },
           "logged_in": {
             "title": "Logged In",
+            "type": "boolean"
+          },
+          "primary": {
+            "title": "Primary",
             "type": "boolean"
           },
           "username": {
@@ -7782,7 +7786,8 @@
         "required": [
           "kind",
           "username",
-          "logged_in"
+          "logged_in",
+          "primary"
         ],
         "title": "UserLoginResult",
         "type": "object"

@@ -2183,7 +2183,9 @@ class UserLoginResult(BaseModel):
     :param kind: ``user_login``.
     :param username: The user, in ``admin``.
     :param logged_in: Whether the login worked from the member itself; ``false`` only when
-        the member refused it.
+        the member refused it twice, a few seconds apart.
+    :param primary: Whether the member was the primary then. A secondary may still know
+        the users of before a restore.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -2191,6 +2193,7 @@ class UserLoginResult(BaseModel):
     kind: Literal[BackupStepKind.USER_LOGIN]
     username: _SafeName
     logged_in: bool
+    primary: bool
 
 
 #: What a backup or restore step that finished reports, told apart by ``kind``.

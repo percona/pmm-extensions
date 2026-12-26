@@ -1086,7 +1086,11 @@ RESTORE_ANSWERS: dict[BackupStepKind, dict[str, Any]] = {
     },
     BackupStepKind.WRITE_BLOCK: {"mode_before": 1, "mode": 2, "can_switch": True},
     BackupStepKind.USERS_UPSERT: {"username": "shop app", "created": False},
-    BackupStepKind.USER_LOGIN: {"username": "shop app", "logged_in": False},
+    BackupStepKind.USER_LOGIN: {
+        "username": "shop app",
+        "logged_in": False,
+        "primary": True,
+    },
 }
 
 

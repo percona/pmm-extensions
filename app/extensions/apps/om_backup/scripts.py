@@ -1369,16 +1369,19 @@ _USER_QUERY = (
     "};\n"
     f"{_ANSWER_TAIL}"
 )
-#: The query that tries a user's login on the member itself (:data:`_MEMBER_QUERY`). Only
-#: the server's own refusal, by a member that holds data, says that it does not work; any
-#: other error ends ``mongosh``.
+#: How long a refused login waits before its second try, in milliseconds.
+_LOGIN_PAUSE_MS = 3_000
+#: The query that tries a user's login on the member itself (:data:`_MEMBER_QUERY`), a
+#: second time :data:`_LOGIN_PAUSE_MS` after a refusal, as the server refuses for passing
+#: errors too. Only two refusals by a member that holds data say that it does not work; any
+#: other error ends ``mongosh``. It says whether the member was the primary, as a secondary
+#: may still know the users of before.
 _LOGIN_QUERY = (
     f"{_CONNECT_QUERY}"
     f"{_QUERY_TOOLS}"
     f"{_MEMBER_QUERY}"
     f"const user = process.env.{_QUERY_NAME_VAR};\n"
-    "const answer = () => {\n"
-    f'  if (!parts) return "{StepReport.NO_CONNECTION}";\n'
+    "const tryLogin = () => {\n"
     "  const conn = openMember();\n"
     "  const hello = helloOf(conn);\n"
     "  if (!hello.isWritablePrimary && !hello.secondary) {\n"
@@ -1391,7 +1394,16 @@ _LOGIN_QUERY = (
     f"    if (error.code !== {_AUTHENTICATION_FAILED}) throw error;\n"
     "    loggedIn = false;\n"
     "  }\n"
-    "  return text({username: user, logged_in: loggedIn});\n"
+    "  return {username: user, logged_in: loggedIn, primary: Boolean(hello.isWritablePrimary)};\n"
+    "};\n"
+    "const answer = () => {\n"
+    f'  if (!parts) return "{StepReport.NO_CONNECTION}";\n'
+    "  let tried = tryLogin();\n"
+    "  if (!tried.logged_in) {\n"
+    f"    sleep({_LOGIN_PAUSE_MS});\n"
+    "    tried = tryLogin();\n"
+    "  }\n"
+    "  return text(tried);\n"
     "};\n"
     f"{_ANSWER_TAIL}"
 )

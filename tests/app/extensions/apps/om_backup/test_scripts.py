@@ -106,6 +106,7 @@ from app.extensions.apps.om_backup.scripts import (
     _INVENTORY_QUERY,
     _INVENTORY_READ_MAX_MS,
     _LAG_WAIT_S,
+    _LOGIN_PAUSE_MS,
     _LOGIN_QUERY,
     _MANIFEST_QUERY,
     _NAMES_MAX,
@@ -5086,7 +5087,9 @@ class TestClusterInventoryRuns:
 #: ``world.late`` set, every timer has already run out. The member has applied its
 #: oplog, or up to the next time of ``world.applied`` at each ``hello``. ``world.pbm`` holds
 #: PBM's collections, in which ``{"$t": 5}`` is a timestamp; ``world.mode`` is the write
-#: block's; and what a query changed or logged in as goes to a file beside the world's.
+#: block's; the logins fail with ``world.auth_error``, each with its own when that is a
+#: list; and what a query changed or logged in as, and a wait of more than a second, goes
+#: to a file beside the world's.
 _MONGOSH_FAKE = """{
 const fs = require("fs");
 const world = JSON.parse(fs.readFileSync(process.env.FAKE_WORLD, "utf8"),
@@ -5101,7 +5104,10 @@ globalThis.setTimeout = (act) => {
   timers += 1;
 };
 globalThis.clearTimeout = () => { timers -= 1; };
-globalThis.sleep = (ms) => { if (ms !== 1000) process.exit(9); };
+globalThis.sleep = (ms) => {
+  if (ms > 1000) done({slept: ms});
+  else if (ms !== 1000) process.exit(9);
+};
 process.on("exit", (code) => { if (timers) process.exitCode = code || 9; });
 globalThis.EJSON = {stringify: (value) => JSON.stringify(value)};
 globalThis.Timestamp = ({t}) => ({t: t, getHighBitsUnsigned: () => t});
@@ -5245,10 +5251,10 @@ const aggregate = (pipeline, {enableUtf8Validation = true, maxTimeMS} = {}) => {
     return stages[operator](entries, argument);
   }, []));
 };
+const next = (list) => (list.length > 1 ? list.shift() : list[0]);
 const listings = {};
 const answers = {
   hello: () => {
-    const next = (list) => (list.length > 1 ? list.shift() : list[0]);
     const applied = Timestamp({t: next(world.applied ?? [world.oplog.at(-1).t])});
     const {time, ...hello} = next(world.hellos ?? [{time: 0}]);
     return {...hello, localTime: new Date(time * 1000), lastWrite: {opTime: {ts: applied}},
@@ -5294,7 +5300,9 @@ globalThis.Mongo = class {
     const collections = world.databases[name] || [];
     return {
       auth: (user, password) => {
-        if (world.auth_error) throw failed(world.auth_error);
+        const code = next([].concat(world.auth_error ?? 0));
+        if (Array.isArray(world.auth_error)) world.auth_error.shift();
+        if (code) throw failed(code);
         done({user, password});
       },
       adminCommand: answer,
@@ -7248,7 +7256,7 @@ class TestRestoreStepsRun:
         ("step_kind", "done"),
         [
             (BackupStepKind.USERS_UPSERT, {"created": True}),
-            (BackupStepKind.USER_LOGIN, {"logged_in": False}),
+            (BackupStepKind.USER_LOGIN, {"logged_in": False, "primary": True}),
         ],
     )
     def test_a_users_password_reaches_one_mongosh_alone(
@@ -7931,37 +7939,65 @@ class TestRestoreQueries:
         assert self._done(tmp_path) == []
 
     @pytest.mark.parametrize(
-        ("change", "logged_in"), [({}, True), ({"auth_error": 18}, False)]
+        ("refusals", "logged_in"), [([], True), ([18], True), ([18, 18], False)]
     )
-    @pytest.mark.parametrize(
-        "hello", [_PRIMARY, {"secondary": True}], ids=["primary", "secondary"]
-    )
+    @pytest.mark.parametrize("primary", [True, False], ids=["primary", "secondary"])
     def test_a_login_is_tried_on_the_member_alone(
         self,
         tmp_path: Path,
-        hello: dict[str, Any],
-        change: dict[str, Any],
+        refusals: list[int],
         *,
         logged_in: bool,
+        primary: bool,
     ) -> None:
-        """Say whether the member let the user in, over ``127.0.0.1`` alone."""
-        world = _pbm_world() | {"logs_uris": True, "hellos": [hello]} | change
+        """Try once more after a refusal, over ``127.0.0.1`` alone, and name the member."""
+        world = _pbm_world() | {
+            "logs_uris": True,
+            "hellos": [_PRIMARY if primary else {"secondary": True}],
+            "auth_error": [*refusals, 0],
+        }
 
         line = run_query(tmp_path, _LOGIN_QUERY, world, **_LOGIN_VARIABLES)
 
-        assert json.loads(line) == {"username": USER_NAME, "logged_in": logged_in}
-        uri, *login = self._done(tmp_path)
-        assert uri.startswith(f"mongodb://127.0.0.1:{_PORT}/?directConnection=true&")
-        assert login == [{"user": USER_NAME, "password": USER_PASSWORD}] * logged_in
+        assert json.loads(line) == {
+            "username": USER_NAME,
+            "logged_in": logged_in,
+            "primary": primary,
+        }
+        done = self._done(tmp_path)
+        uris = [entry for entry in done if isinstance(entry, str)]
+        assert len(uris) == min(len(refusals) + 1, 2)
+        assert {uri.split("&")[0] for uri in uris} == {
+            f"mongodb://127.0.0.1:{_PORT}/?directConnection=true"
+        }
+        assert [entry for entry in done if entry not in uris] == [
+            {"slept": _LOGIN_PAUSE_MS}
+        ] * bool(refusals) + [
+            {"user": USER_NAME, "password": USER_PASSWORD}
+        ] * logged_in
+
+    def test_the_second_try_names_the_member_as_it_is_then(
+        self, tmp_path: Path
+    ) -> None:
+        """Say that a member which stepped down in between was no primary."""
+        world = _pbm_world() | {
+            "hellos": [_PRIMARY, {"secondary": True}],
+            "auth_error": 18,
+        }
+
+        line = run_query(tmp_path, _LOGIN_QUERY, world, **_LOGIN_VARIABLES)
+
+        assert json.loads(line)["primary"] is False
 
     @pytest.mark.parametrize(
         "change",
         [
             {"unreachable": ["127.0.0.1"]},
             {"auth_error": 91},
+            {"auth_error": [18, 91]},
             {"hellos": [{"arbiterOnly": True}], "auth_error": 18},
         ],
-        ids=["unreachable", "shutting-down", "arbiter"],
+        ids=["unreachable", "shutting-down", "refused-then-shutting-down", "arbiter"],
     )
     def test_a_member_that_cannot_tell_says_nothing_of_a_login(
         self, tmp_path: Path, change: dict[str, Any]
