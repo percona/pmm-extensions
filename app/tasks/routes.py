@@ -78,6 +78,7 @@ from app.tasks.deps import (
     TaskDep,
     TaskExecutor,
     TaskHistoryListQueryDep,
+    TaskHistoryOutputDep,
     TaskHistoryWithTaskDep,
     TaskListQueryDep,
     validate_chain_task_names,
@@ -534,7 +535,7 @@ async def retrieve_task_history(
 )
 async def list_task_history_events(
     executor: TaskExecutor,
-    task_history: TaskHistoryWithTaskDep,
+    task_history: TaskHistoryOutputDep,
 ) -> list[ExecutionEvent]:
     """Return structured execution events from executor tracking (oldest first)."""
     logger.debug("Requesting execution events for task history %s", task_history.id)
@@ -549,7 +550,7 @@ async def list_task_history_events(
 async def stream_task_history_logs(
     session: SessionDep,
     executor: TaskExecutor,
-    task_history: TaskHistoryWithTaskDep,
+    task_history: TaskHistoryOutputDep,
     offsets: LogsOffsetsDep,
     step: str | None = None,
     tail: Annotated[int | None, Query(ge=1)] = None,
@@ -621,7 +622,7 @@ async def stream_task_history_logs(
 )
 async def list_task_history_files(
     executor: TaskExecutor,
-    task_history: TaskHistoryWithTaskDep,
+    task_history: TaskHistoryOutputDep,
 ) -> dict[str, FileMetadata]:
     """List files from a task history."""
     logger.debug("Requesting files for task history %s", task_history.id)
@@ -664,7 +665,7 @@ def _output_file_path(output_files_path: str, path: str) -> str:
 async def stream_task_history_file(
     session: SessionDep,
     executor: TaskExecutor,
-    task_history: TaskHistoryWithTaskDep,
+    task_history: TaskHistoryOutputDep,
     path: str,
 ) -> StreamingResponse:
     """Stream a file from a task history.

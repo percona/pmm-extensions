@@ -23,6 +23,10 @@ ANY_OWNER = "ANY"
 #: one newline-separated string.
 REQUIREMENTS_META_KEY = "requirements"
 
+#: ``meta`` key a submitter sets on a run whose output only an admin or the service
+#: principal may read. Its presence restricts the run, whatever its value.
+RESTRICTED_OUTPUT_META_KEY = "_restricted_output"
+
 #: Validation context for a :class:`TaskExecutionRequest` read back from
 #: storage, where a legacy ``meta.requirements`` must not stop the row loading.
 STORED_REQUEST_CONTEXT: dict[str, bool] = {"stored": True}

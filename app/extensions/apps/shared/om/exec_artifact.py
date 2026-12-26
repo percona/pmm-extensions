@@ -326,11 +326,14 @@ class ScriptScratch:
     :param dir_name: The directory's name under the system temp directory.
     :param interpreter: The interpreter ``exec-artifact`` runs the script with;
         :data:`ROOT_INTERPRETER` runs it as root.
+    :param restricted_output: Whether only an admin or the service principal may read
+        what the scripts print.
     """
 
     artifact_type: str
     dir_name: str
     interpreter: str = ROOT_INTERPRETER
+    restricted_output: bool = False
 
     def directory(self) -> Path:
         """Return the scratch directory, created ``0700`` if needed.
@@ -513,6 +516,7 @@ class ScriptScratch:
             ),
             snippet_filename=filename,
             md5_checksum=digest,
+            restricted_output=self.restricted_output or None,
         )
         try:
             task_id = await post_task_execution(tasks_api, EXEC_ARTIFACT_TASK, meta)

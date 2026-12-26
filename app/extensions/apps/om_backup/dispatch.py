@@ -85,8 +85,13 @@ __all__ = [
 ARTIFACT_TYPE = "om_backup_step"
 #: The scratch directory's name under the system temp directory.
 STEP_SCRIPTS_DIR_NAME = "extensions-om-backup-steps"
-#: Where every PBM host step's script is served from, run as root.
-SCRATCH = ScriptScratch(artifact_type=ARTIFACT_TYPE, dir_name=STEP_SCRIPTS_DIR_NAME)
+#: Where every PBM host step's script is served from, run as root. As the steps' results
+#: are, what they print is for admins and the service principal.
+SCRATCH = ScriptScratch(
+    artifact_type=ARTIFACT_TYPE,
+    dir_name=STEP_SCRIPTS_DIR_NAME,
+    restricted_output=True,
+)
 
 #: A request for one step of a backup, its deletion or the check before a restore.
 type _BackupStepWrite = (

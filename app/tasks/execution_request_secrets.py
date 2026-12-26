@@ -51,16 +51,21 @@ __all__ = [
     "CONFIG_LEAF",
     "CONFIG_META_KEY",
     "DISPLAY_ONLY_META_KEYS",
+    "DOWNLOAD_REFERENCE_META_KEYS",
     "ENCRYPTED_LEAVES",
     "ENCRYPTED_META_KEYS",
     "MASKED_ARGS_META_KEY",
+    "MD5_CHECKSUM_META_KEY",
     "PAYLOAD_LEAF",
     "REDACTED_LEAF",
+    "RESTRICTED_RUN_TRACKING_KEYS",
+    "SNIPPET_SOURCE_META_KEY",
     "TASKS_CLIENT_LOG_POLICY",
     "WITHHELD_ARGS_PLACEHOLDER",
     "decrypt_request_leaves",
     "encrypt_request_leaves",
     "publish_masked_args",
+    "publish_restricted_request",
     "redact_request_leaves",
     "redact_request_leaves_for_log",
     "reencrypt_request_leaves",
@@ -123,6 +128,18 @@ MASKED_ARGS_META_KEY: Final = "_masked_args"
 #: same run, and the leaf it renders is already compared in its own right, so a
 #: predicate deciding whether two requests are the same run skips these.
 DISPLAY_ONLY_META_KEYS: Final = (MASKED_ARGS_META_KEY,)
+
+#: The ``meta`` key holding the URL an executor downloads a run's script from.
+SNIPPET_SOURCE_META_KEY: Final = "snippet_source"
+
+#: The ``meta`` key holding the MD5 hex digest of a run's script.
+MD5_CHECKSUM_META_KEY: Final = "md5_checksum"
+
+#: The ``meta`` keys that refer the executor to a run's script.
+DOWNLOAD_REFERENCE_META_KEYS: Final = (SNIPPET_SOURCE_META_KEY, MD5_CHECKSUM_META_KEY)
+
+#: The ``tracking`` keys a response publishes for a run whose output is restricted.
+RESTRICTED_RUN_TRACKING_KEYS: Final = ("allocation_id", "evaluation_id", "job_id")
 
 #: What a response shows for ``meta.args`` when a run recorded arguments and no
 #: masked copy of them, so nothing can tell which of them are credentials.
@@ -288,6 +305,33 @@ def publish_masked_args(document: Mapping[str, Any]) -> dict[str, Any]:
                 else WITHHELD_ARGS_PLACEHOLDER
             )
     return result
+
+
+def publish_restricted_request(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``document`` as a response publishes it for a restricted run.
+
+    Applying this to its own output changes nothing, which the PMM Extensions
+    gateway relies on when it re-validates a response the Tasks service already
+    published.
+
+    :param document: The dumped execution request about to be serialised.
+    :return: A copy of ``document`` whose ``tracking`` carries only
+        :data:`RESTRICTED_RUN_TRACKING_KEYS` and whose ``meta`` carries none of
+        :data:`DOWNLOAD_REFERENCE_META_KEYS`.
+    """
+    return {
+        **document,
+        "meta": {
+            key: value
+            for key, value in (document.get("meta") or {}).items()
+            if key not in DOWNLOAD_REFERENCE_META_KEYS
+        },
+        "tracking": {
+            key: value
+            for key, value in (document.get("tracking") or {}).items()
+            if key in RESTRICTED_RUN_TRACKING_KEYS
+        },
+    }
 
 
 def redact_request_leaves_for_log(document: Mapping[str, Any]) -> dict[str, Any]:

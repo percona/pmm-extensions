@@ -99,3 +99,8 @@ def test_the_sweep_task_removes_only_expired_scripts(tmp_path: Path) -> None:
 
     assert not expired.exists()
     assert current.is_file()
+
+
+def test_what_the_steps_print_is_restricted() -> None:
+    """Submit every step as a run whose output only an admin may read, as its result."""
+    assert SCRATCH.restricted_output is True

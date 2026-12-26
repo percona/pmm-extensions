@@ -29,11 +29,13 @@ from app.tasks.anonymizer.entities import PIIEntity
 from app.tasks.execution_request_secrets import (
     ARGS_META_KEY,
     publish_masked_args,
+    publish_restricted_request,
     redact_request_leaves,
 )
 from app.tasks.models.bases import TaskBase, TaskHistoryBase
 from app.tasks.models.constants import (
     GENERIC_EXECUTOR_TASK_NAMES,
+    RESTRICTED_OUTPUT_META_KEY,
     STORED_REQUEST_CONTEXT,
 )
 from app.tasks.models.enums import LogCaptureStatusEnum, TaskBackendEnum
@@ -95,7 +97,10 @@ class TaskHistoryResponse(TaskHistoryBase, BaseSQLModel):
     copy the submitter recorded under ``meta._masked_args``, which equals the
     arguments only when none of them is a credential, or ``<withheld>`` when the
     run recorded arguments and no such copy. Arguments this deployment could not
-    read stay ``null``, and an empty value is published as it stands.
+    read stay ``null``, and an empty value is published as it stands. For a run
+    whose output is restricted, ``execution_request.tracking`` carries only the
+    executor's identifiers, ``meta`` no reference to the run's script, and the request
+    no key but the fields described here.
 
     :param execution_request: The request that triggered the task execution.
     :param status: The status of the task execution.
@@ -213,6 +218,29 @@ class TaskHistoryResponse(TaskHistoryBase, BaseSQLModel):
         if (self.execution_request.meta or {}).get(ARGS_META_KEY) is not None:
             self.execution_request = TaskExecutionRequest.model_validate(
                 publish_masked_args(self.execution_request.model_dump(mode="json")),
+                context=STORED_REQUEST_CONTEXT,
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _publish_restricted_request(self) -> Self:
+        """Publish of a restricted run's request only what identifies the run.
+
+        Of the request's own keys only the declared fields are kept, as it accepts any.
+        A replacement rather than an in-place edit, for the reason
+        :meth:`_redact_unreadable_request_leaves` gives.
+
+        :return: This response, its request reduced by
+            :func:`~app.tasks.execution_request_secrets.publish_restricted_request`
+            when the run's output is restricted.
+        """
+        if RESTRICTED_OUTPUT_META_KEY in (self.execution_request.meta or {}):
+            self.execution_request = TaskExecutionRequest.model_validate(
+                publish_restricted_request(
+                    self.execution_request.model_dump(
+                        mode="json", include=set(TaskExecutionRequest.model_fields)
+                    )
+                ),
                 context=STORED_REQUEST_CONTEXT,
             )
         return self
