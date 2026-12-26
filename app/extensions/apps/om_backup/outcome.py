@@ -69,6 +69,7 @@ from app.extensions.apps.om_backup.models import (
     MAX_TIMESTAMP,
     NamespacesSource,
     NamespaceState,
+    OlderCollectionsDocument,
     PbmAgentHeartbeat,
     PbmAgentsDocument,
     PbmAgentsResult,
@@ -1124,6 +1125,21 @@ def _changed_during(
     )
 
 
+def _may_stop(older: OlderCollectionsDocument, held: AbstractSet[str]) -> list[str]:
+    """Name the older collections whose changes a restore cannot replay.
+
+    :param older: What became of the older collections while the backup ran.
+    :param held: The namespaces of the backup's files.
+    :return: The names left by a collection the files hold under none of its names until
+        then, sorted.
+    """
+    return sorted(
+        ns
+        for ns, collections in older.left.items()
+        if any(held.isdisjoint([ns, *former]) for former in collections)
+    )
+
+
 def _manifest_result(
     live: LiveManifestDocument,
     archived: Iterable[str] | None,
@@ -1139,7 +1155,7 @@ def _manifest_result(
         replays only their changes, or ``None`` when that is not known.
     :return: The manifest.
     """
-    during = None
+    during, at_risk, may_stop = None, None, None
     members = {entry.ns: entry for entry in live.namespaces}
     if archived is None:
         source, names, missing = NamespacesSource.LIVE, sorted(members), []
@@ -1157,6 +1173,9 @@ def _manifest_result(
         index_count = sum(members[ns].index_count for ns in names if ns in members)
         if live.oplog_complete and live.changed_during and selective is False:
             during = _changed_during(live.changed_during, held)
+        if live.older_collections and selective is False:
+            at_risk = sorted(live.older_collections.renamed)
+            may_stop = _may_stop(live.older_collections, held)
     return BackupManifestResult(
         kind=BackupStepKind.BACKUP_MANIFEST,
         namespaces_source=source,
@@ -1174,6 +1193,8 @@ def _manifest_result(
         namespaces_created=during and during.created,
         namespaces_removed=during and during.removed,
         namespaces_unsettled=during and during.unsettled,
+        namespaces_at_risk=at_risk,
+        restore_may_stop=may_stop,
     )
 
 

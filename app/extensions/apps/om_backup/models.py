@@ -1679,6 +1679,19 @@ class BackupManifestResult(BaseModel):
         sorted, as they changed in the very second of the backup's last write, can be a
         view whose definition was dropped, or were renamed from a collection that the
         backup's files lack. ``None`` as for ``namespaces_created``.
+    :param namespaces_at_risk: The namespaces at the backup's last write whose
+        collection is older than the changes the backup holds and got its name while
+        the backup ran, by one or more renames, sorted. Whether the backup holds all of
+        their data is not confirmed. One can also be in ``namespaces`` or
+        ``namespaces_created``. ``None`` when the backup's files could not be read, hold
+        a selection or are not known to hold everything, when PBM's record of the backup
+        or a part of the oplog since the first of those changes is missing, or when the
+        names do not all fit.
+    :param restore_may_stop: The namespaces whose collection is older than those
+        changes and was dropped or renamed while the backup ran, and that the backup's
+        files hold under no name it had until then, sorted. A restore can stop with an
+        error at a change of one, after it removed the cluster's data. ``None`` as for
+        ``namespaces_at_risk``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1699,6 +1712,8 @@ class BackupManifestResult(BaseModel):
     namespaces_created: list[_Namespace] | None = None
     namespaces_removed: list[_Namespace] | None = None
     namespaces_unsettled: list[_Namespace] | None = None
+    namespaces_at_risk: list[_Namespace] | None = None
+    restore_may_stop: list[_Namespace] | None = None
 
 
 class NamespaceState(StrEnum):
@@ -1730,6 +1745,20 @@ class LiveChangesDocument(BaseModel):
     namespaces: dict[_Namespace, NamespaceState]
     databases: dict[_PbmText, NamespaceState]
     former_names: dict[_Namespace, list[_Namespace]]
+
+
+class OlderCollectionsDocument(BaseModel):
+    """Read what became of collections older than the changes a backup holds.
+
+    :param renamed: The names such collections were renamed to and kept.
+    :param left: The names such collections were dropped or renamed from, each with the
+        names the collection had before, once for each collection.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    renamed: list[_Namespace]
+    left: dict[_Namespace, list[list[_Namespace]]]
 
 
 class LiveNamespaceDocument(BaseModel):
@@ -1779,6 +1808,9 @@ class LiveManifestDocument(BaseModel):
     :param changed_during: What the changes during the backup left, or ``None`` when the
         names do not all fit, some changes could not be read, or the step did not read
         them.
+    :param older_collections: What became of older collections while the backup ran, or
+        ``None`` when the names do not all fit, the oplog could not be read back to the
+        first change the backup holds, or that change is not known.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1794,6 +1826,7 @@ class LiveManifestDocument(BaseModel):
     structure_changes_after: NonNegativeInt | None = None
     account_changes_after: NonNegativeInt | None = None
     changed_during: LiveChangesDocument | None = None
+    older_collections: OlderCollectionsDocument | None = None
 
 
 class ClusterDatabase(BaseModel):

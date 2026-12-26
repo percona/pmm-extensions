@@ -4961,6 +4961,7 @@ class TestBackupStepsRun:
         )
         assert f"OM_QUERY_SINCE={START_TS}" in environment.splitlines()
         assert f"OM_QUERY_LAST={LAST_WRITE_TS}" in environment.splitlines()
+        assert f"OM_QUERY_NAME={BACKUP_NAME}" in environment.splitlines()
 
 
 #: What an inventory's query writes for a primary with one database and one client.
@@ -5315,7 +5316,8 @@ globalThis.Mongo = class {
       getCollection: (coll) => (name === "local" ? oplog
         : coll === "system.users" ? accounts(world.users ?? [])
         : coll === "system.roles" ? accounts(world.roles ?? [])
-        : world.pbm && coll.startsWith("pbm") ? stored(coll) : {getIndexes: () => {
+        : world.pbm && name === "admin" && coll.startsWith("pbm") ? stored(coll)
+        : {getIndexes: () => {
         const found = collections.find((info) => info.name === coll);
         if (found.gone) {
           throw Object.assign(new Error("gone"), {codeName: "NamespaceNotFound"});
@@ -5383,7 +5385,10 @@ def run_manifest_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, An
     :param world: The member's ``databases`` and ``oplog``.
     :return: The document the query wrote.
     """
-    return json.loads(run_query(tmp_path, _MANIFEST_QUERY, world))
+    member = {"pbm": {}, **world}
+    return json.loads(
+        run_query(tmp_path, _MANIFEST_QUERY, member, OM_QUERY_NAME=BACKUP_NAME)
+    )
 
 
 def _oplog(t: int, ns: str, **command: Any) -> dict[str, Any]:
@@ -5416,6 +5421,36 @@ def _document(t: int, op: str, ns: str, name: str) -> dict[str, Any]:
 _OLDEST = {"t": 1, "op": "n", "ns": "", "o": {}}
 #: An entry newer than the backup's last write.
 _NEWEST = _OLDEST | {"t": 1000}
+
+
+def _rename(t: int, old: str, new: str, *, replaces: bool = False) -> dict[str, Any]:
+    """Return the oplog entry of a rename in ``shop``.
+
+    :param t: Its time in seconds.
+    :param old: The collection's name before.
+    :param new: Its name after.
+    :param replaces: Whether it dropped a collection of the new name.
+    :return: The entry.
+    """
+    dropped = {"dropTarget": "a-uuid"} if replaces else {}
+    return _oplog(
+        t, "shop", renameCollection=f"shop.{old}", to=f"shop.{new}", **dropped
+    )
+
+
+def _recorded_world(oplog: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return a member with PBM's record of the backup, whose changes begin at 110.
+
+    :param oplog: The member's oplog.
+    :return: The world.
+    """
+    replica_set = {"name": "rs0", "first_write_ts": {"$t": 110}}
+    return {
+        "databases": {"shop": []},
+        "oplog": oplog,
+        "hellos": [{"setName": "rs0", "time": 0}],
+        "pbm": {"pbmBackups": [{"name": BACKUP_NAME, "replsets": [replica_set]}]},
+    }
 
 
 @pytest.mark.parametrize(
@@ -5909,6 +5944,188 @@ class TestManifestQuery:
         assert document["oplog_complete"] is True
         assert document["ddl_count"] == 0
         assert [entry["created"] for entry in document["namespaces"]] == [False]
+
+    @pytest.mark.parametrize(
+        ("entries", "renamed", "left"),
+        [
+            ([_rename(150, "a", "b")], ["shop.b"], {"shop.a": [[]]}),
+            (
+                [_rename(150, "new", "a", replaces=True)],
+                ["shop.a"],
+                {"shop.new": [[]], "shop.a": [[]]},
+            ),
+            (
+                [_rename(150, "a", "old"), _rename(151, "new", "a")],
+                ["shop.old", "shop.a"],
+                {"shop.a": [[]], "shop.new": [[]]},
+            ),
+            (
+                [_rename(150, "a", "b"), _rename(160, "b", "a")],
+                ["shop.a"],
+                {"shop.a": [[]], "shop.b": [["shop.a"]]},
+            ),
+            (
+                [_oplog(120, "shop", create="tmp"), _rename(150, "tmp", "a")],
+                [],
+                {},
+            ),
+            (
+                [
+                    _oplog(120, "shop", create="tmp"),
+                    _rename(150, "tmp", "a", replaces=True),
+                ],
+                [],
+                {"shop.a": [[]]},
+            ),
+            ([_rename(150, "tmp", "a")], ["shop.a"], {"shop.tmp": [[]]}),
+            ([_oplog(150, "shop", drop="a")], [], {"shop.a": [[]]}),
+            (
+                [_rename(150, "a", "b"), _oplog(160, "shop", drop="b")],
+                [],
+                {"shop.a": [[]], "shop.b": [["shop.a"]]},
+            ),
+            (
+                [_oplog(120, "shop", create="a"), _oplog(150, "shop", drop="a")],
+                [],
+                {},
+            ),
+            (
+                [
+                    _oplog(150, "shop", drop="a"),
+                    _oplog(150, "shop", dropDatabase=1),
+                ],
+                [],
+                {"shop.a": [[]]},
+            ),
+            (
+                [_oplog(105, "shop", create="a"), _rename(150, "a", "b")],
+                ["shop.b"],
+                {"shop.a": [[]]},
+            ),
+            (
+                [_oplog(50, "shop", create="a"), _rename(150, "a", "b")],
+                ["shop.b"],
+                {"shop.a": [[]]},
+            ),
+            (
+                [_oplog(110, "shop", create="a"), _rename(150, "a", "b")],
+                ["shop.b"],
+                {"shop.a": [[]]},
+            ),
+            ([_rename(109, "a", "b")], [], {}),
+            ([_rename(200, "a", "b")], ["shop.b"], {"shop.a": [[]]}),
+            (
+                [_rename(150, "a", "b"), _oplog(200, "shop", drop="b")],
+                ["shop.b"],
+                {"shop.a": [[]], "shop.b": [["shop.a"]]},
+            ),
+            ([_rename(201, "a", "b"), _oplog(201, "shop", drop="c")], [], {}),
+            (
+                [_oplog(150, "shop", drop="system.buckets.a")],
+                [],
+                {"shop.a": [[]]},
+            ),
+            ([_oplog(150, "admin", drop="pbmLock")], [], {}),
+            (
+                [
+                    _oplog(150, "shop", drop="a"),
+                    _rename(155, "b", "a"),
+                    _rename(160, "a", "c"),
+                ],
+                ["shop.c"],
+                {"shop.a": [[]], "shop.b": [[]]},
+            ),
+        ],
+        ids=[
+            "renamed",
+            "swapped",
+            "rotated",
+            "away-and-back",
+            "created-and-renamed",
+            "created-and-renamed-over-another",
+            "created-before-and-renamed",
+            "dropped",
+            "renamed-and-dropped",
+            "created-and-dropped",
+            "database-dropped",
+            "created-between-the-start-and-the-first-change",
+            "created-within-the-minute-before",
+            "created-in-the-first-second",
+            "renamed-before-the-first-change",
+            "last-second",
+            "renamed-and-dropped-in-the-last-second",
+            "after",
+            "time-series",
+            "pbms-own",
+            "two-collections-of-one-name",
+        ],
+    )
+    def test_older_collections_are_followed_from_the_first_change(
+        self,
+        tmp_path: Path,
+        entries: list[dict[str, Any]],
+        renamed: list[str],
+        left: dict[str, list[list[str]]],
+    ) -> None:
+        """Follow the names of collections that the backup's changes did not create."""
+        world = _recorded_world([_OLDEST, *entries, _NEWEST])
+
+        older = run_manifest_query(tmp_path, world)["older_collections"]
+
+        assert (sorted(older["renamed"]), older["left"]) == (sorted(renamed), left)
+
+    @pytest.mark.parametrize(
+        ("change", "known"),
+        [
+            ({}, True),
+            ({"oplog": [_OLDEST | {"t": 109}, _NEWEST]}, True),
+            ({"oplog": [_OLDEST | {"t": 110}, _NEWEST]}, False),
+            ({"oplog_error": "CappedPositionLost"}, False),
+            ({"applied": [200]}, False),
+            ({"hellos": [{"setName": "rs1", "time": 0}]}, False),
+            ({"pbm": {"pbmBackups": []}}, False),
+            ({"pbm": {"pbmBackups": [{"name": BACKUP_NAME}]}}, False),
+            (
+                {
+                    "pbm": {
+                        "pbmBackups": [
+                            {"name": BACKUP_NAME, "replsets": [{"name": "rs0"}]}
+                        ]
+                    }
+                },
+                False,
+            ),
+            (
+                {
+                    "oplog": [_OLDEST]
+                    + [_oplog(150, "shop", drop=f"{n}{'x' * 200}") for n in range(2000)]
+                    + [_NEWEST]
+                },
+                False,
+            ),
+        ],
+        ids=[
+            "read",
+            "oplog-from-the-second-before",
+            "oplog-from-that-second",
+            "oplog-lost",
+            "behind",
+            "another-replica-set",
+            "no-record",
+            "no-replica-set",
+            "no-first-change",
+            "too-many-names",
+        ],
+    )
+    def test_older_collections_that_are_not_known_are_not_reported(
+        self, tmp_path: Path, change: dict[str, Any], *, known: bool
+    ) -> None:
+        """Report none of them, not empty ones, when a change could be missing."""
+        world = _recorded_world([_OLDEST, _NEWEST]) | change
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert (document["older_collections"] is not None) is known
 
     def test_changed_names_that_do_not_fit_are_not_reported(
         self, tmp_path: Path

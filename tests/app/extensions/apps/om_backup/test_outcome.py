@@ -1693,6 +1693,72 @@ class TestManifestOutcome:
         assert summary.namespaces_removed is None
         assert summary.namespaces_unsettled is None
 
+    @pytest.mark.parametrize(
+        ("held", "renamed", "left", "may_stop"),
+        [
+            (["shop.a"], ["shop.b"], {"shop.a": [[]]}, []),
+            (["shop.b"], ["shop.b"], {"shop.a": [[]]}, ["shop.a"]),
+            (["shop.b"], [], {"shop.a": [[]]}, ["shop.a"]),
+            (["shop.a"], [], {"shop.a": [[]]}, []),
+            (["shop.a"], [], {"shop.a": [[]], "shop.b": [["shop.a"]]}, []),
+            (
+                ["shop.c"],
+                ["shop.c"],
+                {"shop.b": [["shop.a"]], "shop.a": [[]]},
+                ["shop.a", "shop.b"],
+            ),
+            (["shop.c"], [], {"shop.a": [["shop.c"], []]}, ["shop.a"]),
+            (["shop.a"], ["shop.c", "shop.b"], {}, []),
+        ],
+        ids=[
+            "renamed-after-the-files-were-listed",
+            "renamed-before",
+            "dropped-before",
+            "dropped-after",
+            "renamed-and-dropped-after",
+            "renamed-twice-before",
+            "one-of-two-collections",
+            "sorted",
+        ],
+    )
+    def test_older_collections_keep_their_own_lists(
+        self,
+        held: list[str],
+        renamed: list[str],
+        left: dict[str, list[list[str]]],
+        may_stop: list[str],
+    ) -> None:
+        """Name the renamed ones, and those left that the files hold under no name."""
+        summary = manifest(
+            held, older_collections={"renamed": renamed, "left": left}
+        ).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_at_risk == sorted(renamed)
+        assert summary.restore_may_stop == may_stop
+
+    @pytest.mark.parametrize(
+        ("archived", "nss", "change"),
+        [
+            (["shop.orders"], None, {"older_collections": None}),
+            (["shop.orders"], ["shop.orders"], {}),
+            (["shop.orders"], "shop.orders", {}),
+            (None, None, {}),
+        ],
+        ids=["not-recorded", "selective", "not-known-if-selective", "files"],
+    )
+    def test_older_collections_that_are_not_known_are_not_empty_lists(
+        self, archived: list[str] | None, nss: Any, change: dict[str, Any]
+    ) -> None:
+        """Report neither list, never an empty one, when it could lack a name."""
+        older = {"older_collections": {"renamed": ["shop.b"], "left": {}}}
+
+        summary = manifest(archived, nss=nss, **(older | change)).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_at_risk is None
+        assert summary.restore_may_stop is None
+
     def test_unread_files_leave_the_members_namespaces(self) -> None:
         """List the member's namespaces, and say so, when PBM cannot read the files."""
         summary = manifest(None, stderr="Error: storage: refused").summary

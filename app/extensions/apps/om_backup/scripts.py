@@ -291,8 +291,10 @@ _RESYNC_REDUCTION = (
     f's/"msg":"{_JSON_STRING}"/"msg":""/g;'
     's/"kept":"/"msg":"/g'
 )
-#: The variables the manifest step's query reads the backup's start and last write from.
+#: The variables a query reads the backup's last write, and the name of what it looks for,
+#: from.
 _QUERY_LAST_VAR = "OM_QUERY_LAST"
+_QUERY_NAME_VAR = "OM_QUERY_NAME"
 #: The role PMM gives :data:`PBM_USER`, which PBM keeps through a restore as the user.
 _PBM_ROLE = "pbmAnyAction"
 #: The most one list of databases, users, roles or clients takes, in characters: four of
@@ -463,6 +465,12 @@ _COLLECTION_COMMANDS = (
 #: something was dropped since the last write in a database that is gone, as the changes of
 #: its views were not asked for.
 #:
+#: From the second the changes in the backup itself begin, by PBM's record of it, the pass
+#: also follows the collections older than that: the names they were renamed to, and the
+#: names they were dropped or renamed from, each with those they had before. One created
+#: in that very second counts as older. This is ``null`` when it does not all fit, when
+#: the member lacks the record, and when the oplog does not reach back to that second.
+#:
 #: A view, and a time series' view, is a document of ``system.views``; users and roles are
 #: documents too, and only their names are read, to leave out PBM's own. Changes of
 #: ``config``, of the server's own collections and of PBM's, which it makes during every
@@ -481,8 +489,12 @@ _MANIFEST_QUERY = (
     f"const start = Number(process.env.{_QUERY_SINCE_VAR});\n"
     f"const from = start - {_START_MARGIN_S};\n"
     f"const last = Number(process.env.{_QUERY_LAST_VAR});\n"
-    'const isPast = () => conn.getDB("admin").runCommand({hello: 1})\n'
-    "  .lastWrite.opTime.ts.getHighBitsUnsigned() > last;\n"
+    "let setName;\n"
+    "const isPast = () => {\n"
+    '  const hello = conn.getDB("admin").runCommand({hello: 1});\n'
+    "  setName = hello.setName;\n"
+    "  return hello.lastWrite.opTime.ts.getHighBitsUnsigned() > last;\n"
+    "};\n"
     "let caughtUp = isPast();\n"
     f"for (let waited = 0; !caughtUp && waited < {_LAG_WAIT_S}; waited += 1) {{\n"
     "  sleep(1000);\n"
@@ -499,7 +511,8 @@ _MANIFEST_QUERY = (
     f"const named = {json.dumps(_COLLECTION_COMMANDS)};\n"
     'const commands = named.concat("renameCollection", "dropDatabase");\n'
     "const projection = {ts: 1};\n"
-    'for (const field of ["op", "ns", "o2._id", "o._id", "o.to"]\n'
+    'for (const field of ["op", "ns", "o2._id", "o._id", "o.to",\n'
+    '  "o.dropTarget"]\n'
     '  .concat(commands.map((name) => "o." + name))) {\n'
     "  projection[field] = 1;\n"
     '  projection["o.applyOps." + field] = 1;\n'
@@ -523,9 +536,41 @@ _MANIFEST_QUERY = (
     '  return name || o.dropDatabase ? db + "." + (o[name] ?? "") : null;\n'
     "};\n"
     "const states = new Map();\n"
+    'const record = conn.getDB("admin").getCollection("pbmBackups")\n'
+    f"  .findOne({{name: process.env.{_QUERY_NAME_VAR}}}, {{replsets: 1}});\n"
+    "const replicaSet = (record?.replsets ?? []).find(({name}) => name === setName);\n"
+    "const firstWrite = replicaSet?.first_write_ts\n"
+    "  ? replicaSet.first_write_ts.getHighBitsUnsigned() || null : null;\n"
     "const databases = new Map();\n"
     "const formerNames = new Map();\n"
     "let viewsAsked = true;\n"
+    "const made = new Set();\n"
+    "const renamed = new Map();\n"
+    "const left = new Map();\n"
+    "const follow = (seconds, ns, act) => {\n"
+    '  const name = ns.replace(".system.buckets.", ".");\n'
+    "  if (firstWrite !== null && seconds >= firstWrite && seconds <= last\n"
+    "    && isUsers(name)) act(name);\n"
+    "};\n"
+    "const followCreate = (seconds, ns) => follow(seconds, ns, (name) => {\n"
+    "  if (seconds > firstWrite) made.add(name);\n"
+    "});\n"
+    "const followEnd = (seconds, ns) => follow(seconds, ns, (name) => {\n"
+    "  const former = renamed.get(name) ?? [];\n"
+    "  if (seconds < last) renamed.delete(name);\n"
+    "  if (made.delete(name)) return;\n"
+    "  const known = left.get(name) ?? [];\n"
+    "  if (known.some((names) => names.every((one) => former.includes(one)))) return;\n"
+    "  left.set(name, [...known, former]);\n"
+    "});\n"
+    "const followRename = (seconds, from, to, replaces) => {\n"
+    "  const former = [...new Set([...(renamed.get(from) ?? []), from])];\n"
+    "  const isNew = made.has(from);\n"
+    "  followEnd(seconds, from);\n"
+    "  if (replaces) followEnd(seconds, to);\n"
+    "  if (isNew) followCreate(seconds, to);\n"
+    "  else follow(seconds, to, (name) => renamed.set(name, former));\n"
+    "};\n"
     "const settle = (seconds, ns, state, former = []) => {\n"
     '  if (seconds > last || !isUsers(ns) || ns.includes(".system.buckets.")) return;\n'
     '  states.set(ns, seconds === last ? "unsettled" : state);\n'
@@ -559,16 +604,21 @@ _MANIFEST_QUERY = (
     '        if (drops && seconds >= last && db !== "config" && !listed.includes(db)) {\n'
     "          viewsAsked = false;\n"
     "        }\n"
-    '        if (typeof o.create === "string") create(seconds, db + "." + o.create);\n'
-    '        else if (typeof o.renameCollection === "string") {\n'
+    '        if (typeof o.create === "string") {\n'
+    '          create(seconds, db + "." + o.create);\n'
+    '          followCreate(seconds, db + "." + o.create);\n'
+    '        } else if (typeof o.renameCollection === "string") {\n'
     "          const before = formerNames.get(o.renameCollection);\n"
     "          const former = before?.length === 0 ? []\n"
     "            : [...(before ?? []), o.renameCollection];\n"
     '          settle(seconds, o.renameCollection, "gone");\n'
     "          create(seconds, o.to, former);\n"
+    "          followRename(seconds, o.renameCollection, o.to, o.dropTarget);\n"
     '        } else if (o.drop === "system.views") settleAll(seconds, db, "unsettled");\n'
-    '        else if (typeof o.drop === "string") settle(seconds, db + "." + o.drop, "gone");\n'
-    '        else if (o.dropDatabase) settleAll(seconds, db, "gone");\n'
+    '        else if (typeof o.drop === "string") {\n'
+    '          settle(seconds, db + "." + o.drop, "gone");\n'
+    '          followEnd(seconds, db + "." + o.drop);\n'
+    '        } else if (o.dropDatabase) settleAll(seconds, db, "gone");\n'
     '        count(seconds, targetOf(db, o), typeof o.create === "string");\n'
     "        continue;\n"
     "      }\n"
@@ -595,8 +645,12 @@ _MANIFEST_QUERY = (
     '    former.length > 0 && states.get(ns) === "present"))};\n'
     "const duringRead = read && viewsAsked && oldest < from\n"
     f"  && text(during).length <= {_NAMES_MAX};\n"
+    "const older = {renamed: [...renamed.keys()], left: Object.fromEntries(left)};\n"
+    "const olderRead = read && firstWrite !== null && oldest < firstWrite\n"
+    f"  && text(older).length <= {_NAMES_MAX};\n"
     "const result = {namespaces: namespaces, namespace_count: namespaceCount,\n"
     "  changed_during: duringRead ? during : null,\n"
+    "  older_collections: olderRead ? older : null,\n"
     "  index_count: indexCount, ddl_count: ddl, oplog_complete: read && oldest < start,\n"
     "  structure_changes_after: readAfter ? structureAfter : null,\n"
     "  account_changes_after: readAfter ? accountsAfter : null,\n"
@@ -1050,7 +1104,6 @@ class StepReport(StrEnum):
 #: The variables a restore step's ``mongosh`` reads what it was asked for from: a
 #: restore's name, the ids of the settled commands, what to do with the write block or the
 #: user's other roles, and the user to change with its roles and password.
-_QUERY_NAME_VAR = "OM_QUERY_NAME"
 _QUERY_SETTLED_VAR = "OM_QUERY_SETTLED"
 _QUERY_ACTION_VAR = "OM_QUERY_ACTION"
 _QUERY_ROLES_VAR = "OM_QUERY_ROLES"
@@ -2765,7 +2818,8 @@ def build_manifest_script(
         "manifest",
         _MANIFEST_QUERY,
         StepReport.MANIFEST_UNREADABLE,
-        env=f"{_QUERY_SINCE_VAR}={start_ts} {_QUERY_LAST_VAR}={last_write_ts} ",
+        env=f"{_QUERY_NAME_VAR}=$1 {_QUERY_SINCE_VAR}={start_ts} "
+        f"{_QUERY_LAST_VAR}={last_write_ts} ",
     )
     return (
         f"{_backup_head(nonce)}"
