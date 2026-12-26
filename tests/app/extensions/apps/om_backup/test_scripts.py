@@ -5268,7 +5268,8 @@ const answers = {
     .map(({host, state, health}) => ({name: host, state, health}))}),
   getParameter: () => ({featureCompatibilityVersion: world.fcv ?? {version: "7.0"}}),
   buildInfo: () => ({version: "7.0.50-26"}),
-  serverStatus: () => ({repl: {userWriteBlockMode: world.mode}}),
+  serverStatus: () => ({repl: {userWriteBlockMode:
+    world.modes ? next(world.modes) : world.mode}}),
   setUserWriteBlockMode: ({global}) => {
     done({global});
     if (world.switch_error) throw failed(world.switch_error);
@@ -7668,6 +7669,8 @@ _AGENT: dict[str, Any] = {
 #: Another waiting command's id.
 _OTHER_ID = "f" * 24
 #: What a user that may switch the write block has.
+#: MongoDB's number for a cluster that blocks users' writes.
+_WRITES_BLOCKED = 2
 _MAY_SWITCH = [{"resource": {"cluster": True}, "actions": ["setUserWriteBlockMode"]}]
 
 
@@ -7698,6 +7701,14 @@ class TestRestoreStateQuery:
         return RestoreStateResult.model_validate(
             {"kind": BackupStepKind.RESTORE_STATE, **json.loads(line)}
         )
+
+    def test_a_write_block_mode_not_known_yet_is_read_again(
+        self, tmp_path: Path
+    ) -> None:
+        """Report the mode the server gives a moment later."""
+        world = _pbm_world() | {"modes": [0, 0, 2]}
+
+        assert self._state(tmp_path, world).write_block_mode == _WRITES_BLOCKED
 
     def test_commands_records_and_locks_join_by_id(self, tmp_path: Path) -> None:
         """Report a running restore with every part under the command's id."""
@@ -8135,6 +8146,64 @@ class TestRestoreQueries:
         assert json.loads(read)["can_switch"] is False
         assert on == "write_block_unavailable\n"
         assert self._done(tmp_path) == []
+
+    @pytest.mark.parametrize(
+        ("action", "modes", "answered", "switched"),
+        [
+            ("read", [0, 0, 2], (2, 2), []),
+            ("on", [0, 1, 2], (1, 2), [{"global": True}]),
+            ("on", [1, 0, 0, 0, 0, 2], (1, 2), [{"global": True}]),
+            ("off", [0, 2, 0, 1], (2, 1), [{"global": False}]),
+            ("on", [0, 2], (2, 2), []),
+        ],
+        ids=["read", "before-on", "after-on", "around-off", "already-on"],
+    )
+    def test_a_mode_the_server_does_not_know_yet_is_read_again(
+        self,
+        tmp_path: Path,
+        action: str,
+        modes: list[int],
+        answered: tuple[int, int],
+        switched: list[dict[str, bool]],
+    ) -> None:
+        """Wait for the mode, and send the switch once."""
+        world = _pbm_world() | {"modes": modes, "privileges": _MAY_SWITCH}
+
+        line = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION=action)
+
+        assert json.loads(line) == {
+            "mode_before": answered[0],
+            "mode": answered[1],
+            "can_switch": True,
+        }
+        assert self._done(tmp_path) == switched
+
+    @pytest.mark.parametrize(
+        ("action", "modes", "switched"),
+        [
+            ("read", [0], []),
+            ("on", [0], []),
+            ("on", [1, 0], [{"global": True}]),
+            ("off", [2, 0], [{"global": False}]),
+        ],
+        ids=["read", "before", "after-on", "after-off"],
+    )
+    def test_a_mode_that_stays_unknown_ends_the_query(
+        self,
+        tmp_path: Path,
+        action: str,
+        modes: list[int],
+        switched: list[dict[str, bool]],
+    ) -> None:
+        """Answer nothing, neither a mode nor its absence, and switch at most once."""
+        world = _pbm_world() | {"modes": modes, "privileges": _MAY_SWITCH}
+
+        with pytest.raises(subprocess.CalledProcessError) as ended:
+            run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION=action)
+
+        assert b"write block is not known" in ended.value.stderr
+        assert not (tmp_path / "written.json").exists()
+        assert self._done(tmp_path) == switched
 
     @pytest.mark.parametrize("action", ["on", "off"])
     def test_a_check_is_refused_a_switch_on_the_host(

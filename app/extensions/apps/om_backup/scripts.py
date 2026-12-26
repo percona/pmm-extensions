@@ -1199,10 +1199,26 @@ _RESTORES_QUERY = (
     "};\n"
     "const clusterTimeOf = (from) => secondsOf(helloOf(from).$clusterTime.clusterTime);\n"
 )
-#: The part of a query that reads whether the server blocks users' writes.
+#: How often, and with how many milliseconds between, the mode of the write block is read
+#: while the server does not know it.
+_WRITE_MODE_READS = 5
+_WRITE_MODE_PAUSE_MS = 1_000
+#: The part of a query that reads whether the server blocks users' writes. A busy server
+#: answers ``0``, not known, which ``known`` never lets pass for a mode or for ``null``, a
+#: server without one: it ends ``mongosh``.
 _WRITE_MODE_QUERY = (
-    "const modeOf = (admin) =>\n"
-    "  whole(admin.adminCommand({serverStatus: 1}).repl?.userWriteBlockMode);\n"
+    "const modeOf = (admin) => {\n"
+    "  for (let read = 1; ; read += 1) {\n"
+    "    const mode = whole(\n"
+    "      admin.adminCommand({serverStatus: 1}).repl?.userWriteBlockMode);\n"
+    f"    if (mode !== 0 || read === {_WRITE_MODE_READS}) return mode;\n"
+    f"    sleep({_WRITE_MODE_PAUSE_MS});\n"
+    "  }\n"
+    "};\n"
+    "const known = (mode) => {\n"
+    '  if (mode === 0) throw new Error("the mode of the write block is not known");\n'
+    "  return mode;\n"
+    "};\n"
 )
 #: What :data:`~app.extensions.apps.shared.om.pbm.PBM_RESTORE_ERRORS` finds, in order, and
 #: the pattern whose group names the namespace an error is about.
@@ -1265,7 +1281,7 @@ _RESTORE_STATE_QUERY = (
     "  const locks = locksOf(admin);\n"
     f"{_MEMBERS_QUERY}"
     f"{_CLIENTS_QUERY}"
-    "  const mode = modeOf(admin);\n"
+    "  const mode = known(modeOf(admin));\n"
     "  const after = helloOf(conn);\n"
     f'  if (!isSame(before, after)) return "{_NO_PRIMARY}";\n'
     "  return text({read_at: readAt, member: after.me, replica_set: after.setName,\n"
@@ -1358,7 +1374,7 @@ _WRITE_BLOCK_QUERY = (
     "  const conn = openPrimary();\n"
     f'  if (conn === null) return "{_NO_PRIMARY}";\n'
     '  const admin = conn.getDB("admin");\n'
-    "  const before = modeOf(admin);\n"
+    "  const before = known(modeOf(admin));\n"
     "  const parameter = {getParameter: 1, featureCompatibilityVersion: 1};\n"
     "  const fcv = admin.adminCommand(parameter).featureCompatibilityVersion.version;\n"
     "  const privileges = admin.runCommand({connectionStatus: 1, showPrivileges: true})\n"
@@ -1381,6 +1397,7 @@ _WRITE_BLOCK_QUERY = (
     "      } catch (error) {\n"
     "        after = null;\n"
     "      }\n"
+    "      known(after);\n"
     f'      if (after === null || after > 1 !== on) return "{StepReport.WRITE_BLOCK_FAILED}";\n'
     "    }\n"
     "  }\n"
