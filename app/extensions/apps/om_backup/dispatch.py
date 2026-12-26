@@ -48,6 +48,7 @@ from app.extensions.apps.om_backup.models import (
     PbmDescribeBackupStepWrite,
     PbmFsCheckStepWrite,
     PbmInstallStepWrite,
+    PbmOperationKind,
     PbmRestoreStartStepWrite,
     PbmRestoreWithdrawStepWrite,
     PbmStatusStepWrite,
@@ -387,6 +388,7 @@ def _restore_script(body: _RestoreStepWrite, nonce: str) -> str:
                 nonce=nonce,
                 action=body.params.action,
                 own_login=body.params.login is not None,
+                read_only=body.kind is PbmOperationKind.RESTORE_CHECK,
             )
         case UsersUpsertStepWrite() | UserLoginStepWrite():
             return _user_script(body, nonce)

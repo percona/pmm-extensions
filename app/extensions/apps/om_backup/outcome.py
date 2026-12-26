@@ -351,7 +351,10 @@ _FAILURES: Mapping[StepReport, tuple[StepResultKind, str]] = {
     ),
     StepReport.WRITE_BLOCK_UNAVAILABLE: (
         StepResultKind.BLOCKED,
-        "the server cannot block users' writes, or the user may not switch that",
+        (
+            "the server cannot block users' writes, or the user or the operation may "
+            "not switch that"
+        ),
     ),
     StepReport.WRITE_BLOCK_FAILED: (
         StepResultKind.FAILED,

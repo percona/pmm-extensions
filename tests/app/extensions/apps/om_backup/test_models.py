@@ -45,6 +45,7 @@ from app.extensions.apps.om_backup.models import (
     STEPS_BY_KIND,
     UserLoginStepWrite,
     UsersUpsertStepWrite,
+    WriteBlockAction,
     WriteBlockStepWrite,
 )
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
@@ -671,6 +672,7 @@ class TestBackupStepWrite:
             BackupStepKind.PBM_STATUS,
             BackupStepKind.PBM_DESCRIBE_BACKUP,
             BackupStepKind.CLUSTER_INVENTORY,
+            BackupStepKind.WRITE_BLOCK,
         }
 
     @pytest.mark.parametrize(
@@ -781,13 +783,50 @@ class TestRestoreStepWrite:
             BackupStepKind.WRITE_BLOCK
         }
 
-    @pytest.mark.parametrize("step_kind", list(RESTORE_PARAMS))
+    @pytest.mark.parametrize(
+        "step_kind",
+        [step for step in RESTORE_PARAMS if step is not BackupStepKind.WRITE_BLOCK],
+    )
     def test_a_check_changes_nothing(self, step_kind: BackupStepKind) -> None:
-        """Refuse every restore step within a restore's check."""
+        """Refuse every other restore step within a restore's check."""
         body = restore_body(step_kind, kind=PbmOperationKind.RESTORE_CHECK.value)
 
         with pytest.raises(ValidationError, match="does not run"):
             _ADAPTER.validate_python(body)
+
+    @pytest.mark.parametrize("action", ["on", "off"])
+    def test_a_check_may_not_switch_the_write_block(self, action: str) -> None:
+        """Refuse both switches within a restore's check."""
+        body = restore_body(
+            BackupStepKind.WRITE_BLOCK,
+            kind=PbmOperationKind.RESTORE_CHECK.value,
+            params={"os": "rocky", "action": action},
+        )
+
+        with pytest.raises(ValidationError, match="only reads the write block"):
+            _ADAPTER.validate_python(body)
+
+    @pytest.mark.parametrize(
+        "own",
+        [
+            {},
+            {
+                "login": {"username": "pmm_automation", "mongod_port": 27017},
+                "secret": PASSWORD,
+            },
+        ],
+        ids=["pbms-user", "own-login"],
+    )
+    def test_a_check_may_read_the_write_block(self, own: dict[str, Any]) -> None:
+        """Admit the reading as either user."""
+        body = restore_body(
+            BackupStepKind.WRITE_BLOCK,
+            kind=PbmOperationKind.RESTORE_CHECK.value,
+            params={"os": "rocky", "action": "read", "login": own.get("login")},
+            secret=own.get("secret"),
+        )
+
+        assert _ADAPTER.validate_python(body).params.action is WriteBlockAction.READ
 
     @pytest.mark.parametrize(
         "step_kind",

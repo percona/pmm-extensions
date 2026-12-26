@@ -1114,6 +1114,7 @@ class StepReport(StrEnum):
 #: user's other roles, and the user to change with its roles and password.
 _QUERY_SETTLED_VAR = "OM_QUERY_SETTLED"
 _QUERY_ACTION_VAR = "OM_QUERY_ACTION"
+_QUERY_READ_ONLY_VAR = "OM_QUERY_READ_ONLY"
 _QUERY_ROLES_VAR = "OM_QUERY_ROLES"
 _QUERY_PASSWORD_VAR = "OM_QUERY_PASSWORD"  # noqa: S105
 #: MongoDB's code for a login that failed, and for a write a capped collection refuses.
@@ -1348,7 +1349,8 @@ _WITHDRAW_QUERY = (
     f"{_ANSWER_TAIL}"
 )
 #: The query the write block step runs. The right to switch is read from the login's own
-#: privileges, so a refusal is told apart from a failure.
+#: privileges, so a refusal is told apart from a failure. With
+#: :data:`_QUERY_READ_ONLY_VAR` set it refuses every switch.
 _WRITE_BLOCK_QUERY = (
     f"{_PRIMARY_QUERY}"
     f"{_WRITE_MODE_QUERY}"
@@ -1368,7 +1370,9 @@ _WRITE_BLOCK_QUERY = (
     f"  const action = process.env.{_QUERY_ACTION_VAR};\n"
     "  let after = before;\n"
     f'  if (action !== "{WriteBlockAction.READ}") {{\n'
-    f'    if (!canSwitch) return "{StepReport.WRITE_BLOCK_UNAVAILABLE}";\n'
+    f"    if (process.env.{_QUERY_READ_ONLY_VAR} || !canSwitch) {{\n"
+    f'      return "{StepReport.WRITE_BLOCK_UNAVAILABLE}";\n'
+    "    }\n"
     f'    const on = action === "{WriteBlockAction.ON}";\n'
     "    if (before > 1 !== on) {\n"
     "      try {\n"
@@ -3074,7 +3078,7 @@ def build_withdraw_script(*, nonce: str, name: str) -> str:
 
 
 def build_write_block_script(
-    *, nonce: str, action: WriteBlockAction, own_login: bool
+    *, nonce: str, action: WriteBlockAction, own_login: bool, read_only: bool
 ) -> str:
     """Render the ``write_block`` step's body.
 
@@ -3082,13 +3086,17 @@ def build_write_block_script(
     :param action: What to do.
     :param own_login: Whether the step logs in with a string of its own, which the body
         reads from :data:`CREDENTIAL_VAR`, rather than with the agent's.
+    :param read_only: Whether the body refuses every action but a reading.
     :return: The body.
     """
     connection = f"uri=${CREDENTIAL_VAR}\n" if own_login else None
+    env = f"{_QUERY_ACTION_VAR}={action} "
+    if read_only:
+        env += f"{_QUERY_READ_ONLY_VAR}=1 "
     return (
         f"{_backup_head(nonce, connection)}"
         f"{_require_mongosh()}"
-        f"{_ask(_WRITE_BLOCK_QUERY, env=f'{_QUERY_ACTION_VAR}={action} ')}"
+        f"{_ask(_WRITE_BLOCK_QUERY, env=env)}"
         f"{_ANSWER_SECTION}"
     )
 

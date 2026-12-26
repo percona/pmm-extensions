@@ -280,7 +280,8 @@ class BackupStepKind(StrEnum):
     USER_LOGIN = "user_login"
 
 
-#: The steps each operation kind may dispatch; any other pairing is refused.
+#: The steps each operation kind may dispatch; any other pairing is refused. A restore's
+#: check may run ``write_block`` only to read.
 STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
     PbmOperationKind.INSTALL: frozenset(
         {BackupStepKind.PBM_INSTALL_MEMBER, BackupStepKind.PBM_AGENTS}
@@ -313,6 +314,7 @@ STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
             BackupStepKind.PBM_STATUS,
             BackupStepKind.PBM_DESCRIBE_BACKUP,
             BackupStepKind.CLUSTER_INVENTORY,
+            BackupStepKind.WRITE_BLOCK,
         }
     ),
     PbmOperationKind.RESTORE_RUN: frozenset(
@@ -1072,7 +1074,8 @@ class WriteBlockStepWrite(HostStepBase):
     """Request one ``write_block`` step.
 
     :param step_kind: ``write_block``.
-    :param params: The member's OS, what to do and the user to log in as.
+    :param params: The member's OS, what to do and the user to log in as. With the kind
+        ``restore.check`` the action must be ``read``.
     :param secret: The password of the user ``params.login`` names, or ``None`` without
         one. Never echoed, logged or stored.
     """
@@ -1090,6 +1093,20 @@ class WriteBlockStepWrite(HostStepBase):
         """
         if (self.params.login is None) is not (self.secret is None):
             raise ValueError("a login and its password come together")
+        return self
+
+    @model_validator(mode="after")
+    def _check_a_check_only_reads(self) -> WriteBlockStepWrite:
+        """Refuse to switch the block within a restore's check.
+
+        :return: The validated request.
+        :raises ValueError: When a check asks for more than a reading.
+        """
+        if (
+            self.kind is PbmOperationKind.RESTORE_CHECK
+            and self.params.action is not WriteBlockAction.READ
+        ):
+            raise ValueError(f"{self.kind} only reads the write block")
         return self
 
 
@@ -2324,8 +2341,8 @@ class HostStepReason(StrEnum):
     :cvar PBM_BUSY_ELSEWHERE: pbm-agent was not restarted, as a PBM operation runs.
     :cvar AGENT_NOT_RESTARTED: pbm-agent was not seen replaced by a new process that keeps
         running, or another pbm-agent runs on the host outside its systemd unit.
-    :cvar WRITE_BLOCK_UNAVAILABLE: The server cannot block users' writes, or the step's
-        user may not switch that.
+    :cvar WRITE_BLOCK_UNAVAILABLE: The server cannot block users' writes, the step's
+        user may not switch that, or the step is one of a restore's check.
     :cvar WRITE_BLOCK_FAILED: The switch failed, or did not have its effect.
     :cvar USERS_NOT_RESTORED: The user could not be created or changed, or cannot log in
         with its password after that.

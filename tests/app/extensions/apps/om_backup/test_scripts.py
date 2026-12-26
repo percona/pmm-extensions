@@ -831,7 +831,7 @@ RESTORE_BODIES: Mapping[BackupStepKind, str] = {
         nonce=_NONCE, action=PbmAgentAction.RESTART, settled_commands=[COMMAND_ID]
     ),
     BackupStepKind.WRITE_BLOCK: build_write_block_script(
-        nonce=_NONCE, action=WriteBlockAction.ON, own_login=False
+        nonce=_NONCE, action=WriteBlockAction.ON, own_login=False, read_only=False
     ),
     BackupStepKind.USERS_UPSERT: build_users_upsert_script(
         nonce=_NONCE,
@@ -848,7 +848,7 @@ _AGENT_READ_BODY = build_agent_restart_script(
     nonce=_NONCE, action=PbmAgentAction.READ, settled_commands=[]
 )
 _OWN_LOGIN_BODY = build_write_block_script(
-    nonce=_NONCE, action=WriteBlockAction.OFF, own_login=True
+    nonce=_NONCE, action=WriteBlockAction.OFF, own_login=True, read_only=False
 )
 
 
@@ -8134,6 +8134,49 @@ class TestRestoreQueries:
 
         assert json.loads(read)["can_switch"] is False
         assert on == "write_block_unavailable\n"
+        assert self._done(tmp_path) == []
+
+    @pytest.mark.parametrize("action", ["on", "off"])
+    def test_a_check_is_refused_a_switch_on_the_host(
+        self, tmp_path: Path, action: str
+    ) -> None:
+        """Send no command, though the server and the user would allow it."""
+        world = _pbm_world() | {
+            "mode": 1 if action == "on" else 2,
+            "privileges": _MAY_SWITCH,
+        }
+
+        line = run_query(
+            tmp_path,
+            _WRITE_BLOCK_QUERY,
+            world,
+            OM_QUERY_ACTION=action,
+            OM_QUERY_READ_ONLY="1",
+        )
+
+        assert line == "write_block_unavailable\n"
+        assert self._done(tmp_path) == []
+
+    @pytest.mark.parametrize("mode", [1, 2])
+    def test_a_check_reads_whether_the_block_can_be_switched(
+        self, tmp_path: Path, mode: int
+    ) -> None:
+        """Answer with and without a block, and change neither."""
+        world = _pbm_world() | {"mode": mode, "privileges": _MAY_SWITCH}
+
+        line = run_query(
+            tmp_path,
+            _WRITE_BLOCK_QUERY,
+            world,
+            OM_QUERY_ACTION="read",
+            OM_QUERY_READ_ONLY="1",
+        )
+
+        assert json.loads(line) == {
+            "mode_before": mode,
+            "mode": mode,
+            "can_switch": True,
+        }
         assert self._done(tmp_path) == []
 
     @pytest.mark.parametrize("change", [{"switch_error": 13}, {"switch_ignored": True}])

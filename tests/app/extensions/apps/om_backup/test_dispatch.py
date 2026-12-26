@@ -31,7 +31,11 @@ from app.extensions.apps.om_backup.dispatch import (
     STEP_CONTRACTS,
     STEP_TIMEOUTS_S,
 )
-from app.extensions.apps.om_backup.models import BackupStepKind, HostStepWrite
+from app.extensions.apps.om_backup.models import (
+    BackupStepKind,
+    HostStepWrite,
+    PbmOperationKind,
+)
 from app.extensions.apps.om_backup.scripts import _ARCHIVE_READ_WAIT_S, connection_uri
 from app.extensions.apps.shared.om.dispatch import descriptor_fingerprint
 from app.extensions.apps.shared.om.step_contract import StepPrivilege, StepTargetKind
@@ -490,6 +494,28 @@ class TestPlanStep:
         )
         assert plan.request.params["login"] == json.dumps(login)
         assert PASSWORD not in str(plan.request)
+
+    @pytest.mark.parametrize(
+        ("kind", "read_only"),
+        [
+            (PbmOperationKind.RESTORE_CHECK, True),
+            (PbmOperationKind.RESTORE_RUN, False),
+            (PbmOperationKind.CLUSTER_ALLOW_WRITES, False),
+        ],
+    )
+    def test_the_host_is_told_that_a_check_only_reads(
+        self, kind: PbmOperationKind, *, read_only: bool
+    ) -> None:
+        """Let the query refuse a switch for a restore's check, and only for one."""
+        body = restore_body(
+            BackupStepKind.WRITE_BLOCK,
+            kind=kind.value,
+            params={"os": "rocky", "action": "read"},
+        )
+
+        script = plan_step(_ADAPTER.validate_python(body), "n0").request.argv[-1]
+
+        assert ("OM_QUERY_READ_ONLY=1 " in script) is read_only
 
     @pytest.mark.parametrize(
         ("step_kind", "timeout_s"),
