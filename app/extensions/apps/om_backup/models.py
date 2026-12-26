@@ -1683,15 +1683,16 @@ class BackupManifestResult(BaseModel):
         collection is older than the changes the backup holds and got its name while
         the backup ran, by one or more renames, sorted. Whether the backup holds all of
         their data is not confirmed. One can also be in ``namespaces`` or
-        ``namespaces_created``. ``None`` when the backup's files could not be read, hold
-        a selection or are not known to hold everything, when PBM's record of the backup
-        or a part of the oplog since the first of those changes is missing, or when the
-        names do not all fit.
+        ``namespaces_created``. ``None`` means not known, never none: the backup holds
+        a selection or is not known to hold everything, PBM's record of the backup or a
+        part of the oplog since the first of those changes was not read, those changes
+        begin more than a minute before the backup's start, or the names do not all fit.
     :param restore_may_stop: The namespaces whose collection is older than those
         changes and was dropped or renamed while the backup ran, and that the backup's
         files hold under no name it had until then, sorted. A restore can stop with an
-        error at a change of one, after it removed the cluster's data. ``None`` as for
-        ``namespaces_at_risk``.
+        error at a change of one, after it removed the cluster's data. ``None``, not
+        known, as for ``namespaces_at_risk`` and when the backup's files could not be
+        read.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1809,8 +1810,10 @@ class LiveManifestDocument(BaseModel):
         names do not all fit, some changes could not be read, or the step did not read
         them.
     :param older_collections: What became of older collections while the backup ran, or
-        ``None`` when the names do not all fit, the oplog could not be read back to the
+        ``None`` when the names do not all fit, the oplog was not read back to the
         first change the backup holds, or that change is not known.
+    :param selective: Whether the backup holds only some namespaces, by PBM's record of
+        it, or ``None`` when that is not known.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1827,6 +1830,7 @@ class LiveManifestDocument(BaseModel):
     account_changes_after: NonNegativeInt | None = None
     changed_during: LiveChangesDocument | None = None
     older_collections: OlderCollectionsDocument | None = None
+    selective: bool | None = None
 
 
 class ClusterDatabase(BaseModel):

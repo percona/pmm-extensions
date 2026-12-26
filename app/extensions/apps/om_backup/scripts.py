@@ -297,8 +297,8 @@ _QUERY_LAST_VAR = "OM_QUERY_LAST"
 _QUERY_NAME_VAR = "OM_QUERY_NAME"
 #: The role PMM gives :data:`PBM_USER`, which PBM keeps through a restore as the user.
 _PBM_ROLE = "pbmAnyAction"
-#: The most one list of databases, users, roles or clients takes, in characters: four of
-#: them and a manifest stay below :data:`_OUTPUT_MAX`.
+#: The most one list of databases, users, roles or clients takes, in characters. A manifest
+#: has four lists of this size, which fills :data:`_OUTPUT_MAX`: a fifth does not fit.
 _NAMES_MAX = 240 * 1024
 #: The part of a query that writes what the others read: ``text`` as one line of JSON in
 #: ASCII, so nothing in it splits the line, ``whole`` a whole number or ``null``, and
@@ -449,10 +449,11 @@ _COLLECTION_COMMANDS = (
 #: The query the manifest step runs, after ``pbm`` read the backup's files: the namespaces
 #: (:data:`_NAMESPACES_QUERY`), the users and roles, ``null`` when they do not all fit,
 #: then from the oplog, in one pass, the names created or renamed to since the backup's
-#: start, how many entries changed a collection, its options or its indexes up to the
-#: backup's last write, a creation aside, and how many entries did since then, or changed
-#: a user or role. The oplog is read last, so it holds every change the lists show. An
-#: entry of the last write's own second counts on both sides, as the order is not known.
+#: start, or since its first change when that is earlier, how many entries changed a
+#: collection, its options or its indexes up to the backup's last write, a creation aside,
+#: and how many entries did since then, or changed a user or role. The oplog is read last,
+#: so it holds every change the lists show. An entry of the last write's own second counts
+#: on both sides, as the order is not known.
 #:
 #: The same pass keeps what the last change up to the backup's last write left of each name,
 #: as a restore replays these entries over the backup's files: there, gone, or, for an entry
@@ -469,7 +470,9 @@ _COLLECTION_COMMANDS = (
 #: also follows the collections older than that: the names they were renamed to, and the
 #: names they were dropped or renamed from, each with those they had before. One created
 #: in that very second counts as older. This is ``null`` when it does not all fit, when
-#: the member lacks the record, and when the oplog does not reach back to that second.
+#: the member lacks the record, when the oplog does not reach back to that second, and when
+#: this pass begins after it, as a transaction open since then moves it back. The record
+#: also says whether the backup holds only some namespaces, for when its files do not.
 #:
 #: A view, and a time series' view, is a document of ``system.views``; users and roles are
 #: documents too, and only their names are read, to leave out PBM's own. Changes of
@@ -537,10 +540,14 @@ _MANIFEST_QUERY = (
     "};\n"
     "const states = new Map();\n"
     'const record = conn.getDB("admin").getCollection("pbmBackups")\n'
-    f"  .findOne({{name: process.env.{_QUERY_NAME_VAR}}}, {{replsets: 1}});\n"
+    f"  .findOne({{name: process.env.{_QUERY_NAME_VAR}}}, {{replsets: 1, nss: 1}});\n"
     "const replicaSet = (record?.replsets ?? []).find(({name}) => name === setName);\n"
     "const firstWrite = replicaSet?.first_write_ts\n"
     "  ? replicaSet.first_write_ts.getHighBitsUnsigned() || null : null;\n"
+    "const createdSince = Math.min(start, firstWrite ?? start);\n"
+    "const chosen = record ? record.nss ?? [] : null;\n"
+    'const selective = Array.isArray(chosen) && chosen.every((ns) => typeof ns === "string")\n'
+    '  ? chosen.some((ns) => ns !== "" && ns !== "*.*") : null;\n'
     "const databases = new Map();\n"
     "const formerNames = new Map();\n"
     "let viewsAsked = true;\n"
@@ -584,7 +591,7 @@ _MANIFEST_QUERY = (
     "  }\n"
     "};\n"
     "const create = (seconds, ns, former) => {\n"
-    "  if (seconds >= start) created.add(ns);\n"
+    "  if (seconds >= createdSince) created.add(ns);\n"
     '  settle(seconds, ns, "present", former);\n'
     "};\n"
     "const count = (seconds, ns, isNew) => {\n"
@@ -646,11 +653,12 @@ _MANIFEST_QUERY = (
     "const duringRead = read && viewsAsked && oldest < from\n"
     f"  && text(during).length <= {_NAMES_MAX};\n"
     "const older = {renamed: [...renamed.keys()], left: Object.fromEntries(left)};\n"
-    "const olderRead = read && firstWrite !== null && oldest < firstWrite\n"
+    "const olderRead = read && firstWrite !== null && firstWrite >= from\n"
+    "  && oldest < firstWrite\n"
     f"  && text(older).length <= {_NAMES_MAX};\n"
     "const result = {namespaces: namespaces, namespace_count: namespaceCount,\n"
     "  changed_during: duringRead ? during : null,\n"
-    "  older_collections: olderRead ? older : null,\n"
+    "  older_collections: olderRead ? older : null, selective: selective,\n"
     "  index_count: indexCount, ddl_count: ddl, oplog_complete: read && oldest < start,\n"
     "  structure_changes_after: readAfter ? structureAfter : null,\n"
     "  account_changes_after: readAfter ? accountsAfter : null,\n"

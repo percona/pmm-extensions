@@ -1174,8 +1174,9 @@ def _manifest_result(
         if live.oplog_complete and live.changed_during and selective is False:
             during = _changed_during(live.changed_during, held)
         if live.older_collections and selective is False:
-            at_risk = sorted(live.older_collections.renamed)
             may_stop = _may_stop(live.older_collections, held)
+    if live.older_collections and selective is False:
+        at_risk = sorted(live.older_collections.renamed)
     return BackupManifestResult(
         kind=BackupStepKind.BACKUP_MANIFEST,
         namespaces_source=source,
@@ -1215,6 +1216,8 @@ def _manifest_outcome(answer: _PbmAnswer, line: str) -> StepOutcome:
         if backup is not None:
             archived, selective = backup.collections, backup.selective
     live = LiveManifestDocument.model_validate_json(line)
+    if archived is None:
+        selective = live.selective
     return _backup_ok(_manifest_result(live, archived, selective=selective))
 
 

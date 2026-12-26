@@ -5438,13 +5438,16 @@ def _rename(t: int, old: str, new: str, *, replaces: bool = False) -> dict[str, 
     )
 
 
-def _recorded_world(oplog: list[dict[str, Any]]) -> dict[str, Any]:
-    """Return a member with PBM's record of the backup, whose changes begin at 110.
+def _recorded_world(
+    oplog: list[dict[str, Any]], first_write: int = 110
+) -> dict[str, Any]:
+    """Return a member with PBM's record of the backup.
 
     :param oplog: The member's oplog.
+    :param first_write: When the backup's changes begin.
     :return: The world.
     """
-    replica_set = {"name": "rs0", "first_write_ts": {"$t": 110}}
+    replica_set = {"name": "rs0", "first_write_ts": {"$t": first_write}}
     return {
         "databases": {"shop": []},
         "oplog": oplog,
@@ -6126,6 +6129,62 @@ class TestManifestQuery:
         document = run_manifest_query(tmp_path, world)
 
         assert (document["older_collections"] is not None) is known
+
+    @pytest.mark.parametrize(("first_write", "known"), [(39, False), (40, True)])
+    def test_changes_that_begin_before_the_read_are_not_known(
+        self, tmp_path: Path, first_write: int, *, known: bool
+    ) -> None:
+        """Report nothing when the backup's changes begin before those that were read."""
+        entries = [_OLDEST, _rename(first_write, "a", "b"), _NEWEST]
+
+        document = run_manifest_query(tmp_path, _recorded_world(entries, first_write))
+
+        followed = {"renamed": ["shop.b"], "left": {"shop.a": [[]]}}
+        assert document["older_collections"] == (followed if known else None)
+
+    @pytest.mark.parametrize(
+        ("first_write", "changed_at", "created"),
+        [(90, 95, True), (90, 89, False), (110, 100, True), (110, 99, False)],
+        ids=[
+            "after-the-first-change",
+            "before-both",
+            "at-the-start",
+            "before-the-start",
+        ],
+    )
+    def test_a_name_is_created_since_the_start_or_the_first_change(
+        self, tmp_path: Path, first_write: int, changed_at: int, *, created: bool
+    ) -> None:
+        """Count from the earlier of the two, as the start is by another clock."""
+        entries = [_OLDEST, _rename(changed_at, "a", "b"), _NEWEST]
+        world = _recorded_world(entries, first_write) | {
+            "databases": {"shop": [{"name": "b", "type": "collection"}]}
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert [entry["created"] for entry in document["namespaces"]] == [created]
+
+    @pytest.mark.parametrize(
+        ("records", "selective"),
+        [
+            ([{"name": BACKUP_NAME}], False),
+            ([{"name": BACKUP_NAME, "nss": []}], False),
+            ([{"name": BACKUP_NAME, "nss": [""]}], False),
+            ([{"name": BACKUP_NAME, "nss": ["*.*"]}], False),
+            ([{"name": BACKUP_NAME, "nss": ["shop.*"]}], True),
+            ([{"name": BACKUP_NAME, "nss": "shop.*"}], None),
+            ([{"name": "another"}], None),
+        ],
+        ids=["absent", "empty", "blank", "all", "some", "not-a-list", "no-record"],
+    )
+    def test_pbms_record_says_whether_the_backup_is_selective(
+        self, tmp_path: Path, records: list[dict[str, Any]], *, selective: bool | None
+    ) -> None:
+        """Tell a selection from everything, and neither without the record."""
+        world = _recorded_world([_OLDEST, _NEWEST]) | {"pbm": {"pbmBackups": records}}
+
+        assert run_manifest_query(tmp_path, world)["selective"] is selective
 
     def test_changed_names_that_do_not_fit_are_not_reported(
         self, tmp_path: Path

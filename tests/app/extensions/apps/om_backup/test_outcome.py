@@ -1759,6 +1759,32 @@ class TestManifestOutcome:
         assert summary.namespaces_at_risk is None
         assert summary.restore_may_stop is None
 
+    @pytest.mark.parametrize(
+        ("selective", "at_risk"), [(False, ["shop.b"]), (True, None), (None, None)]
+    )
+    def test_without_the_files_the_renamed_collections_are_still_named(
+        self, *, selective: bool | None, at_risk: list[str] | None
+    ) -> None:
+        """Name them by PBM's record, and never those a restore can stop at."""
+        older = {"renamed": ["shop.b"], "left": {"shop.a": [[]]}}
+
+        summary = manifest(None, older_collections=older, selective=selective).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_at_risk == at_risk
+        assert summary.restore_may_stop is None
+
+    def test_the_files_say_first_whether_the_backup_is_selective(self) -> None:
+        """Follow PBM's description of the backup when it could read the files."""
+        older = {"renamed": ["shop.b"], "left": {}}
+
+        summary = manifest(
+            ["shop.orders"], nss=["shop.*"], older_collections=older, selective=False
+        ).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_at_risk is None
+
     def test_unread_files_leave_the_members_namespaces(self) -> None:
         """List the member's namespaces, and say so, when PBM cannot read the files."""
         summary = manifest(None, stderr="Error: storage: refused").summary
