@@ -1143,8 +1143,9 @@ def _guarded_removal() -> str:
     where ``<path>`` resolves, or there too given ``on``, and when it cannot be read.
     ``remove <path>`` removes a path the run created only while the directory it is in
     is the one :data:`RUN_RECORD_PATH`'s ``parents`` names, by device and inode, links
-    followed, and ``mounted <path> on`` fails; otherwise it keeps the path and says why
-    on stderr.
+    followed, and nothing is mounted on the path or below it; otherwise it keeps the
+    path and says why on stderr. It checks and removes from inside that directory, so a
+    link moved on the path after the check does not lead the removal elsewhere.
 
     :return: The shell lines.
     """
@@ -1159,24 +1160,24 @@ def _guarded_removal() -> str:
                 f" {shlex.quote(MOUNTINFO_PATH)} || [ $? -gt 1 ]"
             ),
             "}",
-            "remove() {",
+            "remove() (",
             (
-                f'  if ! grep -qxF "$({_IDENTITY} "$(dirname -- "$1")" 2>/dev/null) $1"'
-                f" {parents}; then"
+                '  if ! cd -P -- "$(dirname -- "$1")" 2>/dev/null'
+                f' || ! grep -qxF "$({_IDENTITY} .) $1" {parents}; then'
             ),
             (
                 '    echo "remove_data: kept $1, as the directory it is in is not the one'
                 ' recorded when the run claimed the host" >&2'
             ),
-            '  elif mounted "$1" on; then',
+            '  elif mounted "./${1##*/}" on; then',
             (
                 '    echo "remove_data: kept $1, as a file system is mounted on it or below'
                 ' it, or the mount table could not be read" >&2'
             ),
             "  else",
-            '    rm -rf -- "$1"',
+            '    rm -rf -- "./${1##*/}"',
             "  fi",
-            "}",
+            ")",
         ]
     )
 

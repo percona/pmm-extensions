@@ -3268,11 +3268,12 @@ class TestRollbackCommands:
         *,
         succeeds: bool = True,
         data: Path | None = None,
+        log: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         spec = _spec(os_).model_copy(
             update={
                 "data_path": str(data or tmp_path / "data"),
-                "log_path": str(tmp_path / "log" / "mongod.log"),
+                "log_path": str(log or tmp_path / "log" / "mongod.log"),
             }
         )
         action = PackagesInstallStrategy().build_rollback_step(
@@ -3825,6 +3826,46 @@ class TestRollbackCommands:
 
         assert (replacement / "mongod.log").exists()
         assert "as the directory it is in is not the one" in result.stderr
+
+    @pytest.mark.parametrize(
+        ("created", "entry"),
+        [("file", "log/mongod.log"), ("directory", "log")],
+        ids=["log-file", "log-directory"],
+    )
+    def test_removes_nothing_elsewhere_when_a_link_moves_after_the_check(
+        self,
+        tmp_path: Path,
+        paths: tuple[Path, Path, Path],
+        created: str,
+        entry: str,
+    ) -> None:
+        """Remove the run's own path, not its namesake, when a link on it moves just before the removal."""
+        _config, _data, marker = paths
+        marker.write_text(f"{RUN_ID}\n")
+        shutil.rmtree(tmp_path / "log")
+        claimed, elsewhere = tmp_path / "claimed", tmp_path / "elsewhere"
+        for target in (claimed, elsewhere):
+            (target / "log").mkdir(parents=True)
+            (target / "log" / "mongod.log").write_text("")
+        link = tmp_path / "volume"
+        link.symlink_to(claimed)
+        self._record(tmp_path, f"{created} {link / entry}")
+        bin_dir = self._bin(tmp_path)
+        real_awk = (bin_dir / "awk").resolve()
+        ln = shutil.which("ln")
+        (bin_dir / "awk").unlink()
+        # The mount check, the only awk call, is the last one before the removal.
+        (bin_dir / "awk").write_text(
+            f'#!/bin/sh\n{real_awk} "$@"\ncode=$?\n{ln} -sfn {elsewhere} {link}\n'
+            "exit $code\n"
+        )
+        (bin_dir / "awk").chmod(0o755)
+
+        self._run(tmp_path, "remove_data", log=link / "log" / "mongod.log")
+
+        assert link.resolve() == elsewhere
+        assert (elsewhere / "log" / "mongod.log").exists()
+        assert not (claimed / entry).exists()
 
     @pytest.mark.parametrize(
         ("os_", "created", "removal"),
