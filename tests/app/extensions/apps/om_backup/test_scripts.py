@@ -106,6 +106,7 @@ from app.extensions.apps.om_backup.scripts import (
     _INVENTORY_QUERY,
     _INVENTORY_READ_MAX_MS,
     _LAG_WAIT_S,
+    _LOGIN_QUERY,
     _MANIFEST_QUERY,
     _NAMES_MAX,
     _OUTPUT_MAX,
@@ -130,6 +131,7 @@ from app.extensions.apps.om_backup.scripts import (
     build_restore_state_script,
     build_status_script,
     build_uninstall_script,
+    build_user_login_script,
     build_users_upsert_script,
     build_withdraw_script,
     build_write_block_script,
@@ -170,6 +172,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     STORAGE_PATH,
     USER_NAME,
     USER_PASSWORD,
+    USER_STEPS,
 )
 
 _NONCE = "0a1b2c3d4e5f"
@@ -691,12 +694,12 @@ def step_secret(body: str) -> SecretStr | None:
     """Return the secret the runner hands a body, when the body reads one.
 
     :param body: The step body.
-    :return: The configuration for the configure step, the user's password for the user
+    :return: The configuration for the configure step, the user's password for a user
         step, the connection string for another step that reads one, else ``None``.
     """
     if CREDENTIAL_VAR not in body:
         return None
-    if body == RESTORE_BODIES[BackupStepKind.USERS_UPSERT]:
+    if body in {RESTORE_BODIES[step_kind] for step_kind in USER_STEPS}:
         return SecretStr(USER_PASSWORD)
     if body == apply_body():
         return SecretStr(CONFIG_DOCUMENT)
@@ -834,6 +837,9 @@ RESTORE_BODIES: Mapping[BackupStepKind, str] = {
         username=USER_NAME,
         roles=[RoleGrant(role="readWrite", db="shop")],
         roles_mode=RolesMode.ADD,
+    ),
+    BackupStepKind.USER_LOGIN: build_user_login_script(
+        nonce=_NONCE, username=USER_NAME
     ),
 }
 #: The bodies that differ by what they were asked for.
@@ -5288,7 +5294,7 @@ globalThis.Mongo = class {
     const collections = world.databases[name] || [];
     return {
       auth: (user, password) => {
-        if (world.auth_fails) throw failed(18);
+        if (world.auth_error) throw failed(world.auth_error);
         done({user, password});
       },
       adminCommand: answer,
@@ -6777,6 +6783,7 @@ _STOP_WORDS = (
     (BackupStepKind.WRITE_BLOCK, HostStepReason.WRITE_BLOCK_FAILED),
     (BackupStepKind.USERS_UPSERT, HostStepReason.USERS_NOT_RESTORED),
     (BackupStepKind.USERS_UPSERT, HostStepReason.NO_CONNECTION),
+    (BackupStepKind.USER_LOGIN, HostStepReason.NO_CONNECTION),
 )
 
 
@@ -7237,17 +7244,29 @@ class TestRestoreStepsRun:
         assert "mongosh" not in run.argv
 
     @pytest.mark.parametrize("failing", [False, True])
+    @pytest.mark.parametrize(
+        ("step_kind", "done"),
+        [
+            (BackupStepKind.USERS_UPSERT, {"created": True}),
+            (BackupStepKind.USER_LOGIN, {"logged_in": False}),
+        ],
+    )
     def test_a_users_password_reaches_one_mongosh_alone(
-        self, tmp_path: Path, *, failing: bool
+        self,
+        tmp_path: Path,
+        step_kind: BackupStepKind,
+        done: dict[str, bool],
+        *,
+        failing: bool,
     ) -> None:
         """Keep a short password out of every argv, output and other environment."""
-        answer = {"username": USER_NAME, "created": True}
+        answer = {"username": USER_NAME} | done
 
         run = run_restore_step(
             tmp_path,
-            RESTORE_BODIES[BackupStepKind.USERS_UPSERT],
+            RESTORE_BODIES[step_kind],
             secret=SecretStr(USER_PASSWORD),
-            STUB_MONGOSH_WRITES="users_not_restored" if failing else json.dumps(answer),
+            STUB_MONGOSH_WRITES="no_connection" if failing else json.dumps(answer),
         )
 
         assert run.returncode == int(failing)
@@ -7261,7 +7280,7 @@ class TestRestoreStepsRun:
         assert holding == {"mongosh"}
         assert USER_PASSWORD not in run.argv + run.stdout + run.stderr
         assert USER_PASSWORD not in (run.capture / "restore.js").read_text("utf-8")
-        outcome = backup_outcome(run, BackupStepKind.USERS_UPSERT)
+        outcome = backup_outcome(run, step_kind)
         assert USER_PASSWORD not in str(outcome)
         assert (outcome.reason is None) is not failing
 
@@ -7589,6 +7608,11 @@ _RESTORE_QUERIES = {
         },
     ),
 }
+_LOGIN_VARIABLES = {
+    "OM_QUERY_URI": _URI,
+    "OM_QUERY_NAME": USER_NAME,
+    "OM_QUERY_PASSWORD": USER_PASSWORD,
+}
 
 
 class TestRestoreQueries:
@@ -7906,6 +7930,61 @@ class TestRestoreQueries:
         assert line == "no_connection\n"
         assert self._done(tmp_path) == []
 
+    @pytest.mark.parametrize(
+        ("change", "logged_in"), [({}, True), ({"auth_error": 18}, False)]
+    )
+    @pytest.mark.parametrize(
+        "hello", [_PRIMARY, {"secondary": True}], ids=["primary", "secondary"]
+    )
+    def test_a_login_is_tried_on_the_member_alone(
+        self,
+        tmp_path: Path,
+        hello: dict[str, Any],
+        change: dict[str, Any],
+        *,
+        logged_in: bool,
+    ) -> None:
+        """Say whether the member let the user in, over ``127.0.0.1`` alone."""
+        world = _pbm_world() | {"logs_uris": True, "hellos": [hello]} | change
+
+        line = run_query(tmp_path, _LOGIN_QUERY, world, **_LOGIN_VARIABLES)
+
+        assert json.loads(line) == {"username": USER_NAME, "logged_in": logged_in}
+        uri, *login = self._done(tmp_path)
+        assert uri.startswith(f"mongodb://127.0.0.1:{_PORT}/?directConnection=true&")
+        assert login == [{"user": USER_NAME, "password": USER_PASSWORD}] * logged_in
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"unreachable": ["127.0.0.1"]},
+            {"auth_error": 91},
+            {"hellos": [{"arbiterOnly": True}], "auth_error": 18},
+        ],
+        ids=["unreachable", "shutting-down", "arbiter"],
+    )
+    def test_a_member_that_cannot_tell_says_nothing_of_a_login(
+        self, tmp_path: Path, change: dict[str, Any]
+    ) -> None:
+        """End without an answer, which the step reports as not read."""
+        with pytest.raises(subprocess.CalledProcessError):
+            run_query(tmp_path, _LOGIN_QUERY, _pbm_world() | change, **_LOGIN_VARIABLES)
+
+        assert not (tmp_path / "written.json").exists()
+
+    def test_a_login_needs_the_port_of_a_string_pmm_stores(
+        self, tmp_path: Path
+    ) -> None:
+        """Try no login with a string of another form."""
+        variables = _LOGIN_VARIABLES | {
+            "OM_QUERY_URI": _URI.replace("localhost", "node-2")
+        }
+
+        line = run_query(tmp_path, _LOGIN_QUERY, _pbm_world(), **variables)
+
+        assert line == "no_connection\n"
+        assert self._done(tmp_path) == []
+
     def test_a_user_that_cannot_be_given_a_role_is_not_restored(
         self, tmp_path: Path
     ) -> None:
@@ -7919,7 +7998,7 @@ class TestRestoreQueries:
 
         assert line == "users_not_restored\n"
 
-    @pytest.mark.parametrize("change", [{"user_error": 31}, {"auth_fails": True}])
+    @pytest.mark.parametrize("change", [{"user_error": 31}, {"auth_error": 18}])
     def test_a_user_that_cannot_log_in_is_not_restored(
         self, tmp_path: Path, change: dict[str, Any]
     ) -> None:

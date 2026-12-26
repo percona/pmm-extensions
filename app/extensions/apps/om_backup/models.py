@@ -157,6 +157,9 @@ __all__ = [
     "RestoreStateStepWrite",
     "RoleGrant",
     "RolesMode",
+    "UserLoginParams",
+    "UserLoginResult",
+    "UserLoginStepWrite",
     "UsersUpsertParams",
     "UsersUpsertResult",
     "UsersUpsertStepWrite",
@@ -251,6 +254,8 @@ class BackupStepKind(StrEnum):
         of users who may not bypass that.
     :cvar USERS_UPSERT: Create one user, or set the password and roles of an existing one,
         as PBM's user.
+    :cvar USER_LOGIN: Try whether one user can log in with a password, without changing
+        anything.
     """
 
     PBM_INSTALL_MEMBER = "pbm_install_member"
@@ -272,6 +277,7 @@ class BackupStepKind(StrEnum):
     PBM_AGENT_RESTART = "pbm_agent_restart"
     WRITE_BLOCK = "write_block"
     USERS_UPSERT = "users_upsert"
+    USER_LOGIN = "user_login"
 
 
 #: The steps each operation kind may dispatch; any other pairing is refused.
@@ -321,6 +327,7 @@ STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
             BackupStepKind.PBM_AGENT_RESTART,
             BackupStepKind.WRITE_BLOCK,
             BackupStepKind.USERS_UPSERT,
+            BackupStepKind.USER_LOGIN,
         }
     ),
     PbmOperationKind.CLUSTER_ALLOW_WRITES: frozenset({BackupStepKind.WRITE_BLOCK}),
@@ -778,6 +785,15 @@ class UsersUpsertParams(PbmStepParams):
     roles_mode: RolesMode = RolesMode.REPLACE
 
 
+class UserLoginParams(PbmStepParams):
+    """Carry what a ``user_login`` step needs beyond the member's OS.
+
+    :param username: The user to log in as, in ``admin``.
+    """
+
+    username: _SafeName
+
+
 class HostStepBase(BaseModel):
     """Carry what every PBM host step dispatch shares.
 
@@ -1092,6 +1108,21 @@ class UsersUpsertStepWrite(HostStepBase):
     secret: _UserPassword
 
 
+class UserLoginStepWrite(HostStepBase):
+    """Request one ``user_login`` step.
+
+    :param step_kind: ``user_login``.
+    :param params: The member's OS and the user. Any member that holds data can tell, but
+        a secondary may not know a change of the user yet.
+    :param secret: The password to try, as for ``users_upsert``. Never echoed, logged or
+        stored.
+    """
+
+    step_kind: Literal[BackupStepKind.USER_LOGIN]
+    params: UserLoginParams
+    secret: _UserPassword
+
+
 #: One PBM host step request, told apart by ``step_kind``.
 HostStepWrite = Annotated[
     PbmInstallStepWrite
@@ -1110,7 +1141,8 @@ HostStepWrite = Annotated[
     | PbmRestoreWithdrawStepWrite
     | PbmAgentRestartStepWrite
     | WriteBlockStepWrite
-    | UsersUpsertStepWrite,
+    | UsersUpsertStepWrite
+    | UserLoginStepWrite,
     Field(discriminator="step_kind"),
 ]
 
@@ -2145,6 +2177,22 @@ class UsersUpsertResult(BaseModel):
     created: bool
 
 
+class UserLoginResult(BaseModel):
+    """Report whether a member let a user log in.
+
+    :param kind: ``user_login``.
+    :param username: The user, in ``admin``.
+    :param logged_in: Whether the login worked from the member itself; ``false`` only when
+        the member refused it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.USER_LOGIN]
+    username: _SafeName
+    logged_in: bool
+
+
 #: What a backup or restore step that finished reports, told apart by ``kind``.
 BackupStepResult = Annotated[
     PbmStatusResult
@@ -2158,7 +2206,8 @@ BackupStepResult = Annotated[
     | PbmRestoreWithdrawResult
     | PbmAgentRestartResult
     | WriteBlockResult
-    | UsersUpsertResult,
+    | UsersUpsertResult
+    | UserLoginResult,
     Field(discriminator="kind"),
 ]
 

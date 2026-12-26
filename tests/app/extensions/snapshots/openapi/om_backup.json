@@ -4922,6 +4922,7 @@
                     "pbm_restore_withdraw": "#/components/schemas/om_backup__PbmRestoreWithdrawResult",
                     "pbm_status": "#/components/schemas/om_backup__PbmStatusResult",
                     "restore_state": "#/components/schemas/om_backup__RestoreStateResult",
+                    "user_login": "#/components/schemas/om_backup__UserLoginResult",
                     "users_upsert": "#/components/schemas/om_backup__UsersUpsertResult",
                     "write_block": "#/components/schemas/om_backup__WriteBlockResult"
                   },
@@ -4963,6 +4964,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/om_backup__UsersUpsertResult"
+                  },
+                  {
+                    "$ref": "#/components/schemas/om_backup__UserLoginResult"
                   }
                 ]
               },
@@ -7733,6 +7737,124 @@
         "title": "RolesMode",
         "type": "string"
       },
+      "om_backup__UserLoginParams": {
+        "description": "Carry what a ``user_login`` step needs beyond the member's OS.\n\n:param username: The user to log in as, in ``admin``.",
+        "properties": {
+          "os": {
+            "$ref": "#/components/schemas/shared__OperatingSystem"
+          },
+          "username": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "os",
+          "username"
+        ],
+        "title": "UserLoginParams",
+        "type": "object"
+      },
+      "om_backup__UserLoginResult": {
+        "additionalProperties": false,
+        "description": "Report whether a member let a user log in.\n\n:param kind: ``user_login``.\n:param username: The user, in ``admin``.\n:param logged_in: Whether the login worked from the member itself; ``false`` only when\n    the member refused it.",
+        "properties": {
+          "kind": {
+            "const": "user_login",
+            "title": "Kind",
+            "type": "string"
+          },
+          "logged_in": {
+            "title": "Logged In",
+            "type": "boolean"
+          },
+          "username": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "username",
+          "logged_in"
+        ],
+        "title": "UserLoginResult",
+        "type": "object"
+      },
+      "om_backup__UserLoginStepWrite": {
+        "description": "Request one ``user_login`` step.\n\n:param step_kind: ``user_login``.\n:param params: The member's OS and the user. Any member that holds data can tell, but\n    a secondary may not know a change of the user yet.\n:param secret: The password to try, as for ``users_upsert``. Never echoed, logged or\n    stored.",
+        "properties": {
+          "catalogue_version": {
+            "title": "Catalogue Version",
+            "type": "integer"
+          },
+          "epoch": {
+            "title": "Epoch",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/om_backup__PbmOperationKind"
+          },
+          "measured": {
+            "$ref": "#/components/schemas/shared__AgentElevation"
+          },
+          "node_id": {
+            "minLength": 1,
+            "title": "Node Id",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/components/schemas/om_backup__UserLoginParams"
+          },
+          "run_id": {
+            "format": "uuid",
+            "title": "Run Id",
+            "type": "string"
+          },
+          "secret": {
+            "format": "password",
+            "title": "Secret",
+            "type": "string",
+            "writeOnly": true
+          },
+          "step_kind": {
+            "const": "user_login",
+            "title": "Step Kind",
+            "type": "string"
+          },
+          "target": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "kind",
+          "catalogue_version",
+          "idempotency_key",
+          "epoch",
+          "node_id",
+          "target",
+          "measured",
+          "step_kind",
+          "params",
+          "secret"
+        ],
+        "title": "UserLoginStepWrite",
+        "type": "object"
+      },
       "om_backup__UsersUpsertParams": {
         "description": "Carry what a ``users_upsert`` step needs beyond the member's OS.\n\n:param username: The user to create or change, in ``admin``; not PBM's own.\n:param roles: The roles the user is to have, all of them with ``replace``.\n:param roles_mode: What becomes of the other roles of an existing user: ``replace``\n    takes them away and ``add`` keeps them.",
         "properties": {
@@ -8228,6 +8350,7 @@
                     "pbm_status": "#/components/schemas/om_backup__PbmStatusStepWrite",
                     "pbm_uninstall_member": "#/components/schemas/om_backup__PbmUninstallStepWrite",
                     "restore_state": "#/components/schemas/om_backup__RestoreStateStepWrite",
+                    "user_login": "#/components/schemas/om_backup__UserLoginStepWrite",
                     "users_upsert": "#/components/schemas/om_backup__UsersUpsertStepWrite",
                     "write_block": "#/components/schemas/om_backup__WriteBlockStepWrite"
                   },
@@ -8284,6 +8407,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/om_backup__UsersUpsertStepWrite"
+                  },
+                  {
+                    "$ref": "#/components/schemas/om_backup__UserLoginStepWrite"
                   }
                 ],
                 "title": "Body"

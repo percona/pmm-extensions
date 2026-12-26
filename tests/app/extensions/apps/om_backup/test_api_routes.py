@@ -98,6 +98,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     restore_body,
     SECRET_KEY,
     STORAGE_PATH,
+    USER_STEPS,
 )
 from tests.app.factories import CasdoorUserFactory
 
@@ -473,12 +474,17 @@ class TestDispatch:
         assert short not in response.text
         dispatched.assert_not_awaited()
 
+    @pytest.mark.parametrize("step_kind", USER_STEPS)
     @pytest.mark.parametrize("password", ["", "Zq7~" * 257, "Zq7~\t"])
     def test_a_refused_users_password_is_not_described(
-        self, admin_user: CasdoorUser, session: AsyncSession, password: str
+        self,
+        admin_user: CasdoorUser,
+        session: AsyncSession,
+        password: str,
+        step_kind: BackupStepKind,
     ) -> None:
         """Answer the same 422 for every such password, with no word on its length."""
-        body = restore_body(BackupStepKind.USERS_UPSERT, secret=password)
+        body = restore_body(step_kind, secret=password)
         with patch(_DISPATCH, accepted()) as dispatched:
             response = _client(admin_user, session, fake_tasks_api()).post(
                 f"{BASE}/host-steps", json=body

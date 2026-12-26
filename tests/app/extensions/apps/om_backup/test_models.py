@@ -43,6 +43,7 @@ from app.extensions.apps.om_backup.models import (
     RestoreStateStepWrite,
     RolesMode,
     STEPS_BY_KIND,
+    UserLoginStepWrite,
     UsersUpsertStepWrite,
     WriteBlockStepWrite,
 )
@@ -68,6 +69,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     RESTORE_PARAMS,
     SECRET_KEY,
     STORAGE_PATH,
+    USER_STEPS,
 )
 
 _ADAPTER = TypeAdapter(HostStepWrite)
@@ -751,6 +753,7 @@ class TestRestoreStepWrite:
             (BackupStepKind.PBM_AGENT_RESTART, PbmAgentRestartStepWrite),
             (BackupStepKind.WRITE_BLOCK, WriteBlockStepWrite),
             (BackupStepKind.USERS_UPSERT, UsersUpsertStepWrite),
+            (BackupStepKind.USER_LOGIN, UserLoginStepWrite),
         ],
     )
     def test_a_restore_body_reads_as_its_step(
@@ -788,7 +791,7 @@ class TestRestoreStepWrite:
 
     @pytest.mark.parametrize(
         "step_kind",
-        [step for step in RESTORE_PARAMS if step is not BackupStepKind.USERS_UPSERT],
+        [step for step in RESTORE_PARAMS if step not in USER_STEPS],
     )
     def test_a_step_without_a_login_refuses_a_secret(
         self, step_kind: BackupStepKind
@@ -862,6 +865,7 @@ class TestRestoreStepWrite:
             (BackupStepKind.WRITE_BLOCK, "action", "toggle"),
             (BackupStepKind.USERS_UPSERT, "username", "om_pbm"),
             (BackupStepKind.USERS_UPSERT, "username", "a\nb"),
+            (BackupStepKind.USER_LOGIN, "username", ""),
             (BackupStepKind.USERS_UPSERT, "roles", []),
             (BackupStepKind.USERS_UPSERT, "roles", [{"role": "root"}]),
             (BackupStepKind.USERS_UPSERT, "roles_mode", "remove"),

@@ -104,6 +104,12 @@ REVISIONS = [
         ),
         kept=BackupStepKind.CLUSTER_INVENTORY.name,
     ),
+    StepKindRevision(
+        revision="5d0e7c93ab14",
+        previous="e93b5d1f6c07",
+        added=(BackupStepKind.USER_LOGIN.name,),
+        kept=BackupStepKind.USERS_UPSERT.name,
+    ),
 ]
 
 

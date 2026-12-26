@@ -150,6 +150,7 @@ __all__ = [
     "build_restore_state_script",
     "build_status_script",
     "build_uninstall_script",
+    "build_user_login_script",
     "build_users_upsert_script",
     "build_withdraw_script",
     "build_write_block_script",
@@ -1322,25 +1323,30 @@ _WRITE_BLOCK_QUERY = (
     "};\n"
     f"{_ANSWER_TAIL}"
 )
-#: The query the user step runs, on the member itself, as the command carries the password.
-#: It takes the user and the port from a string in the form of :func:`connection_uri` and
-#: connects to that port of ``127.0.0.1``, whatever name the string has. It ends with a
-#: login of the changed user over a connection of its own. Added roles are granted on their
+#: The part of a query that takes the user and the port from a string in the form of
+#: :func:`connection_uri` into ``parts``, or ``null``, and opens that port of ``127.0.0.1``,
+#: whatever name the string has, by default without a login.
+_MEMBER_QUERY = (
+    "const parts = uri.match(/^(mongodb:[/][/][^@/?]+@)(?:localhost|127[.]0[.]0[.]1)"
+    "(:[0-9]+[/])([?]authSource=admin)$/);\n"
+    'const openMember = (login = "mongodb://", source = "") =>\n'
+    '  connect("directConnection=true", login + "127.0.0.1" + parts[2] + source);\n'
+)
+#: The query the user step runs, on the member itself, as the command carries the password
+#: (:data:`_MEMBER_QUERY`). It ends with a login of the changed user over a connection of its own. Added roles are granted on their
 #: own, as the server then keeps the ones a change of the user would replace.
 _USER_QUERY = (
     f"{_CONNECT_QUERY}"
     f"{_QUERY_TOOLS}"
+    f"{_MEMBER_QUERY}"
     f"const user = process.env.{_QUERY_NAME_VAR};\n"
     f"const password = process.env.{_QUERY_PASSWORD_VAR};\n"
     f"const roles = JSON.parse(process.env.{_QUERY_ROLES_VAR});\n"
     f'const adds = process.env.{_QUERY_ACTION_VAR} === "{RolesMode.ADD}";\n'
     f'const majority = {{writeConcern: {{w: "majority", wtimeout: {_MAJORITY_WAIT_MS}}}}};\n'
-    "const parts = uri.match(/^(mongodb:[/][/][^@/?]+@)(?:localhost|127[.]0[.]0[.]1)"
-    "(:[0-9]+[/])([?]authSource=admin)$/);\n"
     "const answer = () => {\n"
     f'  if (!parts) return "{StepReport.NO_CONNECTION}";\n'
-    "  const [, login, port, source] = parts;\n"
-    '  const conn = connect("directConnection=true", login + "127.0.0.1" + port + source);\n'
+    "  const conn = openMember(parts[1], parts[3]);\n"
     f'  if (!helloOf(conn).isWritablePrimary) return "{StepReport.NOT_PRIMARY}";\n'
     '  const admin = conn.getDB("admin");\n'
     "  let created = false;\n"
@@ -1355,12 +1361,37 @@ _USER_QUERY = (
     "    } else {\n"
     "      admin.runCommand({updateUser: user, pwd: password, roles: roles, ...majority});\n"
     "    }\n"
-    '    const own = connect("directConnection=true", "mongodb://127.0.0.1" + port);\n'
-    '    own.getDB("admin").auth(user, password);\n'
+    '    openMember().getDB("admin").auth(user, password);\n'
     "  } catch (error) {\n"
     f'    return "{StepReport.USERS_NOT_RESTORED}";\n'
     "  }\n"
     "  return text({username: user, created: created});\n"
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: The query that tries a user's login on the member itself (:data:`_MEMBER_QUERY`). Only
+#: the server's own refusal, by a member that holds data, says that it does not work; any
+#: other error ends ``mongosh``.
+_LOGIN_QUERY = (
+    f"{_CONNECT_QUERY}"
+    f"{_QUERY_TOOLS}"
+    f"{_MEMBER_QUERY}"
+    f"const user = process.env.{_QUERY_NAME_VAR};\n"
+    "const answer = () => {\n"
+    f'  if (!parts) return "{StepReport.NO_CONNECTION}";\n'
+    "  const conn = openMember();\n"
+    "  const hello = helloOf(conn);\n"
+    "  if (!hello.isWritablePrimary && !hello.secondary) {\n"
+    '    throw new Error("the member cannot tell");\n'
+    "  }\n"
+    "  let loggedIn = true;\n"
+    "  try {\n"
+    f'    conn.getDB("admin").auth(user, process.env.{_QUERY_PASSWORD_VAR});\n'
+    "  } catch (error) {\n"
+    f"    if (error.code !== {_AUTHENTICATION_FAILED}) throw error;\n"
+    "    loggedIn = false;\n"
+    "  }\n"
+    "  return text({username: user, logged_in: loggedIn});\n"
     "};\n"
     f"{_ANSWER_TAIL}"
 )
@@ -3013,6 +3044,28 @@ def build_users_upsert_script(
         f"{_backup_head(nonce)}"
         f"{_require_mongosh()}"
         f"{_ask(_USER_QUERY, env=env)}"
+        f"{_ANSWER_SECTION}"
+    )
+
+
+def build_user_login_script(*, nonce: str, username: str) -> str:
+    """Render the ``user_login`` step's body, which changes nothing.
+
+    The password reaches one ``mongosh``, in its environment, which sends it to the
+    member's own mongod alone.
+
+    :param nonce: The dispatch's nonce.
+    :param username: The user to log in as.
+    :return: The body, reading the user's password from :data:`CREDENTIAL_VAR`.
+    """
+    env = (
+        f"{_QUERY_NAME_VAR}={shlex.quote(username)} "
+        f"{_QUERY_PASSWORD_VAR}=${CREDENTIAL_VAR} "
+    )
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_require_mongosh()}"
+        f"{_ask(_LOGIN_QUERY, env=env)}"
         f"{_ANSWER_SECTION}"
     )
 

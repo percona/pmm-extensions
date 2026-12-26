@@ -53,6 +53,7 @@ from app.extensions.apps.om_backup.models import (
     PbmStatusStepWrite,
     PbmUninstallStepWrite,
     RestoreStateStepWrite,
+    UserLoginStepWrite,
     UsersUpsertStepWrite,
     WriteBlockStepWrite,
 )
@@ -71,6 +72,7 @@ from app.extensions.apps.om_backup.scripts import (
     build_restore_state_script,
     build_status_script,
     build_uninstall_script,
+    build_user_login_script,
     build_users_upsert_script,
     build_withdraw_script,
     build_write_block_script,
@@ -124,6 +126,7 @@ type _RestoreStepWrite = (
     | PbmAgentRestartStepWrite
     | WriteBlockStepWrite
     | UsersUpsertStepWrite
+    | UserLoginStepWrite
 )
 
 #: Each step's declared contract. Every step runs as root on one member, and every one
@@ -239,6 +242,11 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
         target_kind=StepTargetKind.MEMBER,
         idempotent=True,
     ),
+    BackupStepKind.USER_LOGIN: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
 }
 
 #: How long each step's script may run before it is killed, in seconds: the
@@ -272,6 +280,7 @@ STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_AGENT_RESTART: 180,
     BackupStepKind.WRITE_BLOCK: 120,
     BackupStepKind.USERS_UPSERT: 120,
+    BackupStepKind.USER_LOGIN: 120,
 }
 #: How long a check's clean-up may run when it also proves other members' directories,
 #: which it may have to wait for as a read waits for the marker.
@@ -331,6 +340,23 @@ def _backup_script(body: _BackupStepWrite, nonce: str) -> str:
             assert_never(body)
 
 
+def _user_script(body: UsersUpsertStepWrite | UserLoginStepWrite, nonce: str) -> str:
+    """Render the script of a restore's step on one user.
+
+    :param body: The validated request.
+    :param nonce: The dispatch's nonce, stamped on what the script reports.
+    :return: The script's body.
+    """
+    if isinstance(body, UserLoginStepWrite):
+        return build_user_login_script(nonce=nonce, username=body.params.username)
+    return build_users_upsert_script(
+        nonce=nonce,
+        username=body.params.username,
+        roles=body.params.roles,
+        roles_mode=body.params.roles_mode,
+    )
+
+
 def _restore_script(body: _RestoreStepWrite, nonce: str) -> str:
     """Render the script of one step of a restore.
 
@@ -362,13 +388,8 @@ def _restore_script(body: _RestoreStepWrite, nonce: str) -> str:
                 action=body.params.action,
                 own_login=body.params.login is not None,
             )
-        case UsersUpsertStepWrite():
-            return build_users_upsert_script(
-                nonce=nonce,
-                username=body.params.username,
-                roles=body.params.roles,
-                roles_mode=body.params.roles_mode,
-            )
+        case UsersUpsertStepWrite() | UserLoginStepWrite():
+            return _user_script(body, nonce)
         case _:
             assert_never(body)
 
@@ -378,7 +399,7 @@ def _restore_secret(body: _RestoreStepWrite) -> SecretStr | None:
 
     :param body: The validated request.
     :return: The connection string of a write block step's own login, the password of the
-        user step's user, or ``None``.
+        user a step writes or logs in as, or ``None``.
     """
     if (
         isinstance(body, WriteBlockStepWrite)
@@ -448,6 +469,7 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
             | PbmAgentRestartStepWrite()
             | WriteBlockStepWrite()
             | UsersUpsertStepWrite()
+            | UserLoginStepWrite()
         ):
             script = _restore_script(body, nonce)
             secret = _restore_secret(body)

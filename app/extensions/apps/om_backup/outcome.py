@@ -643,6 +643,7 @@ _ANSWERED_STEPS = frozenset(
         BackupStepKind.PBM_AGENT_RESTART,
         BackupStepKind.WRITE_BLOCK,
         BackupStepKind.USERS_UPSERT,
+        BackupStepKind.USER_LOGIN,
     }
 )
 #: What reads the one line of a step that runs a query and no ``pbm``.

@@ -115,7 +115,10 @@ RESTORE_PARAMS: Mapping[BackupStepKind, Mapping[str, Any]] = {
         "roles": [{"role": "readWrite", "db": "shop"}],
         "roles_mode": "add",
     },
+    BackupStepKind.USER_LOGIN: {"username": USER_NAME},
 }
+#: The steps whose secret is the password of a user in MongoDB.
+USER_STEPS = (BackupStepKind.USERS_UPSERT, BackupStepKind.USER_LOGIN)
 #: The line the agents step's query wrote on a three-member replica set with no PBM
 #: storage configuration, read from a secondary; recorded with PBM 2.17.0.
 AGENTS_UNCONFIGURED = (
@@ -256,6 +259,6 @@ def restore_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]:
     :return: The JSON-shaped body.
     """
     body = plain_body(step_kind, params={"os": "rocky", **RESTORE_PARAMS[step_kind]})
-    if step_kind is BackupStepKind.USERS_UPSERT:
+    if step_kind in USER_STEPS:
         body["secret"] = USER_PASSWORD
     return body | {"kind": PbmOperationKind.RESTORE_RUN.value, **overrides}

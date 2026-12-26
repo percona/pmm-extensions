@@ -58,6 +58,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     START_TS,
     STORAGE_PATH,
     USER_PASSWORD,
+    USER_STEPS,
 )
 
 _ADAPTER = TypeAdapter(HostStepWrite)
@@ -454,11 +455,14 @@ class TestPlanStep:
             },
         }
         assert USER_PASSWORD not in str(plan.request)
-        assert (plan.secret is not None) is (step_kind is BackupStepKind.USERS_UPSERT)
+        assert (plan.secret is not None) is (step_kind in USER_STEPS)
 
-    def test_a_users_password_goes_to_the_runner_alone(self) -> None:
+    @pytest.mark.parametrize("step_kind", USER_STEPS)
+    def test_a_users_password_goes_to_the_runner_alone(
+        self, step_kind: BackupStepKind
+    ) -> None:
         """Hand the runner the password as it is, however short."""
-        body = restore_body(BackupStepKind.USERS_UPSERT)
+        body = restore_body(step_kind)
 
         plan = plan_step(_ADAPTER.validate_python(body), "n0")
 
@@ -496,6 +500,7 @@ class TestPlanStep:
             (BackupStepKind.PBM_AGENT_RESTART, 180),
             (BackupStepKind.WRITE_BLOCK, 120),
             (BackupStepKind.USERS_UPSERT, 120),
+            (BackupStepKind.USER_LOGIN, 120),
         ],
     )
     def test_a_restore_step_may_run_as_long_as_pmm_expects(
@@ -518,6 +523,7 @@ class TestPlanStep:
             (BackupStepKind.PBM_AGENT_RESTART, "settled_commands", []),
             (BackupStepKind.WRITE_BLOCK, "action", "off"),
             (BackupStepKind.USERS_UPSERT, "username", "another"),
+            (BackupStepKind.USER_LOGIN, "username", "another"),
             (BackupStepKind.USERS_UPSERT, "roles", [{"role": "read", "db": "shop"}]),
             (BackupStepKind.USERS_UPSERT, "roles_mode", "replace"),
         ],
