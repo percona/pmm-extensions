@@ -95,7 +95,11 @@ from app.tasks.execution.executors.nomad.steps import (
     NomadStep,
 )
 from app.tasks.execution.models import BaseExecutor, TerminalRunHook
-from app.tasks.execution.utils import gzip_compress, minify_file_content
+from app.tasks.execution.utils import (
+    gzip_compress,
+    minify_file_content,
+    minify_shipped_script,
+)
 from app.tasks.logs.line_split import split_complete_lines, WithheldLineBuffer
 from app.tasks.logs.log_reader import decompress_legacy_logs
 from app.tasks.logs.log_writer import (
@@ -1281,7 +1285,13 @@ class NomadExecutor(StoredCredentialHeaderMixin, BaseExecutor, BaseRemoteAPI):
         payload = queue_item.execution_request.payload_content
         if payload is not None:
             if self.minify_payload:
-                payload = minify_file_content(payload)
+                # Parsing a large script would hold up every other request.
+                minifier = (
+                    minify_shipped_script
+                    if queue_item.execution_request.is_payload_reference
+                    else minify_file_content
+                )
+                payload = await asyncio.to_thread(minifier, payload)
             payload = b2a_base64(gzip_compress(payload)).decode("utf-8")
 
         filtered_meta = (

@@ -1171,6 +1171,41 @@ class TestDispatchJob:
         assert _dispatch_body(calls)["Payload"] == expected
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("payload", "minifier"),
+        [
+            pytest.param("print(1)", "minify_file_content", id="submitted text"),
+            pytest.param(
+                f"file://{__file__}", "minify_shipped_script", id="shipped script"
+            ),
+        ],
+    )
+    async def test_dispatch_job_minifies_off_the_event_loop(
+        self, payload: str, minifier: str
+    ) -> None:
+        """Minify in a worker thread, and keep only the results of shipped scripts."""
+        executor = _build_executor()
+        task = _build_task(parameterized=True)
+        queue_item = _build_queue_item(task=task, payload=payload)
+        threads: list[int] = []
+
+        def record_thread(content: str) -> str:
+            threads.append(threading.get_ident())
+            return content
+
+        with (
+            _stub_nomad_api(executor),
+            patch(
+                f"app.tasks.execution.executors.nomad.models.{minifier}",
+                side_effect=record_thread,
+            ),
+        ):
+            await executor.dispatch_job(queue_item, task)
+
+        assert len(threads) == 1
+        assert threads[0] != threading.get_ident()
+
+    @pytest.mark.asyncio
     @patch("app.tasks.execution.executors.nomad.models.TaskHistoryManager")
     async def test_dispatching_a_run_logs_no_protected_leaf(
         self,

@@ -16,14 +16,19 @@
 """Define tests for the app.tasks.execution.utils module."""
 
 import gzip
+import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import patch
 
 import pytest
+from python_minifier import minify
 
 from app.tasks.execution.utils import (
     gzip_compress,
     holds_requotable_f_string,
     minify_file_content,
+    minify_shipped_script,
 )
 
 
@@ -40,6 +45,32 @@ def foo():
     assert "\n" not in minified_code or len(minified_code.split("\n")) == 1
     assert "def" in minified_code
     assert "return" in minified_code
+
+
+def test_minify_shipped_script_once_for_hosts_sent_together():
+    """Minify a script once when several hosts are sent it at the same moment."""
+    source = "def sent_to_every_host():\n    return 1\n"
+    callers = 4
+    together = Barrier(callers)
+
+    def slow_minify(content: str, **options: bool) -> str:
+        time.sleep(0.05)
+        return minify(content, **options)
+
+    def send() -> str:
+        together.wait()
+        return minify_shipped_script(source)
+
+    with (
+        patch("app.tasks.execution.utils.minify", side_effect=slow_minify) as spy,
+        ThreadPoolExecutor(callers) as pool,
+    ):
+        results = {
+            sent.result() for sent in [pool.submit(send) for _ in range(callers)]
+        }
+
+    assert spy.call_count == 1
+    assert results == {minify_file_content(source)}
 
 
 def test_minify_unrelated_file_extension():
