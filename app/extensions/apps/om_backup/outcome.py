@@ -313,9 +313,13 @@ _FAILURES: Mapping[StepReport, tuple[StepResultKind, str]] = {
             "restore was sent"
         ),
     ),
+    StepReport.START_NOT_RECORDED: (
+        StepResultKind.FAILED,
+        "the member could not record the start of a restore; none was sent",
+    ),
     StepReport.RESTORE_WAITING: (
         StepResultKind.FAILED,
-        "an earlier restore command still waits for an agent; the step did nothing",
+        "PBM holds a restore command without a record; the step did nothing",
     ),
     StepReport.RESTORE_STARTED: (
         StepResultKind.FAILED,

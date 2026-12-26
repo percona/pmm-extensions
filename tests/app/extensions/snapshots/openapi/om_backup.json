@@ -4996,7 +4996,7 @@
         "type": "object"
       },
       "om_backup__HostStepReason": {
-        "description": "Name why a host step ended without its effect.\n\nPMM maps each value to its own text, so no text from the member reaches it. Every\nvalue but ``no_outcome``, ``invalid_result`` and those read from what PBM printed is\nalso the report the step's script ended with.\n\n:cvar AGENT_NOT_RUNNING: pbm-agent is not running as its unit sets: the unit is\n    not active, its main process is not ``/usr/bin/pbm-agent`` or could not be\n    read, or that process runs with other user or group ids or another umask than\n    the unit sets, or as root without the capabilities that pass file modes.\n    Restarting pbm-agent may fix it.\n:cvar AGENT_CONTEXT_UNSUPPORTED: The shared-directory check cannot reproduce\n    pbm-agent's context: the unit's properties, umask, user or groups could not be\n    read or resolved; the unit sets a dynamic user, its own user namespace, a root\n    directory or image, ambient capabilities, or, for root, fewer capabilities or\n    secure bits; the storage path leads through a link that cannot be read or\n    through more than 40 links; or pbm-agent's service sees another directory, or\n    none, at the storage path.\n:cvar STORAGE_DIR_MISSING: pbm-agent's user does not find the storage directory.\n:cvar STORAGE_DIR_NOT_WRITABLE: pbm-agent's user cannot create and remove a file\n    in the storage directory.\n:cvar STORAGE_MARKER_EXISTS: Something already holds a name the check creates.\n:cvar STORAGE_NOT_SHARED: What another member created never appeared.\n:cvar STORAGE_NOT_READABLE: The marker appeared and pbm-agent's user cannot read\n    it.\n:cvar STORAGE_OWNER_MISMATCH: pbm-agent's user cannot write in a directory another\n    member's pbm-agent created with the mode PBM gives its own.\n:cvar STORAGE_CHECK_TIMED_OUT: The check did not end within its limit, as when the\n    storage directory does not answer.\n:cvar STORAGE_CHECK_FAILED: The check did not run as pbm-agent's user, or the\n    unit's main process changed during the step.\n:cvar NOT_CONFIGURED: PBM has no storage configuration.\n:cvar PBM_UNREAD: ``pbm`` gave no answer that could be read; a later try may.\n:cvar BACKUP_REFUSED: PBM did not start the backup, or its start failed at once.\n:cvar START_UNCONFIRMED: PBM may have started the backup or restore and did not\n    confirm it; the result names it when PBM did.\n:cvar BACKUP_MISSING: PBM does not know the backup.\n:cvar BACKUP_RUNNING: PBM did not delete the backup, as it still runs.\n:cvar PITR_BASE: PBM did not delete the backup, the last base of its point-in-time\n    recovery.\n:cvar DELETE_REFUSED: ``pbm`` failed for any other reason before it asked for the\n    delete.\n:cvar MANIFEST_UNREADABLE: ``mongosh`` did not read the member's namespaces and\n    indexes.\n:cvar INVENTORY_UNREADABLE: ``mongosh`` did not reach the replica set's primary, or\n    did not read what it has.\n:cvar INVENTORY_TIMED_OUT: Reading what the replica set's primary has took too long,\n    as on a loaded one. A later try may succeed.\n:cvar NO_PRIMARY: The member knows no primary of its replica set, or the primary\n    changed during the read. A later try may succeed.\n:cvar NOT_PRIMARY: The member is not its replica set's primary, so the step did\n    nothing.\n:cvar LOGIN_FAILED: The user the step logs in as could not log in to MongoDB.\n:cvar CLUSTER_UNREADABLE: ``mongosh`` did not reach the primary, or did not read what\n    the step needs.\n:cvar AGENT_NOT_READY: PBM was sent no restore, as the primary's pbm-agent is missing,\n    reports an error or gave no sign of life for 30 seconds.\n:cvar RESTORE_WAITING: The step did nothing, as an earlier restore command waits that\n    an agent may still take.\n:cvar RESTORE_REFUSED: PBM refused the restore before it sent anything.\n:cvar RESTORE_STARTED: The restore was not withdrawn, as PBM recorded its start.\n:cvar WITHDRAW_UNSUPPORTED: This release of MongoDB cannot delete PBM's command.\n:cvar WITHDRAW_FAILED: The restore's command was not deleted for certain.\n:cvar PBM_BUSY_ELSEWHERE: pbm-agent was not restarted, as a PBM operation runs.\n:cvar AGENT_NOT_RESTARTED: pbm-agent was not seen replaced by a new process that keeps\n    running, or another pbm-agent runs on the host outside its systemd unit.\n:cvar WRITE_BLOCK_UNAVAILABLE: The server cannot block users' writes, or the step's\n    user may not switch that.\n:cvar WRITE_BLOCK_FAILED: The switch failed, or did not have its effect.\n:cvar USERS_NOT_RESTORED: The user could not be created or changed, or cannot log in\n    with its password after that.\n:cvar NO_OUTCOME: The script stopped before it reported an outcome.\n:cvar INVALID_RESULT: The script's result did not validate.",
+        "description": "Name why a host step ended without its effect.\n\nPMM maps each value to its own text, so no text from the member reaches it. Every\nvalue but ``no_outcome``, ``invalid_result`` and those read from what PBM printed is\nalso the report the step's script ended with.\n\n:cvar AGENT_NOT_RUNNING: pbm-agent is not running as its unit sets: the unit is\n    not active, its main process is not ``/usr/bin/pbm-agent`` or could not be\n    read, or that process runs with other user or group ids or another umask than\n    the unit sets, or as root without the capabilities that pass file modes.\n    Restarting pbm-agent may fix it.\n:cvar AGENT_CONTEXT_UNSUPPORTED: The shared-directory check cannot reproduce\n    pbm-agent's context: the unit's properties, umask, user or groups could not be\n    read or resolved; the unit sets a dynamic user, its own user namespace, a root\n    directory or image, ambient capabilities, or, for root, fewer capabilities or\n    secure bits; the storage path leads through a link that cannot be read or\n    through more than 40 links; or pbm-agent's service sees another directory, or\n    none, at the storage path.\n:cvar STORAGE_DIR_MISSING: pbm-agent's user does not find the storage directory.\n:cvar STORAGE_DIR_NOT_WRITABLE: pbm-agent's user cannot create and remove a file\n    in the storage directory.\n:cvar STORAGE_MARKER_EXISTS: Something already holds a name the check creates.\n:cvar STORAGE_NOT_SHARED: What another member created never appeared.\n:cvar STORAGE_NOT_READABLE: The marker appeared and pbm-agent's user cannot read\n    it.\n:cvar STORAGE_OWNER_MISMATCH: pbm-agent's user cannot write in a directory another\n    member's pbm-agent created with the mode PBM gives its own.\n:cvar STORAGE_CHECK_TIMED_OUT: The check did not end within its limit, as when the\n    storage directory does not answer.\n:cvar STORAGE_CHECK_FAILED: The check did not run as pbm-agent's user, or the\n    unit's main process changed during the step.\n:cvar NOT_CONFIGURED: PBM has no storage configuration.\n:cvar PBM_UNREAD: ``pbm`` gave no answer that could be read; a later try may.\n:cvar BACKUP_REFUSED: PBM did not start the backup, or its start failed at once.\n:cvar START_UNCONFIRMED: PBM may have started the backup or restore and did not\n    confirm it; the result names it when PBM did.\n:cvar BACKUP_MISSING: PBM does not know the backup.\n:cvar BACKUP_RUNNING: PBM did not delete the backup, as it still runs.\n:cvar PITR_BASE: PBM did not delete the backup, the last base of its point-in-time\n    recovery.\n:cvar DELETE_REFUSED: ``pbm`` failed for any other reason before it asked for the\n    delete.\n:cvar MANIFEST_UNREADABLE: ``mongosh`` did not read the member's namespaces and\n    indexes.\n:cvar INVENTORY_UNREADABLE: ``mongosh`` did not reach the replica set's primary, or\n    did not read what it has.\n:cvar INVENTORY_TIMED_OUT: Reading what the replica set's primary has took too long,\n    as on a loaded one. A later try may succeed.\n:cvar NO_PRIMARY: The member knows no primary of its replica set, or the primary\n    changed during the read. A later try may succeed.\n:cvar NOT_PRIMARY: The member is not its replica set's primary, so the step did\n    nothing.\n:cvar LOGIN_FAILED: The user the step logs in as could not log in to MongoDB.\n:cvar CLUSTER_UNREADABLE: ``mongosh`` did not reach the primary, or did not read what\n    the step needs.\n:cvar AGENT_NOT_READY: PBM was sent no restore, as the primary's pbm-agent is missing,\n    reports an error or gave no sign of life for 30 seconds.\n:cvar START_NOT_RECORDED: PBM was sent no restore, as the member could not record on\n    its disk that one is sent.\n:cvar RESTORE_WAITING: The step did nothing, as PBM holds a restore command that has\n    no record and that the step was not told to pass over. An agent may still take it,\n    or PBM deleted its record. A reading of the restores lists it.\n:cvar RESTORE_REFUSED: PBM refused the restore before it sent anything.\n:cvar RESTORE_STARTED: The restore was not withdrawn, as PBM recorded its start.\n:cvar WITHDRAW_UNSUPPORTED: This release of MongoDB cannot delete PBM's command.\n:cvar WITHDRAW_FAILED: The restore's command was not deleted for certain.\n:cvar PBM_BUSY_ELSEWHERE: pbm-agent was not restarted, as a PBM operation runs.\n:cvar AGENT_NOT_RESTARTED: pbm-agent was not seen replaced by a new process that keeps\n    running, or another pbm-agent runs on the host outside its systemd unit.\n:cvar WRITE_BLOCK_UNAVAILABLE: The server cannot block users' writes, or the step's\n    user may not switch that.\n:cvar WRITE_BLOCK_FAILED: The switch failed, or did not have its effect.\n:cvar USERS_NOT_RESTORED: The user could not be created or changed, or cannot log in\n    with its password after that.\n:cvar NO_OUTCOME: The script stopped before it reported an outcome.\n:cvar INVALID_RESULT: The script's result did not validate.",
         "enum": [
           "version_unavailable",
           "downgrade",
@@ -5037,6 +5037,7 @@
           "login_failed",
           "cluster_unreadable",
           "agent_not_ready",
+          "start_not_recorded",
           "restore_waiting",
           "restore_refused",
           "restore_started",
@@ -5424,7 +5425,7 @@
         "type": "object"
       },
       "om_backup__PbmAgentRestartParams": {
-        "description": "Carry what a ``pbm_agent_restart`` step needs beyond the member's OS.\n\n:param action: What to do.\n:param settled_commands: For a restart, as for a restore's start: any other restore\n    command without a record refuses the restart.",
+        "description": "Carry what a ``pbm_agent_restart`` step needs beyond the member's OS.\n\n:param action: What to do.\n:param settled_commands: For a restart, the settled restore commands, as for a\n    restore's start. Any other one without a record refuses the restart.",
         "properties": {
           "action": {
             "$ref": "#/components/schemas/om_backup__PbmAgentAction"
@@ -5438,7 +5439,7 @@
               "pattern": "^[0-9a-f]{24}$",
               "type": "string"
             },
-            "maxItems": 200,
+            "maxItems": 4000,
             "title": "Settled Commands",
             "type": "array"
           }
@@ -6562,7 +6563,7 @@
         "type": "object"
       },
       "om_backup__PbmRestoreStartParams": {
-        "description": "Carry what a restore's start needs beyond the backup's name.\n\n:param settled_commands: The ids of the restore commands without a record that no\n    agent can take any more. Any other one refuses the start.",
+        "description": "Carry what a restore's start needs beyond the backup's name.\n\n:param settled_commands: The ids of the restore commands that are settled: once seen\n    with a record, also when PBM deleted that record since, or not to be taken by any\n    agent any more. Any other command without a record refuses the start.",
         "properties": {
           "name": {
             "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
@@ -6578,7 +6579,7 @@
               "pattern": "^[0-9a-f]{24}$",
               "type": "string"
             },
-            "maxItems": 200,
+            "maxItems": 4000,
             "title": "Settled Commands",
             "type": "array"
           }
@@ -7323,7 +7324,7 @@
       },
       "om_backup__RestoreRecord": {
         "additionalProperties": false,
-        "description": "Describe one restore as PBM recorded it, without PBM's error text.\n\n:param id: The id of the command that started it.\n:param name: The restore's name.\n:param backup: The backup it restores, or ``None`` when the record names none.\n:param type: The backup's type, such as ``logical``, or ``None``.\n:param status: PBM's word for where it stands, such as ``dumpDone``. The words\n    ``done``, ``partlyDone``, ``canceled`` and ``error`` end a restore; ``unknown``\n    stands for a text that is no word.\n:param started_at: When it started, as a Unix timestamp, or ``None``.\n:param changed_at: When its status last changed, or ``None``.\n:param heartbeat_at: The agent's last sign of life, in the seconds of the cluster\n    time, or ``None``. A restore whose agent died keeps its status.\n:param data_dropped: Whether it ever got as far as dropping the cluster's data, also\n    when it failed later.\n:param error_code: Why it failed, or ``None`` when PBM recorded no error.\n:param error_namespace: The namespace that error is about, or ``None``.",
+        "description": "Describe one restore as PBM recorded it, without PBM's error text.\n\n:param id: The id of the command that started it, or ``None`` when the record holds\n    none. The record's name is the command's too.\n:param name: The restore's name.\n:param backup: The backup it restores, or ``None`` when the record names none.\n:param type: The backup's type, such as ``logical``, or ``None``.\n:param status: PBM's word for where it stands, such as ``dumpDone``. The words\n    ``done``, ``partlyDone``, ``canceled`` and ``error`` end a restore; ``unknown``\n    stands for a text that is no word.\n:param started_at: When it started, as a Unix timestamp, or ``None``.\n:param changed_at: When its status last changed, or ``None``.\n:param heartbeat_at: The agent's last sign of life, in the seconds of the cluster\n    time, or ``None``. A restore whose agent died keeps its status.\n:param data_dropped: Whether it ever got as far as dropping the cluster's data, also\n    when it failed later.\n:param error_code: Why it failed, or ``None`` when PBM recorded no error.\n:param error_namespace: The namespace that error is about, or ``None``.",
         "properties": {
           "backup": {
             "anyOf": [
@@ -7390,9 +7391,16 @@
             "title": "Heartbeat At"
           },
           "id": {
-            "pattern": "^[0-9a-f]{24}$",
-            "title": "Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{24}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
           },
           "name": {
             "maxLength": 512,

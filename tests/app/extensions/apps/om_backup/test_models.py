@@ -849,7 +849,7 @@ class TestRestoreStepWrite:
         [
             (BackupStepKind.PBM_RESTORE_START, "name", RESTORE_NAME),
             (BackupStepKind.PBM_RESTORE_START, "settled_commands", ["$(id)"]),
-            (BackupStepKind.PBM_RESTORE_START, "settled_commands", [COMMAND_ID] * 201),
+            (BackupStepKind.PBM_RESTORE_START, "settled_commands", [COMMAND_ID] * 4001),
             (BackupStepKind.RESTORE_STATE, "name", "$(id)"),
             (BackupStepKind.PBM_RESTORE_WITHDRAW, "name", None),
             (BackupStepKind.PBM_RESTORE_WITHDRAW, "name", ""),

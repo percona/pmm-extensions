@@ -179,8 +179,9 @@ MIN_INSTALL_RELEASE = (2, 18, 0)
 MAX_PBM_TEXT = 512
 #: The latest time a BSON timestamp's seconds hold.
 MAX_TIMESTAMP = 2**32 - 1
-#: The most waiting restore commands a step can be told to pass over.
-MAX_SETTLED_COMMANDS = 200
+#: The most restore commands a step can be told to pass over. Their ids reach the step's
+#: query in one environment variable, which Linux limits to 128 KiB.
+MAX_SETTLED_COMMANDS = 4000
 #: What ``pbm config`` prints in place of each stored key. A document holding it as a
 #: value would store it as the key.
 PBM_MASK = "***"
@@ -600,7 +601,7 @@ _RestoreName = Annotated[
 ]
 #: The id of a PBM command, which its record and its lock carry too.
 _CommandId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{24}$")]
-#: The waiting restore commands a step passes over.
+#: The restore commands without a record that a step passes over.
 _SettledCommands = Annotated[list[_CommandId], Field(max_length=MAX_SETTLED_COMMANDS)]
 #: The name of a MongoDB user, role or database, without control characters.
 _SafeName = Annotated[
@@ -650,8 +651,9 @@ _UserPassword = Annotated[SecretStr, AfterValidator(_storable_password)]
 class PbmRestoreStartParams(PbmBackupParams):
     """Carry what a restore's start needs beyond the backup's name.
 
-    :param settled_commands: The ids of the restore commands without a record that no
-        agent can take any more. Any other one refuses the start.
+    :param settled_commands: The ids of the restore commands that are settled: once seen
+        with a record, also when PBM deleted that record since, or not to be taken by any
+        agent any more. Any other command without a record refuses the start.
     """
 
     settled_commands: _SettledCommands = []
@@ -691,8 +693,8 @@ class PbmAgentRestartParams(PbmStepParams):
     """Carry what a ``pbm_agent_restart`` step needs beyond the member's OS.
 
     :param action: What to do.
-    :param settled_commands: For a restart, as for a restore's start: any other restore
-        command without a record refuses the restart.
+    :param settled_commands: For a restart, the settled restore commands, as for a
+        restore's start. Any other one without a record refuses the restart.
     """
 
     action: PbmAgentAction
@@ -1972,7 +1974,8 @@ class RestoreCommand(BaseModel):
 class RestoreRecord(BaseModel):
     """Describe one restore as PBM recorded it, without PBM's error text.
 
-    :param id: The id of the command that started it.
+    :param id: The id of the command that started it, or ``None`` when the record holds
+        none. The record's name is the command's too.
     :param name: The restore's name.
     :param backup: The backup it restores, or ``None`` when the record names none.
     :param type: The backup's type, such as ``logical``, or ``None``.
@@ -1991,7 +1994,7 @@ class RestoreRecord(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    id: _CommandId
+    id: _CommandId | None
     name: _PbmText
     backup: _PbmText | None
     type: _PbmText | None
@@ -2209,8 +2212,11 @@ class HostStepReason(StrEnum):
         the step needs.
     :cvar AGENT_NOT_READY: PBM was sent no restore, as the primary's pbm-agent is missing,
         reports an error or gave no sign of life for 30 seconds.
-    :cvar RESTORE_WAITING: The step did nothing, as an earlier restore command waits that
-        an agent may still take.
+    :cvar START_NOT_RECORDED: PBM was sent no restore, as the member could not record on
+        its disk that one is sent.
+    :cvar RESTORE_WAITING: The step did nothing, as PBM holds a restore command that has
+        no record and that the step was not told to pass over. An agent may still take it,
+        or PBM deleted its record. A reading of the restores lists it.
     :cvar RESTORE_REFUSED: PBM refused the restore before it sent anything.
     :cvar RESTORE_STARTED: The restore was not withdrawn, as PBM recorded its start.
     :cvar WITHDRAW_UNSUPPORTED: This release of MongoDB cannot delete PBM's command.
@@ -2266,6 +2272,7 @@ class HostStepReason(StrEnum):
     LOGIN_FAILED = "login_failed"
     CLUSTER_UNREADABLE = "cluster_unreadable"
     AGENT_NOT_READY = "agent_not_ready"
+    START_NOT_RECORDED = "start_not_recorded"
     RESTORE_WAITING = "restore_waiting"
     RESTORE_REFUSED = "restore_refused"
     RESTORE_STARTED = "restore_started"

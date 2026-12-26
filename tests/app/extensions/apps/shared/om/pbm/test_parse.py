@@ -1047,6 +1047,26 @@ def test_a_restores_recorded_error_has_one_code(
     assert (named and named.group(1)) == namespace
 
 
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "SourceReader: unexpected EOF",
+        "download 'p/rs0/big.c1.s2': unexpected EOF",
+        "operation error S3: GetObject, https response error StatusCode: 500",
+        "exceeded maximum number of attempts, 3",
+        "get object: connection refused",
+        "storage: no such file",
+    ],
+)
+def test_each_word_of_a_lost_storage_is_enough(cause: str) -> None:
+    """Tell a storage error by any one of its words from a corrupt archive."""
+    error = f"restore mongo dump: corruption found in archive ( compose: {cause}"
+
+    found = [known for known in PBM_RESTORE_ERRORS if re.search(known.pattern, error)]
+
+    assert found[0].code is PbmRestoreErrorCode.STORAGE_LOST
+
+
 def test_an_unrecognized_error_names_no_refusal() -> None:
     """Read the words that stand for any other error as no known refusal."""
     error = read_pbm_json(1, "", f"Error: {PBM_UNRECOGNIZED_ERROR}\n")

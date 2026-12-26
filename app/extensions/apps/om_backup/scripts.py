@@ -133,6 +133,7 @@ __all__ = [
     "PBM_PACKAGE",
     "PBM_USER",
     "REPORT_PREFIX",
+    "STARTS_DIR",
     "STORAGE_KEY_FILE",
     "StepReport",
     "build_agent_restart_script",
@@ -168,6 +169,11 @@ PBM_USER = "om_pbm"
 #: The root-only environment file an admin may keep storage keys in, which the drop-in
 #: loads when it exists; neither PMM nor the package writes or removes it.
 STORAGE_KEY_FILE = PurePosixPath("/etc/pbm-agent/storage.env")
+
+#: The root-only directory with a file for each dispatch that sent a restore, and for how
+#: many days one is kept. It outlives a reboot and the removal of PBM.
+STARTS_DIR = PurePosixPath("/var/lib/pmm-extensions/om-backup/restore-starts")
+_STARTS_KEPT_DAYS = 365
 
 #: The name the connection string is stored under, as a credential and as a file.
 _CREDENTIAL_NAME = "pbm_connection.yaml"
@@ -639,11 +645,12 @@ _MEMBER_STATES = json.dumps(
         10: "REMOVED",
     }
 )
-#: The part of a query that opens a connection with the step's string and more options,
-#: writes the step's one line and tells whether the same primary still holds office.
+#: The part of a query that opens a connection with the step's string, or the one it is
+#: given, and more options, writes the step's one line and tells whether the same primary
+#: still holds office.
 _CONNECT_QUERY = (
     f"const uri = process.env.{_QUERY_URI_VAR};\n"
-    "const connect = (options) => new Mongo(uri + (uri.includes("
+    "const connect = (options, base = uri) => new Mongo(base + (base.includes("
     f'"?") ? "&" : "?") + options\n'
     f'  + "&serverSelectionTimeoutMS={_PRIMARY_WAIT_MS}&appName={_INVENTORY_APP_NAME}");\n'
     "const write = (line) =>\n"
@@ -958,6 +965,7 @@ class StepReport(StrEnum):
     :cvar LOGIN_FAILED: The step's user could not log in.
     :cvar CLUSTER_UNREADABLE: ``mongosh`` did not read what a restore step needs.
     :cvar AGENT_NOT_READY: The primary's agent is missing, not well or silent.
+    :cvar START_NOT_RECORDED: The start could not be recorded on the member.
     :cvar RESTORE_WAITING: A restore command that is not settled has no record.
     :cvar RESTORE_STARTED: PBM has a record of the restore to withdraw.
     :cvar WITHDRAW_UNSUPPORTED: The server deletes nothing from a capped collection.
@@ -1024,6 +1032,7 @@ class StepReport(StrEnum):
     LOGIN_FAILED = HostStepReason.LOGIN_FAILED.value
     CLUSTER_UNREADABLE = HostStepReason.CLUSTER_UNREADABLE.value
     AGENT_NOT_READY = HostStepReason.AGENT_NOT_READY.value
+    START_NOT_RECORDED = HostStepReason.START_NOT_RECORDED.value
     RESTORE_WAITING = HostStepReason.RESTORE_WAITING.value
     RESTORE_STARTED = HostStepReason.RESTORE_STARTED.value
     WITHDRAW_UNSUPPORTED = HostStepReason.WITHDRAW_UNSUPPORTED.value
@@ -1311,8 +1320,10 @@ _WRITE_BLOCK_QUERY = (
     f"{_ANSWER_TAIL}"
 )
 #: The query the user step runs, on the member itself, as the command carries the password.
-#: It ends with a login of that user over a connection of its own. Added roles are granted
-#: on their own, as the server then keeps the ones a change of the user would replace.
+#: It takes the user and the port from a string in the form of :func:`connection_uri` and
+#: connects to that port of ``127.0.0.1``, whatever name the string has. It ends with a
+#: login of the changed user over a connection of its own. Added roles are granted on their
+#: own, as the server then keeps the ones a change of the user would replace.
 _USER_QUERY = (
     f"{_CONNECT_QUERY}"
     f"{_QUERY_TOOLS}"
@@ -1321,8 +1332,12 @@ _USER_QUERY = (
     f"const roles = JSON.parse(process.env.{_QUERY_ROLES_VAR});\n"
     f'const adds = process.env.{_QUERY_ACTION_VAR} === "{RolesMode.ADD}";\n'
     f'const majority = {{writeConcern: {{w: "majority", wtimeout: {_MAJORITY_WAIT_MS}}}}};\n'
+    "const parts = uri.match(/^(mongodb:[/][/][^@/?]+@)(?:localhost|127[.]0[.]0[.]1)"
+    "(:[0-9]+[/])([?]authSource=admin)$/);\n"
     "const answer = () => {\n"
-    '  const conn = connect("directConnection=true");\n'
+    f'  if (!parts) return "{StepReport.NO_CONNECTION}";\n'
+    "  const [, login, port, source] = parts;\n"
+    '  const conn = connect("directConnection=true", login + "127.0.0.1" + port + source);\n'
     f'  if (!helloOf(conn).isWritablePrimary) return "{StepReport.NOT_PRIMARY}";\n'
     '  const admin = conn.getDB("admin");\n'
     "  let created = false;\n"
@@ -1337,8 +1352,7 @@ _USER_QUERY = (
     "    } else {\n"
     "      admin.runCommand({updateUser: user, pwd: password, roles: roles, ...majority});\n"
     "    }\n"
-    '    const own = new Mongo(uri.replace(/^(mongodb:[/][/])[^@]*@([^?]*).*$/, "$1$2")\n'
-    f'      + "?directConnection=true&appName={_INVENTORY_APP_NAME}");\n'
+    '    const own = connect("directConnection=true", "mongodb://127.0.0.1" + port);\n'
     '    own.getDB("admin").auth(user, password);\n'
     "  } catch (error) {\n"
     f'    return "{StepReport.USERS_NOT_RESTORED}";\n'
@@ -1371,16 +1385,18 @@ def connection_uri(
     return SecretStr(f"mongodb://{user}:{encoded}@localhost:{port}/?authSource=admin")
 
 
-def _preamble(nonce: str) -> str:
+def _preamble(nonce: str, first: str = "") -> str:
     """Return the lines every step body starts with.
 
     :param nonce: The dispatch's nonce, stamped on every report.
-    :return: The ``report`` function, and the private temporary directory on the
+    :param first: Bash that runs before anything that can stop the step.
+    :return: The ``report`` function, ``first``, and the private temporary directory on the
         ``/run`` tmpfs with its traps.
     """
     return (
         "umask 077\n"
         f"report() {{ printf '%s\\n' \"{REPORT_PREFIX}:{nonce}:$1\"; }}\n"
+        f"{first}"
         "tmpfs=/run\n"
         'if [ "$(stat -f -c %T "$tmpfs" 2>/dev/null)" != tmpfs ] '
         '|| ! work=$(mktemp -d -p "$tmpfs"); then\n'
@@ -2449,11 +2465,12 @@ def _reduce_errors() -> str:
     )
 
 
-def _backup_head(nonce: str, connection: str | None = None) -> str:
+def _backup_head(nonce: str, connection: str | None = None, first: str = "") -> str:
     """Return the lines every backup step's body starts with.
 
     :param nonce: The dispatch's nonce.
     :param connection: Bash that sets ``uri``, or ``None`` to read the agent's string.
+    :param first: As :func:`_preamble` takes it.
     :return: The preamble, bash's own temporary files moved to the private directory,
         ``uri`` read, and the functions that print what ``pbm`` answered. ``section``
         prints a file between two reports, withholding one that holds the connection
@@ -2470,7 +2487,7 @@ def _backup_head(nonce: str, connection: str | None = None) -> str:
     """
     unrecognized = shlex.quote(PBM_UNRECOGNIZED_ERROR)
     return (
-        f"{_preamble(nonce)}"
+        f"{_preamble(nonce, first)}"
         "TMPDIR=$work\n"
         f"{_read_connection() if connection is None else connection}"
         "password=${uri#*://}\n"
@@ -2772,6 +2789,7 @@ def build_cluster_inventory_script(*, nonce: str) -> str:
 _QUERY_STOPS: Mapping[str, StepReport] = {
     report.value: report
     for report in (
+        StepReport.NO_CONNECTION,
         StepReport.NO_PRIMARY,
         StepReport.NOT_PRIMARY,
         StepReport.LOGIN_FAILED,
@@ -2805,7 +2823,7 @@ def _ask_ready(query: str, settled_commands: Sequence[str]) -> str:
     """Return the bash that goes on only when a query found nothing in the way.
 
     :param query: The query, one that writes :data:`_READY`.
-    :param settled_commands: The ids of the waiting commands to pass over.
+    :param settled_commands: The ids of the commands without a record to pass over.
     :return: The bash.
     """
     settled = shlex.quote(",".join(settled_commands))
@@ -2824,26 +2842,71 @@ _ANSWER_SECTION = (
 )
 
 
+def _claim_start(nonce: str) -> str:
+    """Return the bash that lets the runs of one dispatch send one restore.
+
+    A run that sends writes the time to the dispatch's file under :data:`STARTS_DIR` and
+    keeps the file locked to its end. A run that finds the file written, or locked by
+    another run, answers as for a start whose answer was lost, whatever else it would find.
+
+    :param nonce: The dispatch's nonce, which names the file.
+    :return: Bash for the start of the step, which sets ``claim`` and defines
+        ``unrecorded``.
+    """
+    parent = STARTS_DIR.parent
+    return (
+        f"claim={STARTS_DIR}/{nonce}\n"
+        f"unrecorded() {{ report {StepReport.START_NOT_RECORDED}; exit 1; }}\n"
+        "sent_before() {\n"
+        "  local sent_at=\n"
+        '  read -r sent_at 2>/dev/null <"$claim" || true\n'
+        "  case $sent_at in '' | *[!0-9]*) ;; "
+        f'*) report "{StepReport.COMMAND_STARTED}:$sent_at" ;; esac\n'
+        f"  report {StepReport.PBM_EXIT}:1\n"
+        "  exit 1\n"
+        "}\n"
+        f"if ! install -d -m 0700 -o root -g root {parent.parent} {parent} {STARTS_DIR} "
+        '2>/dev/null || ! { exec 9>>"$claim"; } 2>/dev/null; then\n'
+        '  if [ -e "$claim" ]; then sent_before; fi\n'
+        "  unrecorded\n"
+        "fi\n"
+        'if ! flock -n 9 || [ -s "$claim" ]; then sent_before; fi\n'
+    )
+
+
+#: Bash that records a start in the file :func:`_claim_start` locked, on the disk, and
+#: removes the files of starts so old that no dispatch comes back to them.
+_RECORD_START = (
+    'if ! date +%s >&9 || ! sync -- "$claim" "${claim%/*}" 2>/dev/null; then '
+    "unrecorded; fi\n"
+    'find "${claim%/*}" -mindepth 1 -maxdepth 1 -type f '
+    f"-mtime +{_STARTS_KEPT_DAYS} -delete 2>/dev/null || true\n"
+)
+
+
 def build_restore_start_script(
     *, nonce: str, name: str, settled_commands: Sequence[str]
 ) -> str:
     """Render the ``pbm_restore_start`` step's body.
 
     Stops with nothing sent unless the member is the primary, its own agent is alive and
-    no restore waits but the settled ones (:data:`_RESTORE_READY_QUERY`). Then it runs
-    ``pbm restore`` once and prints its answer, with the member's clock before and after,
-    as PBM names the restore and dates its command by it. Re-running sends another one.
+    no restore command without a record is left but the settled ones
+    (:data:`_RESTORE_READY_QUERY`). Then it runs ``pbm restore`` once and prints its
+    answer, with the member's clock before and after, as PBM names the restore and dates
+    its command by it. Re-running the same script sends nothing once a run got that far
+    (:func:`_claim_start`).
 
     :param nonce: The dispatch's nonce.
     :param name: The backup's name, validated as a time.
-    :param settled_commands: The ids of the waiting commands no agent can take any more.
+    :param settled_commands: The ids of the commands without a record to pass over.
     :return: The body.
     """
+    first = f"{_name_backup(name)}{_claim_start(nonce)}"
     return (
-        f"{_backup_head(nonce)}"
+        f"{_backup_head(nonce, first=first)}"
         f"{_require_mongosh()}"
         f"{_ask_ready(_RESTORE_READY_QUERY, settled_commands)}"
-        f"{_name_backup(name)}"
+        f"{_RECORD_START}"
         f"{_run_pbm('restore "$1" --yes', 'name', timed=True)}"
         f"{_BACKUP_TAIL}"
     )
@@ -2935,25 +2998,27 @@ def _agent_process() -> str:
 
     :return: Bash defining ``read_agent``, which sets ``pid``, the unit's main process or
         ``0``, ``started`` and ``order``, the wall-clock time and the monotonic
-        microseconds systemd recorded at its start, and ``state``, the unit's, and fails
-        when ``systemctl`` does; ``ticks``, which prints when a process started, by the
-        kernel, and nothing for one that is gone; and ``count_others``, which sets
-        ``others`` to the number of other pbm-agent processes, ended ones aside. They read
-        with ``cat``, as a ``$(<file)`` that fails ends a script under ``set -e`` even
-        before ``||``, and a process can end at any time.
+        microseconds systemd recorded at its start, and ``state`` and ``user``, the
+        unit's, and fails when ``systemctl`` does; ``ticks``, which prints when a process
+        started, by the kernel, and nothing for one that is gone; and ``count_others``,
+        which sets ``others`` to the number of other pbm-agent processes that root or the
+        unit's user started, ended ones aside, or that anyone did when that user is not
+        known. They read with ``cat``, as a ``$(<file)`` that fails ends a script under
+        ``set -e`` even before ``||``, and a process can end at any time.
     """
     return (
         "read_agent() {\n"
         "  local shown key value stamp=\n"
-        "  pid='' started='' order='' state=''\n"
+        "  pid='' started='' order='' state='' user=''\n"
         "  shown=$(LC_ALL=C TZ=UTC systemctl show -p MainPID -p ActiveState -p SubState "
-        "-p ExecMainStartTimestamp -p ExecMainStartTimestampMonotonic "
+        "-p User -p ExecMainStartTimestamp -p ExecMainStartTimestampMonotonic "
         f"{AGENT_UNIT} 2>/dev/null) || return 1\n"
         "  while IFS='=' read -r key value; do\n"
         "    case $key in\n"
         "      MainPID) pid=$value ;;\n"
         "      ActiveState) state=$value$state ;;\n"
         "      SubState) state=$state:$value ;;\n"
+        "      User) user=$value ;;\n"
         "      ExecMainStartTimestamp) stamp=$value ;;\n"
         "      ExecMainStartTimestampMonotonic) order=$value ;;\n"
         "    esac\n"
@@ -2971,14 +3036,17 @@ def _agent_process() -> str:
         "  printf '%s' \"${line[19]}\"\n"
         "}\n"
         "count_others() {\n"
-        "  local process comm status\n"
+        "  local process comm status owner uid\n"
         "  others=0\n"
+        '  owner=$(id -u -- "${user:-0}" 2>/dev/null) || owner=\n'
         "  for process in /proc/[0-9]*; do\n"
         '    comm=$(cat -- "$process/comm" 2>/dev/null) || continue\n'
         '    [ "$comm" = pbm-agent ] || continue\n'
         '    [ "${process#/proc/}" != "$pid" ] || continue\n'
         '    status=$(cat -- "$process/status" 2>/dev/null) || continue\n'
         "    case $status in *State:*Z\\ \\(zombie*) continue ;; esac\n"
+        "    read -r uid _ <<<\"${status#*$'\\n'Uid:}\"\n"
+        '    case $owner in \'\' | "$uid") ;; *) [ "$uid" = 0 ] || continue ;; esac\n'
         "    others=$((others + 1))\n"
         "  done\n"
         "}\n"
@@ -2998,7 +3066,7 @@ def build_agent_restart_script(
 
     :param nonce: The dispatch's nonce.
     :param action: What to do.
-    :param settled_commands: The ids of the waiting commands no agent can take any more.
+    :param settled_commands: The ids of the commands without a record to pass over.
     :return: The body.
     """
     restart = action is PbmAgentAction.RESTART

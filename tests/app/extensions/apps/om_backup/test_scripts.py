@@ -60,6 +60,7 @@ from app.extensions.apps.om_backup.models import (
     HostStepReason,
     LiveInventoryDocument,
     LiveManifestDocument,
+    MAX_SETTLED_COMMANDS,
     NamespacesSource,
     PbmAgentAction,
     PbmAgentRestartResult,
@@ -137,6 +138,7 @@ from app.extensions.apps.om_backup.scripts import (
     MANIFEST_MAX,
     PBM_USER,
     REPORT_PREFIX,
+    STARTS_DIR,
     StepReport,
 )
 from app.extensions.apps.om_inventory.payload import probe
@@ -268,6 +270,7 @@ _STUBS = {
         "        stamp='Sat 2026-12-26 10:04:32 UTC' order=${STUB_NEW_ORDER:-2000}\n"
         "      fi\n"
         '      printf "MainPID=%s\\nActiveState=%s\\nSubState=%s\\n" "$now" "$state" "$sub"\n'
+        '      printf "User=%s\\n" "${STUB_USER-pbm}"\n'
         '      printf "ExecMainStartTimestamp=%s\\n" "$stamp"\n'
         '      printf "ExecMainStartTimestampMonotonic=%s\\n" "$order" ;;\n'
         "    *ActiveState*)\n"
@@ -306,11 +309,12 @@ _STUBS = {
         "exit 2\n"
     ),
     "id": (
-        "user=${!#} own=\n"
-        "while IFS=: read -r name _ _ gid _; do\n"
-        '  if [ "$name" = "$user" ]; then own=$gid; fi\n'
+        "user=${!#} own= uid=\n"
+        "while IFS=: read -r name _ number gid _; do\n"
+        '  if [ "$name" = "$user" ]; then own=$gid uid=$number; fi\n'
         'done <<<"$STUB_PASSWD_DB"\n'
         '[ -n "$own" ] || exit 1\n'
+        'if [ "$1" = -u ]; then printf "%s\\n" "$uid"; exit; fi\n'
         "listed=$own\n"
         "while IFS=: read -r name _ gid members; do\n"
         '  if [ "$gid" = "$own" ]; then own_name=$name; continue; fi\n'
@@ -330,11 +334,14 @@ _STUBS = {
         '  decrypt) [ -z "${STUB_DECRYPT_FAILS:-}" ] && cat -- "$3" ;;\n'
         "esac\n"
     ),
+    "sync": 'exit "${STUB_SYNC_RC:-0}"\n',
     "install": (
         'if [ "$1" != "-d" ]; then\n'
         '  args=("$@")\n'
         '  cp -- "${args[-2]}" "$STUB_CAPTURE/$(basename -- "${args[-1]}")"\n'
+        "  exit\n"
         "fi\n"
+        'for path; do case $path in */var/lib/*) mkdir -p -- "$path" || exit ;; esac; done\n'
     ),
     "dpkg-query": (
         '[ -n "${STUB_INSTALLED:-}" ] || exit 1\n'
@@ -531,6 +538,7 @@ class StepRun:
     :param capture: Where the ``install``, ``systemd-creds`` and ``mongosh`` stubs put
         what they received.
     :param script: The script's path, which the script removes.
+    :param rendered: The script's text.
     """
 
     returncode: int
@@ -541,6 +549,7 @@ class StepRun:
     descriptors: dict[str, dict[str, str]]
     capture: Path
     script: Path
+    rendered: str
 
 
 def run_step(
@@ -555,7 +564,7 @@ def run_step(
 ) -> StepRun:
     """Run one step's rendered script against the stubs, with ``/etc`` moved.
 
-    ``/proc`` moves too, the ``PATH`` in the check's clean environment holds only
+    ``/proc`` and ``/var/lib`` move too, the ``PATH`` in the check's clean environment holds only
     :data:`_FS_CHECK_COMMANDS` and :data:`_FS_CHECK_STARTERS`, and the script reads its
     standard input from an empty pipe. A check that calls any other program fails.
 
@@ -618,6 +627,7 @@ def run_step(
     moved = (
         rendered.replace("/etc/", f"{root}/etc/")
         .replace("/proc/", f"{root}/proc/")
+        .replace("/var/lib/", f"{root}/var/lib/")
         .replace(_FS_CHECK_PATH, str(check_bin))
         .replace(
             "<<'OM_FS_CHECK' || true\nset -euo pipefail\n",
@@ -654,6 +664,7 @@ def run_step(
         },
         capture=capture,
         script=script,
+        rendered=moved,
     )
 
 
@@ -937,15 +948,20 @@ class TestEveryStep:
     def test_a_member_without_a_run_tmpfs_fails_closed(
         self, tmp_path: Path, body: str
     ) -> None:
-        """Report the missing tmpfs and stop before writing or running anything."""
+        """Report the missing tmpfs and stop before writing or running anything.
+
+        Only the start of a restore looks before that whether it is a repeat.
+        """
         run = run_step(
             tmp_path, body, secret=step_secret(body), STUB_FS_TYPE="ext2/ext3"
         )
 
         assert run.returncode != 0
         assert f"{REPORT_PREFIX}:{_NONCE}:no_tmpfs" in run.stdout.splitlines()
+        first = ["install"] if str(STARTS_DIR) in body else []
         assert [line.split()[0] for line in run.argv.splitlines()] == [
             "timeout",
+            *first,
             "stat",
         ]
         assert not (tmp_path / "work").exists()
@@ -6668,6 +6684,15 @@ class TestInventoryQuery:
         assert run_inventory_query(tmp_path, world)["last_write"] is None
 
 
+def start_record(tmp_path: Path) -> Path:
+    """Return the file that records that the test's dispatch sent a restore.
+
+    :param tmp_path: The test's temporary directory.
+    :return: The file, which may not exist.
+    """
+    return tmp_path / "root" / STARTS_DIR.relative_to("/") / _NONCE
+
+
 def run_restore_step(
     tmp_path: Path, body: str, *, secret: SecretStr | None = None, **stub: str
 ) -> StepRun:
@@ -6689,18 +6714,23 @@ def run_restore_step(
     return run_step(tmp_path, body, secret=secret, **stub)
 
 
-def add_process(tmp_path: Path, pid: int, comm: str, state: str) -> None:
+def add_process(
+    tmp_path: Path, pid: int, comm: str, state: str, *, uids: str = "998 998"
+) -> None:
     """Put another process beside the agent's.
 
     :param tmp_path: The test's temporary directory.
     :param pid: Its id.
     :param comm: Its name.
     :param state: Its state as ``status`` spells it.
+    :param uids: The user that started it and the one it acts as.
     """
     process = tmp_path / "root/proc" / str(pid)
     process.mkdir(parents=True)
     (process / "comm").write_text(f"{comm}\n", encoding="utf-8")
-    (process / "status").write_text(f"State:\t{state}\n", encoding="utf-8")
+    (process / "status").write_text(
+        f"Name:\t{comm}\nState:\t{state}\nUid:\t{uids}\n", encoding="utf-8"
+    )
 
 
 def _signals(run: StepRun) -> list[str]:
@@ -6732,11 +6762,59 @@ _STOP_WORDS = (
     (BackupStepKind.WRITE_BLOCK, HostStepReason.WRITE_BLOCK_UNAVAILABLE),
     (BackupStepKind.WRITE_BLOCK, HostStepReason.WRITE_BLOCK_FAILED),
     (BackupStepKind.USERS_UPSERT, HostStepReason.USERS_NOT_RESTORED),
+    (BackupStepKind.USERS_UPSERT, HostStepReason.NO_CONNECTION),
 )
 
 
 class TestRestoreStepsRun:
     """Run each restore step for real against stubbed host commands."""
+
+    @staticmethod
+    def _start(tmp_path: Path, **stub: str) -> StepRun:
+        """Run the start step against an agent that takes the restore.
+
+        :param tmp_path: The test's temporary directory.
+        :param stub: ``STUB_*`` variables steering the stubs.
+        :return: What the run left behind.
+        """
+        answer = f'{{"name":"{RESTORE_NAME}","snapshot":"{BACKUP_NAME}"}}'
+        return run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_RESTORE_START],
+            **{"STUB_MONGOSH_WRITES": "ready", "STUB_ANSWER": answer} | stub,
+        )
+
+    @staticmethod
+    def _run_again(run: StepRun, *, wait: bool = True) -> subprocess.Popen[str]:
+        """Run the script of an earlier run once more.
+
+        :param run: The earlier run.
+        :param wait: Whether to return only when it ended.
+        :return: The process, whose stdout is to be read.
+        """
+        directory = run.script.parent
+        script = directory / f"again-{len(list(directory.glob('again-*')))}.sh"
+        script.write_text(run.rendered, encoding="utf-8")
+        process = subprocess.Popen(
+            ["bash", str(script)],
+            env={"PATH": f"{directory / 'bin'}:/usr/bin:/bin", "HOME": str(directory)},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        if wait:
+            process.wait(timeout=_TIMEOUT_S)
+        return process
+
+    @staticmethod
+    def _sent(tmp_path: Path) -> int:
+        """Return how many restores all runs of a test sent.
+
+        :param tmp_path: The test's temporary directory.
+        :return: The count.
+        """
+        argv = (tmp_path / "log/argv").read_text(encoding="utf-8")
+        return argv.count("pbm restore ")
 
     @pytest.mark.parametrize(("step_kind", "reason"), _STOP_WORDS)
     def test_a_word_in_place_of_a_document_stops_the_step(
@@ -6798,6 +6876,137 @@ class TestRestoreStepsRun:
         assert before <= started_at <= ended_at
         printed = run.argv + run.stdout + run.stderr
         assert not any(form in printed for form in secret_forms())
+
+    def test_the_same_start_run_again_sends_nothing(self, tmp_path: Path) -> None:
+        """Send one restore from one script, however often and at once it runs."""
+        run = self._start(tmp_path)
+        sent_at = start_record(tmp_path).read_text(encoding="utf-8")
+        assert sent_at == f"{read_command_times(_NONCE, run.stdout).started_at}\n"
+
+        again = self._run_again(run)
+
+        assert self._sent(tmp_path) == 1
+        outcome = read_outcome(
+            BackupStepKind.PBM_RESTORE_START, _NONCE, again.communicate()[0]
+        )
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert outcome.summary == PbmRestoreStartResult(
+            kind=BackupStepKind.PBM_RESTORE_START, name=None, backup=BACKUP_NAME
+        )
+
+    def test_two_runs_of_a_start_at_once_send_one_restore(self, tmp_path: Path) -> None:
+        """Let one of two runs send, and the other answer that it is not confirmed."""
+        run = self._start(tmp_path)
+        start_record(tmp_path).unlink()
+
+        both = [self._run_again(run, wait=False) for _ in range(2)]
+        outcomes = [
+            read_outcome(BackupStepKind.PBM_RESTORE_START, _NONCE, ran.communicate()[0])
+            for ran in both
+        ]
+
+        assert self._sent(tmp_path) == len(both), "one of the first run, one of these"
+        assert sorted(str(outcome and outcome.reason) for outcome in outcomes) == [
+            "None",
+            "start_unconfirmed",
+        ]
+
+    @pytest.mark.parametrize("answer", ["not_primary", "restore_waiting", "ready"])
+    def test_a_recorded_start_is_not_answered_with_a_refusal(
+        self, tmp_path: Path, answer: str
+    ) -> None:
+        """Say that a restore may run and since when, whatever the cluster is like."""
+        record = start_record(tmp_path)
+        record.parent.mkdir(parents=True)
+        record.write_text("1798278071\n", encoding="utf-8")
+
+        run = self._start(tmp_path, STUB_MONGOSH_WRITES=answer)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert read_command_times(_NONCE, run.stdout) == (1798278071, None)
+        assert _pbm_commands(run) == []
+
+    def test_a_start_that_was_refused_can_run_again(self, tmp_path: Path) -> None:
+        """Send from a script whose earlier run sent nothing."""
+        run = self._start(tmp_path, STUB_MONGOSH_WRITES="restore_waiting")
+        assert start_record(tmp_path).read_bytes() == b""
+        stub = tmp_path / "bin/mongosh"
+        text = stub.read_text(encoding="utf-8")
+        stub.write_text(
+            text.replace("WRITES=restore_waiting", "WRITES=ready"), encoding="utf-8"
+        )
+
+        again = self._run_again(run)
+
+        assert again.returncode == 0
+        assert self._sent(tmp_path) == 1
+
+    def test_the_most_settled_commands_reach_the_query(self, tmp_path: Path) -> None:
+        """Run with as many settled commands as a step can be given."""
+        body = build_restore_start_script(
+            nonce=_NONCE,
+            name=BACKUP_NAME,
+            settled_commands=[f"{no:024x}" for no in range(MAX_SETTLED_COMMANDS)],
+        )
+
+        run_restore_step(tmp_path, body, STUB_MONGOSH_WRITES="ready")
+
+        assert self._sent(tmp_path) == 1
+
+    def test_a_start_that_cannot_be_recorded_sends_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """Refuse before the send when the member cannot make the record."""
+        directory = start_record(tmp_path).parent
+        directory.parent.mkdir(parents=True)
+        directory.touch()
+        body = RESTORE_BODIES[BackupStepKind.PBM_RESTORE_START]
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(tmp_path, body, STUB_MONGOSH_WRITES="ready")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_NOT_RECORDED
+        assert _pbm_commands(run) == []
+
+    def test_a_record_that_cannot_be_opened_still_counts(self, tmp_path: Path) -> None:
+        """Say that a restore may run when the record is there but cannot be locked."""
+        start_record(tmp_path).mkdir(parents=True)
+
+        run = self._start(tmp_path)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert _pbm_commands(run) == []
+
+    def test_a_start_whose_record_may_not_last_sends_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """Refuse before the send when the record did not reach the disk."""
+        run = self._start(tmp_path, STUB_SYNC_RC="1")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_NOT_RECORDED
+        record = start_record(tmp_path)
+        assert f"sync -- {record} {record.parent}" in run.argv.splitlines()
+        assert self._sent(tmp_path) == 0
+
+    def test_only_old_records_of_other_starts_are_removed(self, tmp_path: Path) -> None:
+        """Keep the records of a year, and the run's own of any age."""
+        own = start_record(tmp_path)
+        own.parent.mkdir(parents=True)
+        old, recent = own.with_name("old"), own.with_name("recent")
+        for record, days in ((own, 400), (old, 400), (recent, 300)):
+            record.touch()
+            then = time.time() - days * 24 * 3600
+            os.utime(record, (then, then))
+
+        run = self._start(tmp_path)
+
+        assert run.returncode == 0
+        assert sorted(own.parent.iterdir()) == sorted([own, recent])
 
     def test_a_start_whose_answer_is_lost_is_unconfirmed(self, tmp_path: Path) -> None:
         """Say that a restore may run when ``pbm`` failed without its own reason."""
@@ -6865,23 +7074,46 @@ class TestRestoreStepsRun:
         assert len(_signals(run)) == signals
 
     @pytest.mark.parametrize(
-        ("comm", "state", "restarted"),
+        ("comm", "state", "uids", "user", "restarted"),
         [
-            ("pbm-agent", "S (sleeping)", False),
-            ("pbm-agent", "Z (zombie)", True),
-            ("mongod", "S (sleeping)", True),
+            ("pbm-agent", "S (sleeping)", "998 998", "pbm", False),
+            ("pbm-agent", "S (sleeping)", "0 0", "pbm", False),
+            ("pbm-agent", "S (sleeping)", "1000 1000", "pbm", True),
+            ("pbm-agent", "S (sleeping)", "1000 0", "pbm", True),
+            ("pbm-agent", "S (sleeping)", "998 998", "root", True),
+            ("pbm-agent", "S (sleeping)", "1000 1000", "gone", False),
+            ("pbm-agent", "Z (zombie)", "998 998", "pbm", True),
+            ("mongod", "S (sleeping)", "998 998", "pbm", True),
+        ],
+        ids=[
+            "units-user",
+            "root",
+            "another-user",
+            "another-user-as-root",
+            "unit-of-root",
+            "unknown-user",
+            "ended",
+            "another-program",
         ],
     )
     def test_an_agent_outside_the_unit_undoes_a_restart(
-        self, tmp_path: Path, comm: str, state: str, *, restarted: bool
+        self,
+        tmp_path: Path,
+        comm: str,
+        state: str,
+        uids: str,
+        user: str,
+        *,
+        restarted: bool,
     ) -> None:
-        """Fail while another pbm-agent that did not end runs on the host."""
-        add_process(tmp_path, 77, comm, state)
+        """Fail while root or the unit's user runs another pbm-agent on the host."""
+        add_process(tmp_path, 77, comm, state, uids=uids)
 
         run = run_restore_step(
             tmp_path,
             RESTORE_BODIES[BackupStepKind.PBM_AGENT_RESTART],
             STUB_MONGOSH_WRITES="ready",
+            STUB_USER=user,
         )
 
         assert (run.returncode == 0) is restarted
@@ -7237,6 +7469,19 @@ class TestRestoreStateQuery:
             range(200, 0, -1)
         )
 
+    def test_a_record_without_an_id_is_known_by_its_name(self, tmp_path: Path) -> None:
+        """Report a record that holds no command's id, and count its command as taken."""
+        world = _pbm_world(
+            pbmCmd=[_command(COMMAND_ID)], pbmRestores=[_record() | {"opid": None}]
+        )
+
+        state = self._state(tmp_path, world)
+
+        assert [(record.id, record.name) for record in state.records] == [
+            (None, RESTORE_NAME)
+        ]
+        assert [command.has_record for command in state.commands] == [True]
+
     def test_a_primary_that_changed_gives_no_state(self, tmp_path: Path) -> None:
         """Write the word for no primary when another election came in between."""
         world = _pbm_world() | {"hellos": [_PRIMARY, _PRIMARY | {"electionId": "e2"}]}
@@ -7254,6 +7499,7 @@ _RESTORE_QUERIES = {
     "user": (
         _USER_QUERY,
         {
+            "OM_QUERY_URI": _URI,
             "OM_QUERY_NAME": USER_NAME,
             "OM_QUERY_PASSWORD": USER_PASSWORD,
             "OM_QUERY_ROLES": "[]",
@@ -7512,10 +7758,11 @@ class TestRestoreQueries:
 
     @pytest.mark.parametrize("mode", list(RolesMode))
     @pytest.mark.parametrize("accounts", [[], [USER_NAME]], ids=["missing", "there"])
+    @pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
     def test_a_user_is_written_and_then_logs_in(
-        self, tmp_path: Path, accounts: list[str], mode: RolesMode
+        self, tmp_path: Path, host: str, accounts: list[str], mode: RolesMode
     ) -> None:
-        """Set the password and the roles, then log in over a string without a login."""
+        """Set the password and the roles, then log in, over ``127.0.0.1`` alone."""
         query, variables = _RESTORE_QUERIES["user"]
         roles = [{"role": "readWrite", "db": "shop"}]
         password = {"pwd": USER_PASSWORD}
@@ -7538,16 +7785,43 @@ class TestRestoreQueries:
             | {
                 "OM_QUERY_ROLES": json.dumps(roles),
                 "OM_QUERY_ACTION": mode.value,
-                "OM_QUERY_URI": _URI,
+                "OM_QUERY_URI": _URI.replace("localhost", host),
             },
         )
 
         assert json.loads(line) == {"username": USER_NAME, "created": not accounts}
-        _, *written, own_uri, login = self._done(tmp_path)
+        uri, *written, own_uri, login = self._done(tmp_path)
         majority = {"writeConcern": {"w": "majority", "wtimeout": 30_000}}
         assert written == [command | majority for command in expected]
-        assert own_uri.startswith(f"mongodb://localhost:{_PORT}/?directConnection=true")
+        member = f"127.0.0.1:{_PORT}/"
+        assert uri.startswith(
+            f"mongodb://{PBM_USER}:{_ENCODED}@{member}?authSource=admin&directConnection=true&"
+        )
+        assert own_uri.startswith(f"mongodb://{member}?directConnection=true&")
         assert login == {"user": USER_NAME, "password": USER_PASSWORD}
+
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            f"mongodb://{PBM_USER}:x@node-2:{_PORT}/?authSource=admin",
+            f"mongodb://{PBM_USER}:x@localhost:{_PORT},node-2:{_PORT}/?authSource=admin",
+            f"mongodb://{PBM_USER}:x@localhost:{_PORT}/?authSource=admin&proxyHost=node-2",
+            f"mongodb://localhost:{_PORT}/?authSource=admin",
+            f"mongodb+srv://{PBM_USER}:x@localhost/?authSource=admin",
+        ],
+        ids=["another-host", "two-hosts", "more-options", "no-login", "srv"],
+    )
+    def test_a_user_is_not_written_over_another_string(
+        self, tmp_path: Path, uri: str
+    ) -> None:
+        """Open no connection with a string PMM does not write."""
+        query, variables = _RESTORE_QUERIES["user"]
+        world = _pbm_world() | {"logs_uris": True}
+
+        line = run_query(tmp_path, query, world, **variables | {"OM_QUERY_URI": uri})
+
+        assert line == "no_connection\n"
+        assert self._done(tmp_path) == []
 
     def test_a_user_that_cannot_be_given_a_role_is_not_restored(
         self, tmp_path: Path
