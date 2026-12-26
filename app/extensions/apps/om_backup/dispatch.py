@@ -344,6 +344,7 @@ def _restore_script(body: _RestoreStepWrite, nonce: str) -> str:
                 nonce=nonce,
                 name=body.params.name,
                 settled_commands=body.params.settled_commands,
+                send_before=body.params.send_before,
             )
         case RestoreStateStepWrite():
             return build_restore_state_script(nonce=nonce, name=body.params.name)

@@ -165,6 +165,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     LAST_WRITE_TS,
     RESTORE_NAME,
     SECRET_KEY,
+    SEND_BEFORE,
     START_TS,
     STORAGE_PATH,
     USER_NAME,
@@ -333,6 +334,15 @@ _STUBS = {
         '  encrypt) cat > "${!#}" ;;\n'
         '  decrypt) [ -z "${STUB_DECRYPT_FAILS:-}" ] && cat -- "$3" ;;\n'
         "esac\n"
+    ),
+    "date": (
+        'if [ "$*" != +%s ] || [ -z "${STUB_CLOCK:-}" ]; then\n'
+        '  exec /usr/bin/date "$@"\n'
+        "fi\n"
+        'read -r -a clock <<<"$STUB_CLOCK"\n'
+        'reading=$(cat "$STUB_CAPTURE/clock" 2>/dev/null || echo 0)\n'
+        'printf "%s" "$((reading + 1))" > "$STUB_CAPTURE/clock"\n'
+        'printf "%s\\n" "${clock[reading]:-${clock[-1]}}"\n'
     ),
     "sync": 'exit "${STUB_SYNC_RC:-0}"\n',
     "install": (
@@ -802,7 +812,10 @@ BACKUP_BODIES: Mapping[BackupStepKind, str] = {
 #: Each restore step's body, for the test restore.
 RESTORE_BODIES: Mapping[BackupStepKind, str] = {
     BackupStepKind.PBM_RESTORE_START: build_restore_start_script(
-        nonce=_NONCE, name=BACKUP_NAME, settled_commands=[COMMAND_ID]
+        nonce=_NONCE,
+        name=BACKUP_NAME,
+        settled_commands=[COMMAND_ID],
+        send_before=SEND_BEFORE,
     ),
     BackupStepKind.RESTORE_STATE: build_restore_state_script(
         nonce=_NONCE, name=RESTORE_NAME
@@ -958,7 +971,8 @@ class TestEveryStep:
 
         assert run.returncode != 0
         assert f"{REPORT_PREFIX}:{_NONCE}:no_tmpfs" in run.stdout.splitlines()
-        first = ["install"] if str(STARTS_DIR) in body else []
+        starts = str(STARTS_DIR) in body
+        first = ["install", "install", "install", "date"] if starts else []
         assert [line.split()[0] for line in run.argv.splitlines()] == [
             "timeout",
             *first,
@@ -6912,16 +6926,17 @@ class TestRestoreStepsRun:
             "start_unconfirmed",
         ]
 
+    @pytest.mark.parametrize("clock", ["", str(SEND_BEFORE)], ids=["early", "late"])
     @pytest.mark.parametrize("answer", ["not_primary", "restore_waiting", "ready"])
     def test_a_recorded_start_is_not_answered_with_a_refusal(
-        self, tmp_path: Path, answer: str
+        self, tmp_path: Path, answer: str, clock: str
     ) -> None:
         """Say that a restore may run and since when, whatever the cluster is like."""
         record = start_record(tmp_path)
         record.parent.mkdir(parents=True)
         record.write_text("1798278071\n", encoding="utf-8")
 
-        run = self._start(tmp_path, STUB_MONGOSH_WRITES=answer)
+        run = self._start(tmp_path, STUB_MONGOSH_WRITES=answer, STUB_CLOCK=clock)
 
         outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
         assert outcome.reason is HostStepReason.START_UNCONFIRMED
@@ -6949,6 +6964,7 @@ class TestRestoreStepsRun:
             nonce=_NONCE,
             name=BACKUP_NAME,
             settled_commands=[f"{no:024x}" for no in range(MAX_SETTLED_COMMANDS)],
+            send_before=SEND_BEFORE,
         )
 
         run_restore_step(tmp_path, body, STUB_MONGOSH_WRITES="ready")
@@ -6990,8 +7006,56 @@ class TestRestoreStepsRun:
         outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
         assert outcome.reason is HostStepReason.START_NOT_RECORDED
         record = start_record(tmp_path)
-        assert f"sync -- {record} {record.parent}" in run.argv.splitlines()
+        starts, app, shared, state = record.parents[:4]
+        synced = f"sync -- {record} {shared} {app} {starts} {state}"
+        assert synced in run.argv.splitlines()
+        assert record.read_bytes() == b""
         assert self._sent(tmp_path) == 0
+
+    @pytest.mark.parametrize(
+        "clock",
+        [
+            f"{SEND_BEFORE}",
+            f"{SEND_BEFORE + 900}",
+            f"{SEND_BEFORE - 300} {SEND_BEFORE}",
+            f"{SEND_BEFORE - 300} {SEND_BEFORE + 86400}",
+            "none",
+        ],
+        ids=["on-time", "late", "late-while-reading", "clock-jumped", "no-clock"],
+    )
+    def test_a_start_sends_nothing_once_it_is_too_late(
+        self, tmp_path: Path, clock: str
+    ) -> None:
+        """Compare the host's clock before the readings and again before the send."""
+        run = self._start(tmp_path, STUB_CLOCK=clock)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_TOO_LATE
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert start_record(tmp_path).read_bytes() == b""
+        assert self._sent(tmp_path) == 0
+        assert ("mongosh" in run.argv) is (" " in clock)
+
+    def test_a_clock_set_back_before_the_send_does_not_stop_it(
+        self, tmp_path: Path
+    ) -> None:
+        """Send when both readings are early enough, in whichever order."""
+        run = self._start(tmp_path, STUB_CLOCK=f"{SEND_BEFORE - 1} {SEND_BEFORE - 900}")
+
+        assert run.returncode == 0
+        assert self._sent(tmp_path) == 1
+
+    def test_a_directory_that_is_there_keeps_its_mode(self, tmp_path: Path) -> None:
+        """Make only the missing directories of the record."""
+        starts, app, shared = start_record(tmp_path).parents[:3]
+        shared.mkdir(parents=True)
+
+        run = self._start(tmp_path)
+
+        made = [line for line in run.argv.splitlines() if line.startswith("install ")]
+        assert made == [
+            f"install -d -m 0700 -o root -g root {path}" for path in (app, starts)
+        ]
 
     def test_only_old_records_of_other_starts_are_removed(self, tmp_path: Path) -> None:
         """Keep the records of a year, and the run's own of any age."""
@@ -7043,6 +7107,7 @@ class TestRestoreStepsRun:
             "pid": 5151,
             "started_at": 1798279472,
             "other_processes": 0,
+            "foreign_processes": 0,
             "previous_pid": 4242,
             "previous_started_at": 1798278071,
         }
@@ -7117,6 +7182,21 @@ class TestRestoreStepsRun:
         )
 
         assert (run.returncode == 0) is restarted
+
+    def test_an_agent_of_another_user_is_counted_apart(self, tmp_path: Path) -> None:
+        """Restart beside one, and report it on its own."""
+        add_process(tmp_path, 77, "pbm-agent", "S (sleeping)", uids="1000 1000")
+
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_AGENT_RESTART],
+            STUB_MONGOSH_WRITES="ready",
+            STUB_USER="pbm",
+        )
+
+        summary = backup_outcome(run, BackupStepKind.PBM_AGENT_RESTART).summary
+        assert isinstance(summary, PbmAgentRestartResult)
+        assert (summary.other_processes, summary.foreign_processes) == (0, 1)
 
     def test_a_restart_starts_an_agent_that_did_not_run(self, tmp_path: Path) -> None:
         """Kill nothing when the unit has no process, and report none as killed."""
@@ -7325,8 +7405,11 @@ class TestRestoreStateQuery:
             pbmLockOp=[_lock(400, opid=None, type="delete")],
         )
 
+        before = int(time.time())
+
         state = self._state(tmp_path, world)
 
+        assert before <= state.read_at <= time.time()
         assert (state.member, state.replica_set) == ("node-1:27017", "rs0")
         assert (state.cluster_time, state.write_block_mode) == (1000, 1)
         assert [command.model_dump() for command in state.commands] == [

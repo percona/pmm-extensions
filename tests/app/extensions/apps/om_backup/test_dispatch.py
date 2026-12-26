@@ -511,6 +511,7 @@ class TestPlanStep:
         [
             (BackupStepKind.PBM_RESTORE_START, "name", "2020-01-01T00:00:00Z"),
             (BackupStepKind.PBM_RESTORE_START, "settled_commands", []),
+            (BackupStepKind.PBM_RESTORE_START, "send_before", 1798280000),
             (BackupStepKind.RESTORE_STATE, "name", None),
             (BackupStepKind.PBM_RESTORE_WITHDRAW, "name", "2020-01-01T00:00:00.1Z"),
             (BackupStepKind.PBM_AGENT_RESTART, "action", "read"),

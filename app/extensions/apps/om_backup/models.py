@@ -601,6 +601,8 @@ _RestoreName = Annotated[
 ]
 #: The id of a PBM command, which its record and its lock carry too.
 _CommandId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{24}$")]
+#: A host's time in whole seconds, up to the year 2100, so one in milliseconds is refused.
+_HostTime = Annotated[int, Field(gt=0, le=4102444800)]
 #: The restore commands without a record that a step passes over.
 _SettledCommands = Annotated[list[_CommandId], Field(max_length=MAX_SETTLED_COMMANDS)]
 #: The name of a MongoDB user, role or database, without control characters.
@@ -654,9 +656,12 @@ class PbmRestoreStartParams(PbmBackupParams):
     :param settled_commands: The ids of the restore commands that are settled: once seen
         with a record, also when PBM deleted that record since, or not to be taken by any
         agent any more. Any other command without a record refuses the start.
+    :param send_before: The Unix time, by the clock of the host the step runs on, from
+        which on it sends nothing.
     """
 
     settled_commands: _SettledCommands = []
+    send_before: _HostTime
 
 
 class RestoreStateParams(PbmStepParams):
@@ -2031,6 +2036,7 @@ class RestoreStateResult(_ClientsReading):
     """Report PBM's restores as a replica set's primary knows them.
 
     :param kind: ``restore_state``.
+    :param read_at: The clock of the host the step ran on, before it read anything.
     :param member: The primary everything was read from, ``host:port``.
     :param replica_set: Its replica set.
     :param cluster_time: The cluster time in seconds, read last. A heartbeat's age is the
@@ -2047,6 +2053,7 @@ class RestoreStateResult(_ClientsReading):
     """
 
     kind: Literal[BackupStepKind.RESTORE_STATE]
+    read_at: PositiveInt
     member: _PbmText
     replica_set: _PbmText
     cluster_time: PositiveInt
@@ -2081,8 +2088,9 @@ class PbmAgentRestartResult(BaseModel):
     :param pid: That process's id, or ``None``.
     :param started_at: When systemd recorded its start, as a Unix timestamp by the host's
         clock, or ``None``.
-    :param other_processes: How many other pbm-agent processes run on the host, such as
-        one started by hand.
+    :param other_processes: How many other pbm-agent processes of root or the unit's user
+        run on the host, such as one started by hand. With one, a restart fails.
+    :param foreign_processes: How many processes of that name run as any other user.
     :param read_at: The host's clock when the step read this.
     :param previous_pid: The process a restart killed, or ``None``.
     :param previous_started_at: When that one had started, or ``None``.
@@ -2095,6 +2103,7 @@ class PbmAgentRestartResult(BaseModel):
     pid: PositiveInt | None
     started_at: PositiveInt | None
     other_processes: NonNegativeInt
+    foreign_processes: NonNegativeInt
     read_at: PositiveInt
     previous_pid: PositiveInt | None
     previous_started_at: PositiveInt | None
@@ -2214,6 +2223,8 @@ class HostStepReason(StrEnum):
         reports an error or gave no sign of life for 30 seconds.
     :cvar START_NOT_RECORDED: PBM was sent no restore, as the member could not record on
         its disk that one is sent.
+    :cvar START_TOO_LATE: PBM was sent no restore, as the member's clock had reached the
+        time to send it before.
     :cvar RESTORE_WAITING: The step did nothing, as PBM holds a restore command that has
         no record and that the step was not told to pass over. An agent may still take it,
         or PBM deleted its record. A reading of the restores lists it.
@@ -2273,6 +2284,7 @@ class HostStepReason(StrEnum):
     CLUSTER_UNREADABLE = "cluster_unreadable"
     AGENT_NOT_READY = "agent_not_ready"
     START_NOT_RECORDED = "start_not_recorded"
+    START_TOO_LATE = "start_too_late"
     RESTORE_WAITING = "restore_waiting"
     RESTORE_REFUSED = "restore_refused"
     RESTORE_STARTED = "restore_started"

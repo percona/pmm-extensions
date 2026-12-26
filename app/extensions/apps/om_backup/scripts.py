@@ -966,6 +966,7 @@ class StepReport(StrEnum):
     :cvar CLUSTER_UNREADABLE: ``mongosh`` did not read what a restore step needs.
     :cvar AGENT_NOT_READY: The primary's agent is missing, not well or silent.
     :cvar START_NOT_RECORDED: The start could not be recorded on the member.
+    :cvar START_TOO_LATE: The time to send the restore had passed.
     :cvar RESTORE_WAITING: A restore command that is not settled has no record.
     :cvar RESTORE_STARTED: PBM has a record of the restore to withdraw.
     :cvar WITHDRAW_UNSUPPORTED: The server deletes nothing from a capped collection.
@@ -1033,6 +1034,7 @@ class StepReport(StrEnum):
     CLUSTER_UNREADABLE = HostStepReason.CLUSTER_UNREADABLE.value
     AGENT_NOT_READY = HostStepReason.AGENT_NOT_READY.value
     START_NOT_RECORDED = HostStepReason.START_NOT_RECORDED.value
+    START_TOO_LATE = HostStepReason.START_TOO_LATE.value
     RESTORE_WAITING = HostStepReason.RESTORE_WAITING.value
     RESTORE_STARTED = HostStepReason.RESTORE_STARTED.value
     WITHDRAW_UNSUPPORTED = HostStepReason.WITHDRAW_UNSUPPORTED.value
@@ -1190,6 +1192,7 @@ _RESTORE_STATE_QUERY = (
     "  return newest.concat(named).map(recordOf);\n"
     "};\n"
     "const answer = () => {\n"
+    "  const readAt = Math.floor(Date.now() / 1000);\n"
     "  const conn = openPrimary();\n"
     f'  if (conn === null) return "{_NO_PRIMARY}";\n'
     "  const before = helloOf(conn);\n"
@@ -1202,7 +1205,7 @@ _RESTORE_STATE_QUERY = (
     "  const mode = modeOf(admin);\n"
     "  const after = helloOf(conn);\n"
     f'  if (!isSame(before, after)) return "{_NO_PRIMARY}";\n'
-    "  return text({member: after.me, replica_set: after.setName,\n"
+    "  return text({read_at: readAt, member: after.me, replica_set: after.setName,\n"
     "    cluster_time: clusterTimeOf(conn),\n"
     f"    commands: commands.slice(0, {_COMMANDS_MAX}),\n"
     f"    commands_truncated: commands.length > {_COMMANDS_MAX},\n"
@@ -2842,21 +2845,32 @@ _ANSWER_SECTION = (
 )
 
 
-def _claim_start(nonce: str) -> str:
+def _claim_start(nonce: str, send_before: int) -> str:
     """Return the bash that lets the runs of one dispatch send one restore.
 
     A run that sends writes the time to the dispatch's file under :data:`STARTS_DIR` and
     keeps the file locked to its end. A run that finds the file written, or locked by
-    another run, answers as for a start whose answer was lost, whatever else it would find.
+    another run, answers as for a start whose answer was lost, whatever else it would
+    find; any other run stops when it is too late to send.
 
     :param nonce: The dispatch's nonce, which names the file.
-    :return: Bash for the start of the step, which sets ``claim`` and defines
-        ``unrecorded``.
+    :param send_before: The host's time from which on nothing is sent.
+    :return: Bash for the start of the step, which sets ``claim`` and ``directories``, from
+        the outermost of the file's own to the one it is in, and defines ``unrecorded`` and
+        ``check_time``.
     """
-    parent = STARTS_DIR.parent
+    own = f"{STARTS_DIR.parent.parent} {STARTS_DIR.parent} {STARTS_DIR}"
     return (
+        f"directories=({own})\n"
         f"claim={STARTS_DIR}/{nonce}\n"
         f"unrecorded() {{ report {StepReport.START_NOT_RECORDED}; exit 1; }}\n"
+        "check_time() {\n"
+        "  local now\n"
+        f'  if now=$(date +%s) && [ "$now" -lt {send_before} ] 2>/dev/null; then '
+        "return; fi\n"
+        f"  report {StepReport.START_TOO_LATE}\n"
+        "  exit 1\n"
+        "}\n"
         "sent_before() {\n"
         "  local sent_at=\n"
         '  read -r sent_at 2>/dev/null <"$claim" || true\n'
@@ -2865,43 +2879,53 @@ def _claim_start(nonce: str) -> str:
         f"  report {StepReport.PBM_EXIT}:1\n"
         "  exit 1\n"
         "}\n"
-        f"if ! install -d -m 0700 -o root -g root {parent.parent} {parent} {STARTS_DIR} "
-        '2>/dev/null || ! { exec 9>>"$claim"; } 2>/dev/null; then\n'
+        'for directory in "${directories[@]}"; do\n'
+        '  [ -d "$directory" ] || install -d -m 0700 -o root -g root "$directory" '
+        "2>/dev/null || true\n"
+        "done\n"
+        'if ! { exec 9>>"$claim"; } 2>/dev/null; then\n'
         '  if [ -e "$claim" ]; then sent_before; fi\n'
         "  unrecorded\n"
         "fi\n"
         'if ! flock -n 9 || [ -s "$claim" ]; then sent_before; fi\n'
+        "check_time\n"
     )
 
 
-#: Bash that records a start in the file :func:`_claim_start` locked, on the disk, and
-#: removes the files of starts so old that no dispatch comes back to them.
+#: Bash that records a start, unless it is too late, in the file :func:`_claim_start`
+#: locked, on the disk with the directories it is in, or leaves the file empty. It removes
+#: the files of starts so old that no dispatch comes back to them.
 _RECORD_START = (
-    'if ! date +%s >&9 || ! sync -- "$claim" "${claim%/*}" 2>/dev/null; then '
-    "unrecorded; fi\n"
+    "check_time\n"
+    'if ! date +%s >&9 || ! sync -- "$claim" "${directories[@]}" "${directories[0]%/*}" '
+    "2>/dev/null; then\n"
+    '  { : >"$claim"; } 2>/dev/null || true\n'
+    "  unrecorded\n"
+    "fi\n"
     'find "${claim%/*}" -mindepth 1 -maxdepth 1 -type f '
     f"-mtime +{_STARTS_KEPT_DAYS} -delete 2>/dev/null || true\n"
 )
 
 
 def build_restore_start_script(
-    *, nonce: str, name: str, settled_commands: Sequence[str]
+    *, nonce: str, name: str, settled_commands: Sequence[str], send_before: int
 ) -> str:
     """Render the ``pbm_restore_start`` step's body.
 
     Stops with nothing sent unless the member is the primary, its own agent is alive and
     no restore command without a record is left but the settled ones
-    (:data:`_RESTORE_READY_QUERY`). Then it runs ``pbm restore`` once and prints its
-    answer, with the member's clock before and after, as PBM names the restore and dates
-    its command by it. Re-running the same script sends nothing once a run got that far
-    (:func:`_claim_start`).
+    (:data:`_RESTORE_READY_QUERY`), all before ``send_before``. Then it runs
+    ``pbm restore`` once and prints its answer, with the member's clock before and after,
+    as PBM names the restore and dates its command by it. Re-running the same script sends
+    nothing once a run got that far (:func:`_claim_start`).
 
     :param nonce: The dispatch's nonce.
     :param name: The backup's name, validated as a time.
     :param settled_commands: The ids of the commands without a record to pass over.
+    :param send_before: The host's time from which on nothing is sent.
     :return: The body.
     """
-    first = f"{_name_backup(name)}{_claim_start(nonce)}"
+    first = f"{_name_backup(name)}{_claim_start(nonce, send_before)}"
     return (
         f"{_backup_head(nonce, first=first)}"
         f"{_require_mongosh()}"
@@ -3003,8 +3027,9 @@ def _agent_process() -> str:
         started, by the kernel, and nothing for one that is gone; and ``count_others``,
         which sets ``others`` to the number of other pbm-agent processes that root or the
         unit's user started, ended ones aside, or that anyone did when that user is not
-        known. They read with ``cat``, as a ``$(<file)`` that fails ends a script under
-        ``set -e`` even before ``||``, and a process can end at any time.
+        known, and ``foreign`` to the number of the rest. They read with ``cat``, as a
+        ``$(<file)`` that fails ends a script under ``set -e`` even before ``||``, and a
+        process can end at any time.
     """
     return (
         "read_agent() {\n"
@@ -3037,7 +3062,7 @@ def _agent_process() -> str:
         "}\n"
         "count_others() {\n"
         "  local process comm status owner uid\n"
-        "  others=0\n"
+        "  others=0 foreign=0\n"
         '  owner=$(id -u -- "${user:-0}" 2>/dev/null) || owner=\n'
         "  for process in /proc/[0-9]*; do\n"
         '    comm=$(cat -- "$process/comm" 2>/dev/null) || continue\n'
@@ -3046,8 +3071,8 @@ def _agent_process() -> str:
         '    status=$(cat -- "$process/status" 2>/dev/null) || continue\n'
         "    case $status in *State:*Z\\ \\(zombie*) continue ;; esac\n"
         "    read -r uid _ <<<\"${status#*$'\\n'Uid:}\"\n"
-        '    case $owner in \'\' | "$uid") ;; *) [ "$uid" = 0 ] || continue ;; esac\n'
-        "    others=$((others + 1))\n"
+        '    case $uid in 0 | "${owner:-$uid}") others=$((others + 1)) ;; '
+        "*) foreign=$((foreign + 1)) ;; esac\n"
         "  done\n"
         "}\n"
     )
@@ -3119,8 +3144,9 @@ def build_agent_restart_script(
         'if [ "$pid" -eq 0 ]; then running=false; fi\n'
         f"report {StepReport.RESULT_BEGIN}\n"
         'printf \'{"running":%s,"pid":%s,"started_at":%s,"other_processes":%s,'
-        '"read_at":%s,"previous_pid":%s,"previous_started_at":%s}\\n\' "$running" '
-        '"$(number "$pid")" "$(number "$started")" "$others" "$(date +%s)" '
+        '"foreign_processes":%s,"read_at":%s,"previous_pid":%s,'
+        '"previous_started_at":%s}\\n\' "$running" '
+        '"$(number "$pid")" "$(number "$started")" "$others" "$foreign" "$(date +%s)" '
         '"$(number "$previous")" "$(number "$previous_started")"\n'
         f"report {StepReport.RESULT_END}\n"
     )

@@ -91,6 +91,8 @@ BACKUP_PARAMS: Mapping[BackupStepKind, Mapping[str, str | int]] = {
 #: a waiting command.
 RESTORE_NAME = "2026-12-26T10:31:07.178024080Z"
 COMMAND_ID = "6b2f907744b342833bed0ab7"
+#: A time to send a restore before that no test reaches.
+SEND_BEFORE = 4102444800
 #: The user every ``users_upsert`` body names, with a password shorter than PMM's own.
 USER_NAME = "it's a.user"
 USER_PASSWORD = "Zq7~"
@@ -99,6 +101,7 @@ RESTORE_PARAMS: Mapping[BackupStepKind, Mapping[str, Any]] = {
     BackupStepKind.PBM_RESTORE_START: {
         "name": BACKUP_NAME,
         "settled_commands": [COMMAND_ID],
+        "send_before": SEND_BEFORE,
     },
     BackupStepKind.RESTORE_STATE: {"name": RESTORE_NAME},
     BackupStepKind.PBM_RESTORE_WITHDRAW: {"name": RESTORE_NAME},

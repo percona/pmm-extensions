@@ -1021,6 +1021,7 @@ class TestRestoreStartOutcome:
 #: What each restore step that answers with one line wrote on a real replica set.
 RESTORE_ANSWERS: dict[BackupStepKind, dict[str, Any]] = {
     BackupStepKind.RESTORE_STATE: {
+        "read_at": 1798280080,
         "member": "node-1:27017",
         "replica_set": "rs0",
         "cluster_time": 1798280087,
@@ -1078,6 +1079,7 @@ RESTORE_ANSWERS: dict[BackupStepKind, dict[str, Any]] = {
         "pid": 6676,
         "started_at": 1798280272,
         "other_processes": 0,
+        "foreign_processes": 1,
         "read_at": 1798280277,
         "previous_pid": 2379,
         "previous_started_at": 1798278871,
