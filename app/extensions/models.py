@@ -109,6 +109,14 @@ class SyncStatusEnum(StrEnum):
     SUCCESS = auto()
     FAILED = auto()
 
+    @classmethod
+    def active_statuses(cls) -> frozenset[SyncStatusEnum]:
+        """Return the statuses of a run or item that has not finished yet.
+
+        :return: The frozen set of in-progress statuses.
+        """
+        return frozenset({cls.PENDING, cls.RUNNING})
+
 
 class SyncInstanceBase(SQLModel):
     """Define the base structure for a synchronization instance.

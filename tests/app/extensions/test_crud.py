@@ -16,6 +16,7 @@
 """Define tests for the app.extensions.crud module."""
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
@@ -1376,6 +1377,284 @@ class TestSyncInstanceManagerStaleReclaim:
         )
 
         assert sorted(reclaimed) == sorted([blocked.id, idle.id])
+
+
+# ---------------------------------------------------------------------------
+# SyncInstanceManager lease reclaim
+# ---------------------------------------------------------------------------
+
+
+_LEASE = timedelta(minutes=2)
+
+
+async def _seed_leased_run(
+    session,
+    *,
+    renewed_ago: timedelta,
+    syncer: str = "test-syncer",
+    instance_status: SyncStatusEnum = SyncStatusEnum.RUNNING,
+    claimed_ago: timedelta = _NO_AGE,
+    item_status: SyncStatusEnum | None = SyncStatusEnum.RUNNING,
+    item_age: timedelta = _NO_AGE,
+) -> SyncInstance:
+    """Persist a run held by a lease last renewed ``renewed_ago``.
+
+    :param session: The database session to persist through.
+    :param renewed_ago: How long before now the run last renewed its lease.
+    :param syncer: The syncer the run belongs to.
+    :param instance_status: The run's synchronization status.
+    :param claimed_ago: How long before now the run was claimed.
+    :param item_status: The status of the run's one item, or ``None`` for no item.
+    :param item_age: How far into the past the item's timestamps are set.
+    :return: The persisted run.
+    """
+    instance = await SyncInstanceManager.save(
+        session,
+        SyncInstance(
+            syncer=syncer,
+            status=instance_status,
+            created_at=utc_now() - claimed_ago,
+            updated_at=utc_now() - renewed_ago,
+        ),
+    )
+    if item_status is not None:
+        await _seed_item(session, instance, status=item_status, age=item_age)
+    return instance
+
+
+class TestSyncInstanceManagerLeaseReclaim:
+    """Test the reclaim of runs whose lease lapsed, and the renewal that prevents it."""
+
+    @pytest.mark.asyncio
+    async def test_reclaim_fails_a_run_whose_lease_lapsed(
+        self, session, caplog
+    ) -> None:
+        """Fail a run and its items once its lease lapsed, however recent its items."""
+        dead = await _seed_leased_run(session, renewed_ago=timedelta(minutes=5))
+
+        with caplog.at_level(logging.WARNING, logger="app.extensions.crud"):
+            reclaimed = await SyncInstanceManager.reclaim_lapsed_runs(
+                session, "test-syncer", _LEASE
+            )
+
+        assert reclaimed == [dead.id]
+        fenced = await SyncInstanceManager.first(session, id=dead.id)
+        assert fenced.status == SyncStatusEnum.FAILED
+        assert fenced.snapshot_complete is None
+        items = await SyncItemManager.list(session, sync_instance_id=dead.id)
+        assert [item.status for item in items] == [SyncStatusEnum.FAILED]
+        assert "whose lease lapsed" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_reclaim_spares_a_run_whose_lease_is_current(self, session) -> None:
+        """Leave a renewed run alone, however long its items have been idle."""
+        live = await _seed_leased_run(
+            session, renewed_ago=timedelta(seconds=30), item_age=timedelta(hours=3)
+        )
+
+        reclaimed = await SyncInstanceManager.reclaim_lapsed_runs(
+            session, "test-syncer", _LEASE
+        )
+
+        assert reclaimed == []
+        untouched = await SyncInstanceManager.first(session, id=live.id)
+        assert untouched.status == SyncStatusEnum.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_reclaim_never_lapses_a_run_without_a_lease(self, session) -> None:
+        """Leave a run that never held a lease to the age-based reclaim."""
+        unleased = await _seed_run(session, age=timedelta(hours=3))
+
+        reclaimed = await SyncInstanceManager.reclaim_lapsed_runs(
+            session, "test-syncer", _LEASE
+        )
+
+        assert reclaimed == []
+        untouched = await SyncInstanceManager.first(session, id=unleased.id)
+        assert untouched.status == SyncStatusEnum.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_reclaim_ignores_other_syncers(self, session) -> None:
+        """Leave a lapsed run belonging to another syncer untouched."""
+        other = await _seed_leased_run(
+            session, renewed_ago=timedelta(minutes=5), syncer="other-syncer"
+        )
+
+        reclaimed = await SyncInstanceManager.reclaim_lapsed_runs(
+            session, "test-syncer", _LEASE
+        )
+
+        assert reclaimed == []
+        untouched = await SyncInstanceManager.first(session, id=other.id)
+        assert untouched.status == SyncStatusEnum.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_reclaim_spares_a_run_renewed_before_the_fence(self, session) -> None:
+        """Keep a run whose lease was renewed after it was picked as lapsed."""
+        late = await _seed_leased_run(session, renewed_ago=timedelta(minutes=5))
+
+        async def _renew() -> None:
+            assert await SyncInstanceManager.renew_lease(session, late.id)
+
+        with _committing_before_the_fence(session, _renew):
+            reclaimed = await SyncInstanceManager.reclaim_lapsed_runs(
+                session, "test-syncer", _LEASE
+            )
+
+        assert reclaimed == []
+        untouched = await SyncInstanceManager.first(session, id=late.id)
+        assert untouched.status == SyncStatusEnum.RUNNING
+        items = await SyncItemManager.list(session, sync_instance_id=late.id)
+        assert [item.status for item in items] == [SyncStatusEnum.RUNNING]
+
+    @pytest.mark.asyncio
+    async def test_reclaim_resumes_an_interrupted_release(self, session) -> None:
+        """Release the items of a lapsed run an interrupted reclaim already fenced."""
+        fenced = await _seed_leased_run(
+            session,
+            renewed_ago=timedelta(minutes=5),
+            instance_status=SyncStatusEnum.FAILED,
+        )
+
+        reclaimed = await SyncInstanceManager.reclaim_lapsed_runs(
+            session, "test-syncer", _LEASE
+        )
+
+        assert reclaimed == []
+        items = await SyncItemManager.list(session, sync_instance_id=fenced.id)
+        assert [item.status for item in items] == [SyncStatusEnum.FAILED]
+
+    @pytest.mark.asyncio
+    async def test_create_with_a_lease_replaces_a_lapsed_run(self, session) -> None:
+        """Start a run in place of one whose process died with its items open."""
+        dead = await _seed_leased_run(session, renewed_ago=timedelta(minutes=5))
+
+        created = await SyncInstanceManager.create(
+            session,
+            SyncInstanceWrite(syncer="test-syncer"),
+            stale_after=timedelta(hours=1),
+            lease=_LEASE,
+        )
+
+        assert created.id != dead.id
+        fenced = await SyncInstanceManager.first(session, id=dead.id)
+        assert fenced.status == SyncStatusEnum.FAILED
+
+    @pytest.mark.asyncio
+    async def test_create_refuses_a_run_that_keeps_renewing(self, session) -> None:
+        """Refuse a second run while the first renews, though it holds no item."""
+        await _seed_leased_run(
+            session,
+            renewed_ago=timedelta(seconds=30),
+            claimed_ago=timedelta(hours=3),
+            item_status=None,
+        )
+
+        with pytest.raises(SyncInstanceAlreadyInProgressError):
+            await SyncInstanceManager.create(
+                session,
+                SyncInstanceWrite(syncer="test-syncer"),
+                stale_after=timedelta(hours=1),
+                lease=_LEASE,
+            )
+
+    @pytest.mark.asyncio
+    async def test_create_replaces_an_itemless_run_that_stopped_renewing(
+        self, session
+    ) -> None:
+        """Start in place of a run that holds no item once its lease lapsed."""
+        dead = await _seed_leased_run(
+            session,
+            renewed_ago=timedelta(minutes=5),
+            claimed_ago=timedelta(hours=3),
+            item_status=None,
+        )
+
+        created = await SyncInstanceManager.create(
+            session,
+            SyncInstanceWrite(syncer="test-syncer"),
+            stale_after=timedelta(hours=1),
+            lease=_LEASE,
+        )
+
+        assert created.id != dead.id
+        fenced = await SyncInstanceManager.first(session, id=dead.id)
+        assert fenced.status == SyncStatusEnum.FAILED
+
+    @pytest.mark.asyncio
+    async def test_create_with_a_lease_holds_the_new_run_by_one(self, session) -> None:
+        """Stamp the new run at its claim, so it lapses if it never renews."""
+        created = await SyncInstanceManager.create(
+            session,
+            SyncInstanceWrite(syncer="test-syncer", status=SyncStatusEnum.RUNNING),
+            lease=_LEASE,
+        )
+
+        never_renewed = await SyncInstanceManager.reclaim_lapsed_runs(
+            session, "test-syncer", timedelta(seconds=-1)
+        )
+
+        assert never_renewed == [created.id]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status", sorted(SyncStatusEnum.active_statuses()), ids=str
+    )
+    async def test_renew_lease_keeps_an_in_progress_run(self, session, status) -> None:
+        """Renew a run still in progress, so it no longer counts as lapsed."""
+        run = await _seed_leased_run(
+            session, renewed_ago=timedelta(minutes=5), instance_status=status
+        )
+
+        renewed = await SyncInstanceManager.renew_lease(session, run.id)
+
+        assert renewed
+        lapsed = await SyncInstanceManager.reclaim_lapsed_runs(
+            session, "test-syncer", _LEASE
+        )
+        assert lapsed == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status", [SyncStatusEnum.SUCCESS, SyncStatusEnum.FAILED], ids=str
+    )
+    async def test_renew_lease_refuses_a_finished_run(self, session, status) -> None:
+        """Report a finished or reclaimed run as no longer the caller's."""
+        run = await _seed_leased_run(
+            session, renewed_ago=timedelta(minutes=5), instance_status=status
+        )
+
+        assert not await SyncInstanceManager.renew_lease(session, run.id)
+
+
+class TestSyncInstanceManagerLeaseReclaimOnRealPostgres:
+    """Run the lease reclaim's ``UPDATE ... RETURNING`` fence on real PostgreSQL."""
+
+    @pytest.mark.postgres
+    @pytest.mark.asyncio
+    async def test_reclaim_fails_only_the_lapsed_run(self, postgres_session) -> None:
+        """Fail the lapsed run and keep the renewed one, on real PostgreSQL."""
+        syncer = f"lease-syncer-{uuid4().hex}"
+        dead = await _seed_leased_run(
+            postgres_session, renewed_ago=timedelta(minutes=5), syncer=syncer
+        )
+        live = await _seed_leased_run(
+            postgres_session, renewed_ago=timedelta(seconds=30), syncer=syncer
+        )
+
+        reclaimed = await SyncInstanceManager.reclaim_lapsed_runs(
+            postgres_session, syncer, _LEASE
+        )
+
+        assert reclaimed == [dead.id]
+        statuses = {
+            run.id: run.status
+            for run in await SyncInstanceManager.list(postgres_session, syncer=syncer)
+        }
+        assert statuses == {
+            dead.id: SyncStatusEnum.FAILED,
+            live.id: SyncStatusEnum.RUNNING,
+        }
 
 
 # ---------------------------------------------------------------------------

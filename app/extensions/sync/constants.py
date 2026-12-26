@@ -20,6 +20,7 @@ a collaborator can address an inventory entity generically without reaching back
 into the syncer framework that also needs the same map.
 """
 
+from datetime import timedelta
 from typing import Final
 
 from app.extensions.models import SyncInventoryEntityTypeEnum
@@ -28,6 +29,14 @@ from app.extensions.models import SyncInventoryEntityTypeEnum
 #: PostgreSQL keeps separate from single-``bigint`` locks, so this cannot collide
 #: with ``SETTINGOVERRIDE_MIGRATION_LOCK_KEY``.
 SYNC_RUN_LOCK_NAMESPACE: Final = 0x5E795243
+
+#: How long a syncer's run may go without renewing its lease before the next run of
+#: that syncer reclaims it as dead.
+SYNC_RUN_LEASE: Final = timedelta(minutes=2)
+
+#: How often a running syncer renews its lease: a run is reclaimed only after
+#: several renewals in a row were missed.
+SYNC_RUN_RENEW_INTERVAL: Final = SYNC_RUN_LEASE / 4
 
 #: Inventory API path segment per entity type, for the routes that address one
 #: entity generically rather than through a per-level method.

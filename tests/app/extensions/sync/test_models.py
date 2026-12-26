@@ -15,6 +15,8 @@
 
 """Define tests for the app.extensions.sync.model module."""
 
+import asyncio
+import logging
 import uuid
 from datetime import datetime, timedelta
 from typing import ClassVar, TypeVar
@@ -50,6 +52,7 @@ from app.extensions.models import (
     SyncItemWrite,
     SyncStatusEnum,
 )
+from app.extensions.sync.constants import SYNC_RUN_LEASE
 from app.extensions.sync.exceptions import (
     SyncFailError,
     SyncInstanceAlreadyInProgressError,
@@ -1338,15 +1341,13 @@ async def test_aenter_passes_stale_run_after(
     )
 
 
-@pytest.mark.asyncio
-async def test_aenter_persists_a_running_instance(
-    session: AsyncSession, mock_remote_api, lifecycle_syncer_cls, mocker
-):
-    """Persist a live run as ``RUNNING`` so the fencing read can ever pass.
+@pytest.fixture
+def run_session(session: AsyncSession, mocker) -> AsyncSession:
+    """Hand every session a syncer opens the test session, left open on exit.
 
-    The fence is what authorises every retirement, so a run persisted as anything
-    else would silently stop the syncer retiring anything at all, with no failed
-    item and no error to notice.
+    :param session: The in-memory database session the runs share.
+    :param mocker: The pytest-mock fixture.
+    :return: ``session``.
     """
     holder = MagicMock()
     holder.__aenter__ = AsyncMock(return_value=session)
@@ -1355,6 +1356,20 @@ async def test_aenter_persists_a_running_instance(
         "app.extensions.sync.models.get_async_session_maker",
         return_value=MagicMock(return_value=holder),
     )
+    return session
+
+
+@pytest.mark.asyncio
+async def test_aenter_persists_a_running_instance(
+    run_session: AsyncSession, mock_remote_api, lifecycle_syncer_cls
+):
+    """Persist a live run as ``RUNNING`` so the fencing read can ever pass.
+
+    The fence is what authorises every retirement, so a run persisted as anything
+    else would silently stop the syncer retiring anything at all, with no failed
+    item and no error to notice.
+    """
+    session = run_session
     syncer = lifecycle_syncer_cls(inventory_api=mock_remote_api)
 
     async with syncer:
@@ -1438,6 +1453,234 @@ async def test_aenter_closes_the_session_when_the_run_is_refused(
             pytest.fail("a refused run must not enter the body")
 
     lifecycle_mocks["session"].close.assert_awaited_once()
+
+
+async def _open_items_like_an_interrupted_facts_run(
+    syncer: BaseSyncer,
+) -> list[uuid.UUID]:
+    """Open the items a system-facts run holds while it probes a node's services.
+
+    :param syncer: The entered run.
+    :return: The IDs of the inventory, node and service items, in that order.
+    """
+    session = syncer._session
+    inventory = await syncer.get_sync_item(SyncInventoryEntityTypeEnum.INVENTORY, None)
+    inventory = await SyncItemManager.start_sync(session, inventory)
+    node = await syncer.get_sync_item(
+        SyncInventoryEntityTypeEnum.NODE, MOCK_CREATED_NODE_ID
+    )
+    node = await SyncItemManager.start_sync(session, node)
+    service = await syncer.get_sync_item(SyncInventoryEntityTypeEnum.SERVICE, 1)
+    return [inventory.id, node.id, service.id]
+
+
+async def _kill(started: set[asyncio.Task[object]]) -> None:
+    """Stop what a run started, as its process dying would, never reaching ``__aexit__``.
+
+    :param started: The tasks the run started.
+    """
+    for task in started:
+        task.cancel()
+    await asyncio.gather(*started, return_exceptions=True)
+
+
+async def _move_clock_past(
+    session: AsyncSession, instance_id: uuid.UUID, by: timedelta
+) -> None:
+    """Age a run's rows ``by``, as the database reads ``by`` after the run's last write.
+
+    Both timestamps are set explicitly, so the column's ``onupdate`` leaves them alone.
+
+    :param session: The database session.
+    :param instance_id: The run to age.
+    :param by: How far into the past to move every timestamp the run wrote.
+    """
+    instance = await SyncInstanceManager.first(session, id=instance_id)
+    await SyncInstanceManager.update_where(
+        session,
+        {
+            "created_at": instance.created_at - by,
+            "updated_at": None
+            if instance.updated_at is None
+            else instance.updated_at - by,
+        },
+        id=instance_id,
+    )
+    for item in await SyncItemManager.list(session, sync_instance_id=instance_id):
+        await SyncItemManager.update_where(
+            session,
+            {
+                "created_at": item.created_at - by,
+                "updated_at": None if item.updated_at is None else item.updated_at - by,
+            },
+            id=item.id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_process_died_does_not_block_the_next_one(
+    run_session: AsyncSession, mock_remote_api, lifecycle_syncer_cls
+):
+    """Start the next run once a run killed mid-sync has missed its heartbeat.
+
+    A restart kills a run between item writes, so ``__aexit__`` never fails its
+    items. Five minutes later the next scheduled run must start and fail the dead
+    one, rather than be refused until ``stale_run_after`` (an hour by default).
+    """
+    already_running = asyncio.all_tasks()
+    dead = lifecycle_syncer_cls(inventory_api=mock_remote_api)
+    await dead.__aenter__()
+    item_ids = await _open_items_like_an_interrupted_facts_run(dead)
+    await _kill(asyncio.all_tasks() - already_running)
+    await _move_clock_past(run_session, dead.sync_instance.id, timedelta(minutes=5))
+
+    async with lifecycle_syncer_cls(inventory_api=mock_remote_api) as fresh:
+        assert fresh.sync_instance.id != dead.sync_instance.id
+
+    reclaimed = await SyncInstanceManager.first(run_session, id=dead.sync_instance.id)
+    assert reclaimed.status == SyncStatusEnum.FAILED
+    items = await SyncItemManager.list(
+        run_session, sync_instance_id=dead.sync_instance.id
+    )
+    assert sorted(item.id for item in items) == sorted(item_ids)
+    assert {item.status for item in items} == {SyncStatusEnum.FAILED}
+
+
+RENEWALS = 3
+
+
+@pytest.fixture
+def renewals(mocker, lifecycle_mocks) -> AsyncMock:
+    """Renew every 5 ms against a stubbed ``renew_lease`` that finds the run alive.
+
+    :param mocker: The pytest-mock fixture.
+    :param lifecycle_mocks: The mocked run lifecycle the renewals run inside.
+    :return: The stubbed ``SyncInstanceManager.renew_lease``.
+    """
+    mocker.patch(
+        "app.extensions.sync.models.SYNC_RUN_RENEW_INTERVAL",
+        timedelta(milliseconds=5),
+    )
+    return mocker.patch.object(
+        SyncInstanceManager, "renew_lease", new_callable=AsyncMock, return_value=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_aenter_holds_the_run_by_a_lease(
+    mock_remote_api, lifecycle_syncer_cls, lifecycle_mocks, renewals
+):
+    """Claim the run with the lease its renewals keep alive."""
+    async with lifecycle_syncer_cls(inventory_api=mock_remote_api):
+        pass
+
+    assert lifecycle_mocks["create"].await_args.kwargs["lease"] == SYNC_RUN_LEASE
+
+
+@pytest.mark.asyncio
+async def test_a_run_renews_its_lease_until_it_exits(
+    mock_remote_api, lifecycle_syncer_cls, renewals
+):
+    """Renew the lease again and again while the run lives, and never after it."""
+    repeated = asyncio.Event()
+
+    def renew(*_args: object) -> bool:
+        if renewals.await_count >= RENEWALS:
+            repeated.set()
+        return True
+
+    renewals.side_effect = renew
+    syncer = lifecycle_syncer_cls(inventory_api=mock_remote_api)
+
+    async with syncer:
+        await asyncio.wait_for(repeated.wait(), timeout=5)
+    made = renewals.await_count
+    await asyncio.sleep(0.05)
+
+    assert renewals.await_count == made
+    assert {call.args[1] for call in renewals.await_args_list} == {
+        syncer.sync_instance.id
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_keeps_a_live_run_from_lapsing(
+    run_session: AsyncSession, mock_remote_api, lifecycle_syncer_cls, mocker
+):
+    """Write a renewal through to the run's row, so the next run spares it."""
+    claimed = utc_now()
+    clock = mocker.patch("app.extensions.crud.utc_now", return_value=claimed)
+    mocker.patch(
+        "app.extensions.sync.models.SYNC_RUN_RENEW_INTERVAL",
+        timedelta(milliseconds=5),
+    )
+    landed = asyncio.Event()
+    renew = SyncInstanceManager.renew_lease
+
+    async def renew_once(session: AsyncSession, instance_id: uuid.UUID) -> bool:
+        if landed.is_set():
+            # Later renewals would share the test's session with its own reads.
+            await asyncio.Future()
+        renewed = await renew(session, instance_id)
+        landed.set()
+        return renewed
+
+    mocker.patch.object(SyncInstanceManager, "renew_lease", new=renew_once)
+    syncer = lifecycle_syncer_cls(inventory_api=mock_remote_api)
+
+    async with syncer:
+        clock.return_value = claimed + SYNC_RUN_LEASE * 2
+        await asyncio.wait_for(landed.wait(), timeout=5)
+        clock.return_value = claimed + SYNC_RUN_LEASE * 3
+        lapsed = await SyncInstanceManager.reclaim_lapsed_runs(
+            run_session, syncer.get_name(), SYNC_RUN_LEASE
+        )
+
+    assert lapsed == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_renewal_is_logged_and_retried(
+    mock_remote_api, lifecycle_syncer_cls, renewals, caplog
+):
+    """Keep renewing after a renewal fails, so one database error costs no lease."""
+    retried = asyncio.Event()
+
+    def renew(*_args: object) -> bool:
+        if renewals.await_count == 1:
+            raise OSError("database unreachable")
+        retried.set()
+        return True
+
+    renewals.side_effect = renew
+
+    with caplog.at_level(logging.WARNING, logger="app.extensions.sync.models"):
+        async with lifecycle_syncer_cls(inventory_api=mock_remote_api):
+            await asyncio.wait_for(retried.wait(), timeout=5)
+
+    assert "Could not renew the lease" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_renewals_stop_once_the_run_was_reclaimed(
+    mock_remote_api, lifecycle_syncer_cls, renewals, caplog
+):
+    """Stop renewing a run another run already reclaimed, and say so."""
+    refused = asyncio.Event()
+
+    def renew(*_args: object) -> bool:
+        refused.set()
+        return False
+
+    renewals.side_effect = renew
+
+    with caplog.at_level(logging.WARNING, logger="app.extensions.sync.models"):
+        async with lifecycle_syncer_cls(inventory_api=mock_remote_api):
+            await asyncio.wait_for(refused.wait(), timeout=5)
+            await asyncio.sleep(0.05)
+
+    renewals.assert_awaited_once()
+    assert "Stopped renewing the lease" in caplog.text
 
 
 @pytest.mark.parametrize("stale_run_after", [timedelta(0), timedelta(seconds=-1)])
