@@ -363,7 +363,10 @@ def _restore_script(body: _RestoreStepWrite, nonce: str) -> str:
             )
         case UsersUpsertStepWrite():
             return build_users_upsert_script(
-                nonce=nonce, username=body.params.username, roles=body.params.roles
+                nonce=nonce,
+                username=body.params.username,
+                roles=body.params.roles,
+                roles_mode=body.params.roles_mode,
             )
         case _:
             assert_never(body)

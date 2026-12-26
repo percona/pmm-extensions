@@ -518,6 +518,7 @@ class TestPlanStep:
             (BackupStepKind.WRITE_BLOCK, "action", "off"),
             (BackupStepKind.USERS_UPSERT, "username", "another"),
             (BackupStepKind.USERS_UPSERT, "roles", [{"role": "read", "db": "shop"}]),
+            (BackupStepKind.USERS_UPSERT, "roles_mode", "replace"),
         ],
     )
     def test_a_restore_repeat_matches_on_every_field(

@@ -71,6 +71,7 @@ from app.extensions.apps.om_backup.models import (
     PbmStatusResult,
     RestoreStateResult,
     RoleGrant,
+    RolesMode,
     WriteBlockAction,
 )
 from app.extensions.apps.om_backup.outcome import (
@@ -808,6 +809,7 @@ RESTORE_BODIES: Mapping[BackupStepKind, str] = {
         nonce=_NONCE,
         username=USER_NAME,
         roles=[RoleGrant(role="readWrite", db="shop")],
+        roles_mode=RolesMode.ADD,
     ),
 }
 #: The bodies that differ by what they were asked for.
@@ -5237,6 +5239,10 @@ const answers = {
     done(command);
   },
   updateUser: (command) => done(command),
+  grantRolesToUser: (command) => {
+    if (world.grant_error) throw failed(world.grant_error);
+    done(command);
+  },
 };
 const answer = (command) => answers[Object.keys(command)[0]](command);
 globalThis.Mongo = class {
@@ -7504,34 +7510,57 @@ class TestRestoreQueries:
 
         assert line == "write_block_failed\n"
 
-    @pytest.mark.parametrize(
-        ("accounts", "command"), [([], "createUser"), ([USER_NAME], "updateUser")]
-    )
+    @pytest.mark.parametrize("mode", list(RolesMode))
+    @pytest.mark.parametrize("accounts", [[], [USER_NAME]], ids=["missing", "there"])
     def test_a_user_is_written_and_then_logs_in(
-        self, tmp_path: Path, accounts: list[str], command: str
+        self, tmp_path: Path, accounts: list[str], mode: RolesMode
     ) -> None:
-        """Set the password and all roles, then log in over a string without a login."""
+        """Set the password and the roles, then log in over a string without a login."""
         query, variables = _RESTORE_QUERIES["user"]
         roles = [{"role": "readWrite", "db": "shop"}]
+        password = {"pwd": USER_PASSWORD}
+        expected = {
+            (False, "replace"): [{"createUser": USER_NAME, "roles": roles} | password],
+            (False, "add"): [{"createUser": USER_NAME, "roles": roles} | password],
+            (True, "replace"): [{"updateUser": USER_NAME, "roles": roles} | password],
+            (True, "add"): [
+                {"updateUser": USER_NAME} | password,
+                {"grantRolesToUser": USER_NAME, "roles": roles},
+            ],
+        }[bool(accounts), mode.value]
         world = _pbm_world() | {"accounts": accounts, "logs_uris": True}
 
         line = run_query(
             tmp_path,
             query,
             world,
-            **variables | {"OM_QUERY_ROLES": json.dumps(roles), "OM_QUERY_URI": _URI},
+            **variables
+            | {
+                "OM_QUERY_ROLES": json.dumps(roles),
+                "OM_QUERY_ACTION": mode.value,
+                "OM_QUERY_URI": _URI,
+            },
         )
 
         assert json.loads(line) == {"username": USER_NAME, "created": not accounts}
-        _, written, own_uri, login = self._done(tmp_path)
-        assert written == {
-            command: USER_NAME,
-            "pwd": USER_PASSWORD,
-            "roles": roles,
-            "writeConcern": {"w": "majority", "wtimeout": 30_000},
-        }
+        _, *written, own_uri, login = self._done(tmp_path)
+        majority = {"writeConcern": {"w": "majority", "wtimeout": 30_000}}
+        assert written == [command | majority for command in expected]
         assert own_uri.startswith(f"mongodb://localhost:{_PORT}/?directConnection=true")
         assert login == {"user": USER_NAME, "password": USER_PASSWORD}
+
+    def test_a_user_that_cannot_be_given_a_role_is_not_restored(
+        self, tmp_path: Path
+    ) -> None:
+        """Fail when the roles could not be added, though the password was set."""
+        query, variables = _RESTORE_QUERIES["user"]
+        world = _pbm_world() | {"accounts": [USER_NAME], "grant_error": 31}
+
+        line = run_query(
+            tmp_path, query, world, **variables | {"OM_QUERY_ACTION": "add"}
+        )
+
+        assert line == "users_not_restored\n"
 
     @pytest.mark.parametrize("change", [{"user_error": 31}, {"auth_fails": True}])
     def test_a_user_that_cannot_log_in_is_not_restored(

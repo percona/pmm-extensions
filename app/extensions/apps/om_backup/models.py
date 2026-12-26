@@ -156,6 +156,7 @@ __all__ = [
     "RestoreStateResult",
     "RestoreStateStepWrite",
     "RoleGrant",
+    "RolesMode",
     "UsersUpsertParams",
     "UsersUpsertResult",
     "UsersUpsertStepWrite",
@@ -745,15 +746,29 @@ class RoleGrant(BaseModel):
     db: _SafeName
 
 
+class RolesMode(StrEnum):
+    """Name what a ``users_upsert`` step does with the roles of an existing user.
+
+    :cvar REPLACE: Give it the given roles in place of its own.
+    :cvar ADD: Give it the given roles it lacks, and take none away.
+    """
+
+    REPLACE = "replace"
+    ADD = "add"
+
+
 class UsersUpsertParams(PbmStepParams):
     """Carry what a ``users_upsert`` step needs beyond the member's OS.
 
     :param username: The user to create or change, in ``admin``; not PBM's own.
-    :param roles: All the roles the user is to have.
+    :param roles: The roles the user is to have, all of them with ``replace``.
+    :param roles_mode: What becomes of the other roles of an existing user: ``replace``
+        takes them away and ``add`` keeps them.
     """
 
     username: Annotated[_SafeName, AfterValidator(_changeable_user)]
     roles: Annotated[list[RoleGrant], Field(min_length=1, max_length=50)]
+    roles_mode: RolesMode = RolesMode.REPLACE
 
 
 class HostStepBase(BaseModel):
@@ -2104,7 +2119,7 @@ class WriteBlockResult(BaseModel):
 
 
 class UsersUpsertResult(BaseModel):
-    """Report a user that has the roles and the password asked for.
+    """Report a user that has the password and at least the roles asked for.
 
     :param kind: ``users_upsert``.
     :param username: The user, in ``admin``.

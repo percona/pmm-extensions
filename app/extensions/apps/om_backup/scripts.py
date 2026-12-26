@@ -105,6 +105,7 @@ from app.extensions.apps.om_backup.models import (
     PbmAgentDocument,
     PbmCheckDocument,
     RoleGrant,
+    RolesMode,
     WriteBlockAction,
 )
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR
@@ -1035,8 +1036,8 @@ class StepReport(StrEnum):
 
 
 #: The variables a restore step's ``mongosh`` reads what it was asked for from: a
-#: restore's name, the ids of the settled commands, what to do with the write block, and
-#: the user to change with its roles and password.
+#: restore's name, the ids of the settled commands, what to do with the write block or the
+#: user's other roles, and the user to change with its roles and password.
 _QUERY_NAME_VAR = "OM_QUERY_NAME"
 _QUERY_SETTLED_VAR = "OM_QUERY_SETTLED"
 _QUERY_ACTION_VAR = "OM_QUERY_ACTION"
@@ -1310,14 +1311,16 @@ _WRITE_BLOCK_QUERY = (
     f"{_ANSWER_TAIL}"
 )
 #: The query the user step runs, on the member itself, as the command carries the password.
-#: It ends with a login of that user over a connection of its own.
+#: It ends with a login of that user over a connection of its own. Added roles are granted
+#: on their own, as the server then keeps the ones a change of the user would replace.
 _USER_QUERY = (
     f"{_CONNECT_QUERY}"
     f"{_QUERY_TOOLS}"
     f"const user = process.env.{_QUERY_NAME_VAR};\n"
     f"const password = process.env.{_QUERY_PASSWORD_VAR};\n"
-    f"const change = {{pwd: password, roles: JSON.parse(process.env.{_QUERY_ROLES_VAR}),\n"
-    f'  writeConcern: {{w: "majority", wtimeout: {_MAJORITY_WAIT_MS}}}}};\n'
+    f"const roles = JSON.parse(process.env.{_QUERY_ROLES_VAR});\n"
+    f'const adds = process.env.{_QUERY_ACTION_VAR} === "{RolesMode.ADD}";\n'
+    f'const majority = {{writeConcern: {{w: "majority", wtimeout: {_MAJORITY_WAIT_MS}}}}};\n'
     "const answer = () => {\n"
     '  const conn = connect("directConnection=true");\n'
     f'  if (!helloOf(conn).isWritablePrimary) return "{StepReport.NOT_PRIMARY}";\n'
@@ -1326,8 +1329,14 @@ _USER_QUERY = (
     "  try {\n"
     '    const found = admin.runCommand({usersInfo: {user: user, db: "admin"}}).users;\n'
     "    created = found.length === 0;\n"
-    "    admin.runCommand(created ? {createUser: user, ...change}\n"
-    "      : {updateUser: user, ...change});\n"
+    "    if (created) {\n"
+    "      admin.runCommand({createUser: user, pwd: password, roles: roles, ...majority});\n"
+    "    } else if (adds) {\n"
+    "      admin.runCommand({updateUser: user, pwd: password, ...majority});\n"
+    "      admin.runCommand({grantRolesToUser: user, roles: roles, ...majority});\n"
+    "    } else {\n"
+    "      admin.runCommand({updateUser: user, pwd: password, roles: roles, ...majority});\n"
+    "    }\n"
     '    const own = new Mongo(uri.replace(/^(mongodb:[/][/])[^@]*@([^?]*).*$/, "$1$2")\n'
     f'      + "?directConnection=true&appName={_INVENTORY_APP_NAME}");\n'
     '    own.getDB("admin").auth(user, password);\n'
@@ -2893,7 +2902,7 @@ def build_write_block_script(
 
 
 def build_users_upsert_script(
-    *, nonce: str, username: str, roles: Sequence[RoleGrant]
+    *, nonce: str, username: str, roles: Sequence[RoleGrant], roles_mode: RolesMode
 ) -> str:
     """Render the ``users_upsert`` step's body.
 
@@ -2902,13 +2911,15 @@ def build_users_upsert_script(
 
     :param nonce: The dispatch's nonce.
     :param username: The user to create or change.
-    :param roles: All the roles it is to have.
+    :param roles: The roles it is to have.
+    :param roles_mode: What becomes of the other roles of an existing user.
     :return: The body, reading the user's password from :data:`CREDENTIAL_VAR`.
     """
     granted = json.dumps([role.model_dump() for role in roles])
     env = (
         f"{_QUERY_NAME_VAR}={shlex.quote(username)} "
         f"{_QUERY_ROLES_VAR}={shlex.quote(granted)} "
+        f"{_QUERY_ACTION_VAR}={roles_mode} "
         f"{_QUERY_PASSWORD_VAR}=${CREDENTIAL_VAR} "
     )
     return (
@@ -3014,8 +3025,7 @@ def build_agent_restart_script(
         f"systemctl start --no-block {AGENT_UNIT} >/dev/null 2>&1 || true\n"
         "replaced() {\n"
         '  read_agent && [ "$state" = active:running ] && [ "$pid" -ne 0 ] '
-        '&& [ -n "$started" ] && [ "$order" -gt "$previous_order" ] '
-        '&& [ "$pid:$(ticks "$pid")" != "$previous:$previous_ticks" ]\n'
+        '&& [ -n "$started" ] && [ "$order" -gt "$previous_order" ]\n'
         "}\n"
         f"for ((i = 0; i < {_AGENT_START_WAIT_S}; i++)); do\n"
         "  if replaced; then break; fi\n"

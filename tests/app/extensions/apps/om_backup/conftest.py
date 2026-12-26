@@ -110,6 +110,7 @@ RESTORE_PARAMS: Mapping[BackupStepKind, Mapping[str, Any]] = {
     BackupStepKind.USERS_UPSERT: {
         "username": USER_NAME,
         "roles": [{"role": "readWrite", "db": "shop"}],
+        "roles_mode": "add",
     },
 }
 #: The line the agents step's query wrote on a three-member replica set with no PBM

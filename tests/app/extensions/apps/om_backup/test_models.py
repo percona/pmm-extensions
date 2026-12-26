@@ -41,6 +41,7 @@ from app.extensions.apps.om_backup.models import (
     PbmStatusStepWrite,
     PbmUninstallStepWrite,
     RestoreStateStepWrite,
+    RolesMode,
     STEPS_BY_KIND,
     UsersUpsertStepWrite,
     WriteBlockStepWrite,
@@ -832,6 +833,17 @@ class TestRestoreStepWrite:
         assert error["loc"][-1] == "secret"
         assert error["msg"] == "Value error, MongoDB would not take the password"
 
+    def test_a_user_step_replaces_the_roles_unless_told_otherwise(self) -> None:
+        """Take a request that does not say what becomes of the other roles."""
+        params = {"os": "rocky", **RESTORE_PARAMS[BackupStepKind.USERS_UPSERT]}
+        del params["roles_mode"]
+
+        body = _ADAPTER.validate_python(
+            restore_body(BackupStepKind.USERS_UPSERT, params=params)
+        )
+
+        assert body.params.roles_mode is RolesMode.REPLACE
+
     @pytest.mark.parametrize(
         ("step_kind", "field", "value"),
         [
@@ -849,6 +861,7 @@ class TestRestoreStepWrite:
             (BackupStepKind.USERS_UPSERT, "username", "a\nb"),
             (BackupStepKind.USERS_UPSERT, "roles", []),
             (BackupStepKind.USERS_UPSERT, "roles", [{"role": "root"}]),
+            (BackupStepKind.USERS_UPSERT, "roles_mode", "remove"),
         ],
     )
     def test_a_field_not_in_its_form_is_refused(
