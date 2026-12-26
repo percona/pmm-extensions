@@ -5481,6 +5481,107 @@ class TestManifestQuery:
         }
 
     @pytest.mark.parametrize(
+        ("entries", "namespaces", "databases"),
+        [
+            ([_oplog(150, "shop", create="x")], {"shop.x": "present"}, {}),
+            ([_oplog(150, "shop", drop="x")], {"shop.x": "gone"}, {}),
+            (
+                [_oplog(150, "shop", create="x"), _oplog(160, "shop", drop="x")],
+                {"shop.x": "gone"},
+                {},
+            ),
+            (
+                [_oplog(150, "shop", drop="x"), _oplog(160, "shop", create="x")],
+                {"shop.x": "present"},
+                {},
+            ),
+            (
+                [_oplog(150, "shop", renameCollection="shop.x", to="stock.y")],
+                {"shop.x": "gone", "stock.y": "present"},
+                {},
+            ),
+            (
+                [_document(150, "i", "shop.system.views", "shop.v")],
+                {"shop.v": "present"},
+                {},
+            ),
+            (
+                [_document(150, "d", "shop.system.views", "shop.v")],
+                {"shop.v": "gone"},
+                {},
+            ),
+            ([_document(150, "u", "shop.system.views", "shop.v")], {}, {}),
+            (
+                [
+                    _oplog(140, "shop", create="x"),
+                    _oplog(140, "shopping", create="x"),
+                    _oplog(150, "shop", drop="system.views"),
+                    _oplog(150, "shop", dropDatabase=1),
+                    _oplog(160, "shop", create="y"),
+                ],
+                {"shop.x": "gone", "shopping.x": "present", "shop.y": "present"},
+                {"shop": "gone"},
+            ),
+            (
+                [_oplog(150, "shop", drop="system.views")],
+                {},
+                {"shop": "unsettled"},
+            ),
+            ([_oplog(200, "shop", create="x")], {"shop.x": "unsettled"}, {}),
+            (
+                [_oplog(150, "shop", create="x"), _oplog(200, "shop", dropDatabase=1)],
+                {"shop.x": "unsettled"},
+                {"shop": "unsettled"},
+            ),
+            ([_oplog(201, "shop", create="x")], {}, {}),
+            ([_oplog(201, "shop", dropDatabase=1)], {}, {}),
+            ([_oplog(150, "shop", create="system.buckets.x")], {}, {}),
+            ([_oplog(150, "admin", create="pbmLock")], {}, {}),
+        ],
+        ids=[
+            "created",
+            "dropped",
+            "created-and-dropped",
+            "dropped-and-created",
+            "renamed",
+            "view-created",
+            "view-dropped",
+            "view-changed",
+            "database-dropped",
+            "views-dropped",
+            "last-second",
+            "database-in-the-last-second",
+            "after",
+            "database-after",
+            "buckets",
+            "pbms-own",
+        ],
+    )
+    def test_the_last_change_within_the_backup_settles_a_name(
+        self,
+        tmp_path: Path,
+        entries: list[dict[str, Any]],
+        namespaces: dict[str, str],
+        databases: dict[str, str],
+    ) -> None:
+        """Keep what the entries leave of each name, and none written afterwards."""
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, *entries, _NEWEST]}
+
+        assert run_manifest_query(tmp_path, world)["changed_during"] == {
+            "namespaces": namespaces,
+            "databases": databases,
+        }
+
+    def test_changed_names_that_do_not_fit_are_not_reported(
+        self, tmp_path: Path
+    ) -> None:
+        """Report none of the names when some would have to be left out."""
+        created = [_oplog(150, "shop", create=f"{n}{'x' * 200}") for n in range(2000)]
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, *created, _NEWEST]}
+
+        assert run_manifest_query(tmp_path, world)["changed_during"] is None
+
+    @pytest.mark.parametrize(
         ("entry", "counted"),
         [
             (_oplog(100, "shop", drop="x"), 1),

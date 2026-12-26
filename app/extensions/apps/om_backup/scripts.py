@@ -414,6 +414,12 @@ _COLLECTION_COMMANDS = (
 #: a user or role. The oplog is read last, so it holds every change the lists show. An
 #: entry of the last write's own second counts on both sides, as the order is not known.
 #:
+#: The same pass keeps what the last change up to the backup's last write left of each
+#: name, as a restore replays these entries over the backup's files: there, gone, or, for
+#: an entry of the last write's own second, unsettled. A dropped database's names are all
+#: gone, and those of one that lost its ``system.views`` are unsettled, as any can be a
+#: view. Names that do not all fit are ``null``.
+#:
 #: A view, and a time series' view, is a document of ``system.views``; users and roles are
 #: documents too, and only their names are read, to leave out PBM's own. Changes of
 #: ``config``, of the server's own collections and of PBM's, which it makes during every
@@ -471,6 +477,19 @@ _MANIFEST_QUERY = (
     '  const name = named.find((field) => typeof o[field] === "string");\n'
     '  return name || o.dropDatabase ? db + "." + (o[name] ?? "") : null;\n'
     "};\n"
+    "const states = new Map();\n"
+    "const databases = new Map();\n"
+    "const settle = (seconds, ns, state) => {\n"
+    '  if (seconds > last || !isUsers(ns) || ns.includes(".system.buckets.")) return;\n'
+    '  states.set(ns, seconds === last ? "unsettled" : state);\n'
+    "};\n"
+    "const settleAll = (seconds, db, state) => {\n"
+    "  if (seconds > last) return;\n"
+    '  databases.set(db, seconds === last ? "unsettled" : state);\n'
+    "  for (const ns of states.keys()) {\n"
+    '    if (ns.startsWith(db + ".")) settle(seconds, ns, state);\n'
+    "  }\n"
+    "};\n"
     "const count = (seconds, ns, isNew) => {\n"
     "  if (ns === null || !isUsers(ns)) return;\n"
     "  if (seconds <= last && !isNew) ddl += 1;\n"
@@ -484,14 +503,23 @@ _MANIFEST_QUERY = (
     "    for (const {op, ns, o, o2} of entry.o.applyOps ?? [entry]) {\n"
     '      if (op === "c") {\n'
     '        const db = ns.slice(0, ns.indexOf("."));\n'
-    '        if (typeof o.create === "string") created.add(db + "." + o.create);\n'
-    '        if (typeof o.renameCollection === "string") created.add(o.to);\n'
+    '        if (typeof o.create === "string") {\n'
+    '          created.add(db + "." + o.create);\n'
+    '          settle(seconds, db + "." + o.create, "present");\n'
+    '        } else if (typeof o.renameCollection === "string") {\n'
+    "          created.add(o.to);\n"
+    '          settle(seconds, o.renameCollection, "gone");\n'
+    '          settle(seconds, o.to, "present");\n'
+    '        } else if (o.drop === "system.views") settleAll(seconds, db, "unsettled");\n'
+    '        else if (typeof o.drop === "string") settle(seconds, db + "." + o.drop, "gone");\n'
+    '        else if (o.dropDatabase) settleAll(seconds, db, "gone");\n'
     '        count(seconds, targetOf(db, o), typeof o.create === "string");\n'
     "        continue;\n"
     "      }\n"
     "      const id = o2?._id ?? o._id;\n"
     '      if (ns.endsWith(".system.views")) {\n'
     '        if (op === "i") created.add(id);\n'
+    '        if (op !== "u") settle(seconds, id, op === "i" ? "present" : "gone");\n'
     '        count(seconds, id, op === "i");\n'
     "      } else if (Object.hasOwn(ownAccounts, ns) && id !== ownAccounts[ns]\n"
     "          && seconds >= last) accountsAfter += 1;\n"
@@ -505,7 +533,10 @@ _MANIFEST_QUERY = (
     "  .ts.getHighBitsUnsigned();\n"
     "const readAfter = read && oldest < last;\n"
     "for (const entry of namespaces) entry.created = created.has(entry.ns);\n"
+    "const during = {namespaces: Object.fromEntries(states),\n"
+    "  databases: Object.fromEntries(databases)};\n"
     "const result = {namespaces: namespaces, namespace_count: namespaceCount,\n"
+    f"  changed_during: text(during).length <= {_NAMES_MAX} ? during : null,\n"
     "  index_count: indexCount, ddl_count: ddl, oplog_complete: read && oldest < start,\n"
     "  structure_changes_after: readAfter ? structureAfter : null,\n"
     "  account_changes_after: readAfter ? accountsAfter : null,\n"

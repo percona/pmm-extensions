@@ -40,6 +40,7 @@ none was started.
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from typing import Any, NamedTuple
 
 from pydantic import ValidationError
@@ -52,6 +53,7 @@ from app.extensions.apps.om_backup.models import (
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
+    LiveChangesDocument,
     LiveInventoryDocument,
     LiveManifestDocument,
     LiveNamespaceDocument,
@@ -61,6 +63,7 @@ from app.extensions.apps.om_backup.models import (
     MAX_PBM_TEXT,
     MAX_TIMESTAMP,
     NamespacesSource,
+    NamespaceState,
     PbmAgentHeartbeat,
     PbmAgentsDocument,
     PbmAgentsResult,
@@ -912,16 +915,61 @@ def _namespaces(
     return namespaces
 
 
+class _DuringBackup(NamedTuple):
+    """Carry how the changes during a backup alter what its files hold.
+
+    :param created: The namespaces a restore brings back though the files lack them.
+    :param removed: The namespaces of the files that a restore does not leave.
+    :param unsettled: The namespaces that a restore may or may not leave.
+    """
+
+    created: list[str]
+    removed: list[str]
+    unsettled: list[str]
+
+
+def _changed_during(
+    changes: LiveChangesDocument, held: AbstractSet[str]
+) -> _DuringBackup:
+    """Compare the changes made during a backup with what its files hold.
+
+    :param changes: What the changes left.
+    :param held: The namespaces of the backup's files.
+    :return: The namespaces the changes alter, each list sorted. One created and dropped
+        again is in none, unless the files hold it.
+    """
+    states = {
+        ns: changes.databases[ns.partition(".")[0]]
+        for ns in held
+        if ns.partition(".")[0] in changes.databases
+    } | changes.namespaces
+    of_state = {
+        state: {ns for ns, left in states.items() if left is state}
+        for state in NamespaceState
+    }
+    return _DuringBackup(
+        created=sorted(of_state[NamespaceState.PRESENT] - held),
+        removed=sorted(of_state[NamespaceState.GONE] & held),
+        unsettled=sorted(of_state[NamespaceState.UNSETTLED]),
+    )
+
+
 def _manifest_result(
-    live: LiveManifestDocument, archived: Iterable[str] | None
+    live: LiveManifestDocument,
+    archived: Iterable[str] | None,
+    *,
+    selective: bool | None,
 ) -> BackupManifestResult:
     """Join what the member has with the namespaces of the backup's files.
 
     :param live: What the member has.
     :param archived: Every namespace in the backup's files, or ``None`` when PBM could
         not read them.
+    :param selective: Whether the backup holds only some namespaces, so that a restore
+        replays only their changes, or ``None`` when that is not known.
     :return: The manifest.
     """
+    during = None
     members = {entry.ns: entry for entry in live.namespaces}
     if archived is None:
         source, names, missing = NamespacesSource.LIVE, sorted(members), []
@@ -937,6 +985,8 @@ def _manifest_result(
         )
         namespace_count = len(names)
         index_count = sum(members[ns].index_count for ns in names if ns in members)
+        if live.oplog_complete and live.changed_during and selective is False:
+            during = _changed_during(live.changed_during, held)
     return BackupManifestResult(
         kind=BackupStepKind.BACKUP_MANIFEST,
         namespaces_source=source,
@@ -951,6 +1001,9 @@ def _manifest_result(
         roles=live.roles,
         structure_changes_after=live.structure_changes_after,
         account_changes_after=live.account_changes_after,
+        namespaces_created=during and during.created,
+        namespaces_removed=during and during.removed,
+        namespaces_unsettled=during and during.unsettled,
     )
 
 
@@ -962,16 +1015,16 @@ def _manifest_outcome(answer: _PbmAnswer, line: str) -> StepOutcome:
     :return: The outcome.
     """
     document = read_pbm_json(*answer)
-    archived = None
+    archived, selective = None, None
     if isinstance(document, PbmError):
         if pbm_refusal(document) is PbmRefusal.BACKUP_NOT_FOUND:
             return _pbm_failure(HostStepReason.BACKUP_MISSING)
     else:
         backup = parse_describe_backup(document)
-        archived = None if backup is None else backup.collections
-    return _backup_ok(
-        _manifest_result(LiveManifestDocument.model_validate_json(line), archived)
-    )
+        if backup is not None:
+            archived, selective = backup.collections, backup.selective
+    live = LiveManifestDocument.model_validate_json(line)
+    return _backup_ok(_manifest_result(live, archived, selective=selective))
 
 
 def _backup_outcome(

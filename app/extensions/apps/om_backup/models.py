@@ -92,6 +92,7 @@ __all__ = [
     "HostStepObservation",
     "HostStepReason",
     "HostStepWrite",
+    "LiveChangesDocument",
     "LiveInventoryDocument",
     "LiveManifestDocument",
     "LiveNamespaceDocument",
@@ -101,6 +102,7 @@ __all__ = [
     "ManifestOptions",
     "ManifestTimeseries",
     "ManifestWarning",
+    "NamespaceState",
     "NamespacesSource",
     "PbmAgentDocument",
     "PbmAgentHeartbeat",
@@ -1276,6 +1278,16 @@ class BackupManifestResult(BaseModel):
         the member lagged behind the backup.
     :param account_changes_after: How many changes of users and roles it holds since
         then, or ``None`` as for ``structure_changes_after``.
+    :param namespaces_created: The namespaces created, or renamed to, while the backup
+        ran, that existed at its last write and that its files lack, sorted. A restore
+        brings them back too. ``None`` when they were not recorded or do not all fit,
+        the backup's files could not be read or hold a selection, or as ``ddl_count``.
+    :param namespaces_removed: Those of ``namespaces`` that were dropped or renamed away
+        by the backup's last write, sorted. A restore does not leave them. ``None`` as
+        for ``namespaces_created``.
+    :param namespaces_unsettled: The namespaces that a restore may or may not leave,
+        sorted, as they changed in the very second of the backup's last write or can be
+        a view whose definition was dropped. ``None`` as for ``namespaces_created``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1293,6 +1305,37 @@ class BackupManifestResult(BaseModel):
     roles: list[_AccountName] | None = None
     structure_changes_after: NonNegativeInt | None = None
     account_changes_after: NonNegativeInt | None = None
+    namespaces_created: list[_Namespace] | None = None
+    namespaces_removed: list[_Namespace] | None = None
+    namespaces_unsettled: list[_Namespace] | None = None
+
+
+class NamespaceState(StrEnum):
+    """Name what the changes made during a backup left of a namespace.
+
+    :cvar PRESENT: It was created, or renamed to its name.
+    :cvar GONE: It was dropped, or renamed away.
+    :cvar UNSETTLED: The changes do not tell.
+    """
+
+    PRESENT = "present"
+    GONE = "gone"
+    UNSETTLED = "unsettled"
+
+
+class LiveChangesDocument(BaseModel):
+    """Read what the manifest step's query found of the changes during the backup.
+
+    :param namespaces: What the last change up to the backup's last write left of each
+        namespace created, dropped or renamed.
+    :param databases: The same of each database dropped, or whose views were, for its
+        namespaces that ``namespaces`` does not name.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    namespaces: dict[_Namespace, NamespaceState]
+    databases: dict[_PbmText, NamespaceState]
 
 
 class LiveNamespaceDocument(BaseModel):
@@ -1327,7 +1370,8 @@ class LiveManifestDocument(BaseModel):
         backup's start and last write, creations aside.
     :param oplog_complete: Whether the oplog reaches back to the backup's start and was
         read whole, by a member that had the backup's last write before anything was
-        read, without which ``created`` and ``ddl_count`` say nothing.
+        read, without which ``created``, ``ddl_count`` and ``changed_during`` say
+        nothing.
     :param truncated: Whether options and indexes were left out.
     :param users: The member's users, or ``None`` when they do not all fit or the step
         did not read them.
@@ -1338,6 +1382,8 @@ class LiveManifestDocument(BaseModel):
         write yet.
     :param account_changes_after: The changes of users and roles since then, or ``None``
         as for ``structure_changes_after``.
+    :param changed_during: What the changes during the backup left, or ``None`` when the
+        names do not all fit or the step did not read them.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1352,6 +1398,7 @@ class LiveManifestDocument(BaseModel):
     roles: list[_AccountName] | None = None
     structure_changes_after: NonNegativeInt | None = None
     account_changes_after: NonNegativeInt | None = None
+    changed_during: LiveChangesDocument | None = None
 
 
 class ClusterDatabase(BaseModel):

@@ -1186,18 +1186,21 @@ _LIVE: dict[str, Any] = {
 
 
 def manifest(
-    archived: list[str] | None, stderr: str = "", **change: Any
+    archived: list[str] | None, stderr: str = "", nss: Any = None, **change: Any
 ) -> StepOutcome:
     """Read the outcome of a manifest step.
 
     :param archived: The namespaces PBM read from the backup's files, or ``None`` when
         it failed with ``stderr``.
     :param stderr: What ``pbm`` printed on stderr.
+    :param nss: The namespaces the backup was asked for, as PBM lists them.
     :param change: The query's fields to replace.
     :return: The outcome.
     """
     described = json.loads(recorded("09-backup-done-describe.json"))
     described["replsets"][0]["collections"] = archived
+    if nss is not None:
+        described["namespaces"] = nss
     return answered(
         BackupStepKind.BACKUP_MANIFEST,
         "" if archived is None else json.dumps(described, ensure_ascii=False),
@@ -1304,6 +1307,89 @@ class TestManifestOutcome:
             summary.structure_changes_after,
             summary.account_changes_after,
         ) == (counts or (None, None))
+
+    @pytest.mark.parametrize(
+        ("changes", "settled"),
+        [
+            ({"namespaces": {"shop.made": "present"}}, (["shop.made"], [], [])),
+            ({"namespaces": {"shop.orders": "present"}}, ([], [], [])),
+            ({"namespaces": {"shop.orders": "gone"}}, ([], ["shop.orders"], [])),
+            ({"namespaces": {"shop.brief": "gone"}}, ([], [], [])),
+            (
+                {"namespaces": {"shop.orders": "gone", "shop.sold": "present"}},
+                (["shop.sold"], ["shop.orders"], []),
+            ),
+            (
+                {"namespaces": {"shop.orders": "unsettled", "shop.late": "unsettled"}},
+                ([], [], ["shop.late", "shop.orders"]),
+            ),
+            (
+                {
+                    "namespaces": {"shop.orders": "present"},
+                    "databases": {"shop": "gone"},
+                },
+                ([], ["shop.other"], []),
+            ),
+            (
+                {"databases": {"shop": "unsettled"}},
+                ([], [], ["shop.orders", "shop.other"]),
+            ),
+        ],
+        ids=[
+            "created",
+            "created-and-in-the-files",
+            "dropped",
+            "created-and-dropped",
+            "renamed",
+            "in-the-last-second",
+            "database-dropped-and-one-created-again",
+            "views-dropped",
+        ],
+    )
+    def test_changes_during_the_backup_keep_their_own_lists(
+        self,
+        changes: dict[str, dict[str, str]],
+        settled: tuple[list[str], list[str], list[str]],
+    ) -> None:
+        """Say what a restore adds to the files' list, and leaves out, beside it."""
+        held = ["shop.orders", "shop.other", "stock.items"]
+        document = {"namespaces": {}, "databases": {}} | changes
+
+        summary = manifest(held, changed_during=document).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert [entry.ns for entry in summary.namespaces] == held
+        assert (
+            summary.namespaces_created,
+            summary.namespaces_removed,
+            summary.namespaces_unsettled,
+        ) == settled
+
+    @pytest.mark.parametrize(
+        ("archived", "nss", "change"),
+        [
+            (["shop.orders"], None, {"changed_during": None}),
+            (["shop.orders"], None, {"oplog_complete": False}),
+            (["shop.orders"], ["shop.orders"], {}),
+            (["shop.orders"], "shop.orders", {}),
+            (None, None, {}),
+        ],
+        ids=["not-recorded", "oplog", "selective", "not-known-if-selective", "files"],
+    )
+    def test_changes_that_are_not_known_are_not_empty_lists(
+        self, archived: list[str] | None, nss: Any, change: dict[str, Any]
+    ) -> None:
+        """Report no list, never an empty one, when it could lack a name."""
+        changes = {"namespaces": {"shop.made": "present"}, "databases": {}}
+
+        summary = manifest(
+            archived, nss=nss, **({"changed_during": changes} | change)
+        ).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_created is None
+        assert summary.namespaces_removed is None
+        assert summary.namespaces_unsettled is None
 
     def test_unread_files_leave_the_members_namespaces(self) -> None:
         """List the member's namespaces, and say so, when PBM cannot read the files."""
