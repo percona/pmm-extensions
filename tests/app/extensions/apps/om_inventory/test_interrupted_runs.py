@@ -26,8 +26,8 @@ what was written rather than what an ORM update painted onto the object in memor
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta, UTC
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
@@ -42,19 +42,27 @@ from app.extensions.apps.om_inventory import service as service_module
 from app.extensions.apps.om_inventory.config import om_inventory_settings
 from app.extensions.apps.om_inventory.crud import (
     conflicting_run,
+    fail_expired_runs,
     fail_running_run,
     INTERRUPTED_DETAIL,
     NOT_STARTED_DETAIL,
     ProbeRunManager,
     RUN_LEASE,
+    scan_refusal,
     skip_running_run,
     START_WAIT,
+    stuck_detail,
     touch_run,
 )
-from app.extensions.apps.om_inventory.models import ProbeRun, ProbeRunStatus
+from app.extensions.apps.om_inventory.models import (
+    ProbeRun,
+    ProbeRunStatus,
+    ScanProfile,
+)
 from app.extensions.apps.om_inventory.service import (
     finalise,
     run_probe,
+    run_scan,
     RunLostError,
     RunProgress,
 )
@@ -268,6 +276,29 @@ class TestALostRunIsReaped:
         assert (stored.status, stored.error) == expected
 
 
+class TestExpiredRunsAreFailedTogether:
+    """Fail however many expired runs there are with one write."""
+
+    @pytest.mark.asyncio
+    async def test_one_statement_fails_them_all(self, session: AsyncSession) -> None:
+        """Fail a pile of lost runs at once, and leave the live one running.
+
+        :param session: The database session.
+        """
+        lost = [(await _lost_run(session, started=n % 2 == 0))[0] for n in range(6)]
+        live = await ProbeRunManager.save(session, ProbeRun(updated_at=utc_now()))
+
+        with patch.object(session, "exec", wraps=session.exec) as statement:
+            await fail_expired_runs(session, utc_now(), STALE_AFTER)
+
+        statement.assert_awaited_once()
+        assert (await _stored(session, live)).status is ProbeRunStatus.RUNNING
+        assert [(await _stored(session, run)).error for run in lost] == [
+            INTERRUPTED_DETAIL,
+            NOT_STARTED_DETAIL,
+        ] * 3
+
+
 class TestTouchRun:
     """Mark a run alive only while it is still running, and say which."""
 
@@ -406,6 +437,78 @@ class TestTheHeartbeat:
 
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+class TestAHungScanIsStopped:
+    """Stop a scan that hangs under a live heartbeat, so the next one may start."""
+
+    @pytest.mark.asyncio
+    async def test_its_worker_stops_once_it_is_failed(
+        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fail the scan for its age, and free the worker that still runs it.
+
+        :param session: The database session.
+        :param monkeypatch: Restores the real interval after the test.
+        """
+        monkeypatch.setattr(
+            service_module, "HEARTBEAT_INTERVAL", timedelta(milliseconds=5)
+        )
+        run = await ProbeRunManager.save(
+            session,
+            ProbeRun(
+                profile=ScanProfile.MANAGED,
+                subjects=[
+                    {"subject_kind": "member", "subject_key": "m-1", "host": "db00"}
+                ],
+                started_at=utc_now() - timedelta(hours=1),
+            ),
+        )
+        # The session is shared, so its users take turns.
+        turn = asyncio.Lock()
+        probing = asyncio.Event()
+
+        @asynccontextmanager
+        async def shared() -> AsyncGenerator[AsyncSession]:
+            async with turn:
+                yield session
+
+        async def hang(*_args: object, **_kwargs: object) -> None:
+            probing.set()
+            await asyncio.sleep(FOREVER)
+
+        with (
+            patch.object(
+                service_module, "get_async_session_maker", return_value=shared
+            ),
+            patch.object(service_module, "get_internal_token"),
+            patch.object(
+                service_module,
+                "_held_clients",
+                return_value=nullcontext((MagicMock(), MagicMock())),
+            ),
+            patch.object(service_module, "probe_all", hang),
+        ):
+            worker = asyncio.create_task(run_scan(run.id))
+            await asyncio.wait_for(probing.wait(), timeout=5)
+            async with turn:
+                refusal = await scan_refusal(
+                    session,
+                    ScanProfile.MANAGED,
+                    {"m-2"},
+                    workers=4,
+                    stale_after=STALE_AFTER,
+                    probe_timeout=timedelta(minutes=3),
+                    probes_at_once=4,
+                )
+            stopped = await asyncio.wait_for(worker, timeout=5)
+
+        assert (refusal, stopped) == (None, run.id)
+        stored = await _stored(session, run)
+        assert (stored.status, stored.error) == (
+            ProbeRunStatus.FAILED,
+            stuck_detail(timedelta(minutes=21)),
+        )
 
 
 class TestTheScheduledScanReapsALostRun:

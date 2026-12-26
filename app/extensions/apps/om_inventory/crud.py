@@ -23,12 +23,13 @@ wipes it on the next sweep, and the test that catches that has to exist before t
 field does, not after.
 """
 
+import math
 from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Final
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, literal
+from sqlalchemy import and_, case, ColumnElement, literal, or_
 from sqlmodel import col, delete, select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -57,17 +58,40 @@ INTERRUPTED_DETAIL = (
     "interrupted: the scan stopped reporting, most likely because PMM Extensions or "
     "PMM Server restarted"
 )
-"""Why :func:`conflicting_run` failed a started run whose lease ran out."""
+"""Why :func:`fail_expired_runs` failed a started run whose lease ran out."""
 
 NOT_STARTED_DETAIL = (
     f"not started: no worker took the scan within "
     f"{int(START_WAIT.total_seconds()) // 60} minutes"
 )
-"""Why :func:`conflicting_run` failed a run no worker started."""
+"""Why :func:`fail_expired_runs` failed a run no worker started."""
+
+SCAN_LOCK_NAMESPACE: Final = 0x4F4D5343
+"""The advisory-lock space of requests that skip while a scan is open."""
+
+SPARE_WORKERS = 3
+"""Workers :func:`scan_refusal` leaves to other work: the monitored sweep, a scan that
+does not yield, and the syncs that record a finished probe, without which no scan ends."""
+
+
+def scan_time_limit(
+    hosts: int, *, probe_timeout: timedelta, probes_at_once: int
+) -> timedelta:
+    """Return how old a scan of so many hosts may be before it is presumed stuck.
+
+    It covers the wait for a worker and twice the time the probes take when every one of
+    them runs into its timeout.
+
+    :param hosts: How many hosts the scan probes.
+    :param probe_timeout: How long one host's probe may take.
+    :param probes_at_once: How many hosts are probed at once.
+    :return: The age, measured from the request.
+    """
+    return START_WAIT + 2 * math.ceil(hosts / probes_at_once) * probe_timeout
 
 
 def stuck_detail(stale_after: timedelta) -> str:
-    """Say why :func:`conflicting_run` failed a run older than ``stale_after``.
+    """Say why a run older than ``stale_after`` was failed.
 
     :param stale_after: The age the run reached.
     :return: The failure detail.
@@ -677,7 +701,7 @@ async def prune_runs(session: AsyncSession, keep: int) -> int:
 
 
 async def touch_run(session: AsyncSession, run_id: UUID, **counts: int) -> bool:
-    """Record that a running run's sweep is alive, for :func:`conflicting_run`.
+    """Record that a running run's sweep is alive, for :func:`fail_expired_runs`.
 
     ``updated_at`` is stamped here rather than by the column's ``now()``: the lease
     reads it against this process's clock, not the database's.
@@ -710,33 +734,120 @@ async def skip_running_run(session: AsyncSession, run_id: UUID, error: str) -> b
     )
 
 
-async def fail_lost_run(session: AsyncSession, run: ProbeRun, now: datetime) -> bool:
-    """Fail a running run that has gone too long without a write, as read and as stored.
+async def fail_expired_runs(
+    session: AsyncSession,
+    now: datetime,
+    stale_after: timedelta,
+    *only: ColumnElement[bool],
+) -> None:
+    """Fail every running run that was lost, or that runs for too long.
 
-    A started run gets :data:`RUN_LEASE`, one no worker started :data:`START_WAIT`.
-    The expiry is checked again in the update, so a run renewed since ``run`` was
-    read, by its heartbeat or by a worker picking it up, keeps running.
+    A started run is lost after :data:`RUN_LEASE` without a write, one no worker started
+    after :data:`START_WAIT`, and any run after ``stale_after``, however alive. A last
+    write, or the creation of a run no worker started, more than :data:`RUN_LEASE` ahead
+    of ``now`` counts as lost too: the clock was set back, and the run would otherwise
+    hold its work until the clock catches up. A start ahead does not, because a live
+    sweep renews only its last write.
+
+    One statement, so a run its heartbeat or a worker renews first keeps running, and
+    thousands of runs left behind cost one write.
 
     :param session: The database session.
-    :param run: The run, as read.
-    :param now: The time its silence is measured to.
-    :return: Whether the run was failed.
+    :param now: The time silence and age are measured to.
+    :param stale_after: How old a run may be before it is failed however alive.
+    :param only: Conditions that narrow the runs checked.
     """
-    if run.updated_at is None:
-        if now - make_datetime_utc(run.created_at) < START_WAIT:
-            return False
-        return await fail_running_run(
-            session,
-            run.id,
-            NOT_STARTED_DETAIL,
-            col(ProbeRun.updated_at).is_(None),
-            col(ProbeRun.created_at) <= now - START_WAIT,
-        )
-    if now - make_datetime_utc(run.updated_at) < RUN_LEASE:
-        return False
-    return await fail_running_run(
-        session, run.id, INTERRUPTED_DETAIL, col(ProbeRun.updated_at) <= now - RUN_LEASE
+    ahead = now + RUN_LEASE
+    created, updated, started = (
+        col(ProbeRun.created_at),
+        col(ProbeRun.updated_at),
+        col(ProbeRun.started_at),
     )
+    not_started = and_(
+        updated.is_(None), or_(created <= now - START_WAIT, created > ahead)
+    )
+    silent = or_(updated <= now - RUN_LEASE, updated > ahead)
+    stuck = started <= now - stale_after
+    await session.exec(
+        update(ProbeRun)
+        .where(
+            col(ProbeRun.status) == ProbeRunStatus.RUNNING,
+            or_(not_started, silent, stuck),
+            *only,
+        )
+        .values(
+            status=ProbeRunStatus.FAILED,
+            finished_at=now,
+            error=case(
+                (not_started, NOT_STARTED_DETAIL),
+                (silent, INTERRUPTED_DETAIL),
+                else_=stuck_detail(stale_after),
+            ),
+        )
+        .execution_options(synchronize_session="fetch")
+    )
+    await session.commit()
+
+
+async def scan_refusal(
+    session: AsyncSession,
+    profile: ScanProfile,
+    subject_keys: Collection[str],
+    *,
+    workers: int,
+    stale_after: timedelta,
+    probe_timeout: timedelta,
+    probes_at_once: int,
+) -> str | None:
+    """Say why a scan that yields to open ones must not start now, if it must not.
+
+    It yields to an open scan of its own profile that shares a subject, to the scans of
+    its profile once they hold all but :data:`SPARE_WORKERS` of the workers, and to open
+    runs of any profile once they hold all but one. With nothing open it always starts,
+    however few workers there are. A lost run is failed first, not counted, and so is a
+    scan of its profile older than :func:`scan_time_limit`, however alive: one that hangs
+    would otherwise hold back every other scan of the profile until ``stale_after``.
+
+    Only the asking scan is held back: scans that do not yield can still take every
+    worker together, and the syncs then wait until one of them ends.
+
+    A run no worker started counts for :data:`START_WAIT`, because nothing tells one
+    that still waits from one whose message was lost with the broker.
+
+    :param session: The database session.
+    :param profile: The asking scan's profile.
+    :param subject_keys: The keys of the subjects it would collect on.
+    :param workers: How many tasks the Celery worker runs at once.
+    :param stale_after: How old an open run may be before it is presumed dead.
+    :param probe_timeout: How long one host's probe may take.
+    :param probes_at_once: How many hosts a scan probes at once.
+    :return: The reason, or ``None`` when the scan may start.
+    """
+    now = utc_now()
+    await fail_expired_runs(session, now, stale_after)
+    open_runs: list[ProbeRun] = []
+    for run in await running_runs(session):
+        limit = scan_time_limit(
+            len({subject["host"] for subject in run.subjects}),
+            probe_timeout=probe_timeout,
+            probes_at_once=probes_at_once,
+        )
+        if run.profile == profile and now - make_datetime_utc(run.started_at) >= limit:
+            await fail_running_run(session, run.id, stuck_detail(limit))
+        else:
+            open_runs.append(run)
+    of_profile = [run for run in open_runs if run.profile == profile]
+    if any(
+        subject["subject_key"] in subject_keys
+        for run in of_profile
+        for subject in run.subjects
+    ):
+        return "A scan of the same subject is still open"
+    if len(of_profile) >= max(1, workers - SPARE_WORKERS) or len(open_runs) >= max(
+        1, workers - 1
+    ):
+        return f"{len(open_runs)} scans are open, which leaves too few workers"
+    return None
 
 
 async def conflicting_run(
@@ -764,13 +875,11 @@ async def conflicting_run(
     and the Tasks layer would refuse the duplicate with a 409 recorded against a host
     that is perfectly healthy.
 
-    A started run with no write for :data:`RUN_LEASE` is reaped rather than
-    honoured: its sweep is gone, whether its worker was killed or restarted, or PMM
-    Server's restart took the database it would have written its failure to. A run
-    no worker started is reaped after :data:`START_WAIT`, and one older than
-    ``stale_after`` however alive, so a sweep that never ends cannot wedge the app
-    permanently. Every write checks the run again, so a run that finishes or is
-    renewed in between keeps its own status, and a renewed one still blocks.
+    A run that :func:`fail_expired_runs` finds lost is reaped rather than honoured: its
+    sweep is gone, whether its worker was killed or restarted, or PMM Server's restart
+    took the database it would have written its failure to. One older than
+    ``stale_after`` is reaped however alive, so a sweep that never ends cannot wedge the
+    app permanently.
 
     **The check is not atomic**, and where ``exclude`` is given it does not need to be.
     Creating the row and claiming the work are two statements, so two callers can both
@@ -798,20 +907,14 @@ async def conflicting_run(
     """
     wanted = set(node_ids or [])
     own = await session.get(ProbeRun, exclude) if exclude is not None else None
-    now = utc_now()
+    others = [col(ProbeRun.profile) == profile]
+    if exclude is not None:
+        others.append(col(ProbeRun.id) != exclude)
+    await fail_expired_runs(session, utc_now(), stale_after, *others)
     for in_flight in await running_runs(session):
         if in_flight.profile != profile:
             continue
         if exclude is not None and in_flight.id == exclude:
-            continue
-        if await fail_lost_run(session, in_flight, now):
-            continue
-        if now - make_datetime_utc(in_flight.started_at) >= stale_after:
-            await fail_running_run(
-                session,
-                in_flight.id,
-                stuck_detail(stale_after),
-            )
             continue
         if not in_flight.scope or not wanted or (set(in_flight.scope) & wanted):
             if own is not None and _claimed_first(own, in_flight):
