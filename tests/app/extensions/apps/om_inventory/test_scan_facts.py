@@ -74,6 +74,7 @@ def _cluster_record(
     *,
     config: dict | None = None,
     resync_log: list[dict] | None = None,
+    write_block_mode: int | None = None,
 ) -> dict:
     """Return a ``pbm_cluster`` record built from the given section results."""
     return {
@@ -81,6 +82,7 @@ def _cluster_record(
         "sections": cluster,
         "config": config,
         "resync_log": resync_log,
+        "write_block_mode": write_block_mode,
     }
 
 
@@ -415,7 +417,31 @@ class TestPbmClusterFacts:
             "pbm.cluster.reader": "h:27017",
             "pbm.cluster.state": CLUSTER_NOT_CONFIGURED,
             "pbm.cluster.reason": None,
+            "pbm.cluster.write_block_mode": None,
         }
+
+    @pytest.mark.parametrize("mode", [1, 2, None])
+    @pytest.mark.parametrize(
+        "section",
+        [
+            pytest.param(_section(_CLUSTER_STDOUT), id="read"),
+            pytest.param(
+                _section("", stderr="Error: storage down", exit_code=1), id="unreadable"
+            ),
+        ],
+    )
+    def test_reports_the_write_block_whatever_pbm_answered(
+        self, section: dict, mode: int | None
+    ) -> None:
+        """Report the write block's mode publicly even when the PBM read failed."""
+        facts, classes = pbm_cluster_facts(
+            _cluster_record({"cluster": section}, write_block_mode=mode),
+            attempted_at="t0",
+            reader="h:27017",
+        )
+
+        assert facts["pbm.cluster.write_block_mode"] == mode
+        assert classes["pbm.cluster.write_block_mode"] is FactClass.PUBLIC
 
     def test_unreadable_read_records_only_the_attempt(self) -> None:
         """Record the attempt without storage facts when the read failed."""

@@ -138,6 +138,7 @@ PBM_CHECK_PROFILES: frozenset[ScanProfile] = frozenset(
         ScanProfile.BACKUP_RUN_CHECK,
         ScanProfile.BACKUP_DELETE_CHECK,
         ScanProfile.RESTORE_CHECK_CHECK,
+        ScanProfile.RESTORE_RUN_CHECK,
     }
 )
 """The readiness checks of PBM's operations, which read only host-level facts: the

@@ -26,9 +26,12 @@ import io
 import json
 import os
 import stat
+import sys
 import time
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -100,6 +103,14 @@ _BUS_NONE = '{"type":"a(ss)","data":[]}'
 #: the package installed, and after ``apt-get remove`` left its configuration files.
 _DPKG_INSTALLED = "install ok installed|2.17.0-1.noble"
 _DPKG_CONFIG_FILES = "deinstall ok config-files|2.17.0-1.noble"
+
+
+#: MongoDB's number for a cluster that blocks users' writes.
+_WRITES_BLOCKED = 2
+
+
+class _PyMongoError(Exception):
+    """Stand in for ``pymongo.errors.PyMongoError``."""
 
 
 class TestReducePbmConfig:
@@ -689,6 +700,13 @@ class TestResolvePbmConnection:
 class TestCollectPbmCluster:
     """Read the status sections, the config and the resync log, reducing on the host."""
 
+    @pytest.fixture(autouse=True)
+    def _write_block(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Answer the write block's mode without a server."""
+        monkeypatch.setattr(
+            probe, "read_write_block_mode", lambda _uri: _WRITES_BLOCKED
+        )
+
     def test_reads_every_section_and_reduces_config(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -721,6 +739,7 @@ class TestCollectPbmCluster:
         assert set(cluster["sections"]) == set(probe.PBM_STATUS_SECTIONS)
         assert cluster["config"]["storage"]["fields"]["bucket"] == "b"
         assert cluster["cli_version"] == "2.17.0"
+        assert cluster["write_block_mode"] == _WRITES_BLOCKED
         assert log_args == [list(probe.PBM_RESYNC_LOG_ARGS)]
         assert cluster["resync_log"] == probe.reduce_pbm_log(_MISSING_BUCKET_LOG)
         assert _STORAGE_BUCKET not in json.dumps(cluster)
@@ -813,6 +832,55 @@ class TestCollectPbmCluster:
         assert cluster["config"] is None
         assert cluster["config_error"]
         assert cluster["resync_log"] is None
+
+
+class TestWriteBlockMode:
+    """Read from MongoDB whether the cluster blocks users' writes."""
+
+    @staticmethod
+    def _read(monkeypatch: pytest.MonkeyPatch, command: MagicMock) -> int | None:
+        """Read the mode from a server that answers with ``command``.
+
+        :param monkeypatch: Puts a stand-in for pymongo in place.
+        :param command: What ``client.admin.command`` does.
+        :return: What the probe read.
+        """
+        module = ModuleType("pymongo")
+        module.MongoClient = MagicMock(  # ty: ignore[unresolved-attribute]
+            return_value=MagicMock(admin=MagicMock(command=command))
+        )
+        module.ReadPreference = MagicMock()  # ty: ignore[unresolved-attribute]
+        errors = ModuleType("pymongo.errors")
+        errors.PyMongoError = _PyMongoError  # ty: ignore[unresolved-attribute]
+        monkeypatch.setitem(sys.modules, "pymongo", module)
+        monkeypatch.setitem(sys.modules, "pymongo.errors", errors)
+        return probe.read_write_block_mode(URI)
+
+    @pytest.mark.parametrize(
+        ("answer", "mode"),
+        [
+            pytest.param({"repl": {"userWriteBlockMode": 1}}, 1, id="allowed"),
+            pytest.param({"repl": {"userWriteBlockMode": 2}}, 2, id="blocked"),
+            pytest.param(
+                {"repl": {"userWriteBlockMode": 3}}, 3, id="blocked-otherwise"
+            ),
+            pytest.param({"repl": {"userWriteBlockMode": 0}}, None, id="unknown-to-it"),
+            pytest.param({"repl": {}}, None, id="no-such-mode"),
+            pytest.param({}, None, id="no-replica-set"),
+        ],
+    )
+    def test_reports_only_a_mode_the_server_stated(
+        self, monkeypatch: pytest.MonkeyPatch, answer: dict, mode: int | None
+    ) -> None:
+        """Return the server's number, and ``None`` where it stated none."""
+        assert self._read(monkeypatch, MagicMock(return_value=answer)) == mode
+
+    @pytest.mark.parametrize("error", [_PyMongoError("no server"), ValueError("port")])
+    def test_a_server_that_does_not_answer_reads_as_unknown(
+        self, monkeypatch: pytest.MonkeyPatch, error: Exception
+    ) -> None:
+        """Return ``None``, never "allowed", when the mode was not read."""
+        assert self._read(monkeypatch, MagicMock(side_effect=error)) is None
 
 
 class TestUnitReadStaysSafe:

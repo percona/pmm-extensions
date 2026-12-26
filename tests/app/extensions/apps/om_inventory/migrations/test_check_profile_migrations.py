@@ -81,6 +81,12 @@ REVISIONS = [
         added=ScanProfile.RESTORE_CHECK_CHECK,
         kept=ScanProfile.BACKUP_RUN_CHECK,
     ),
+    ProfileRevision(
+        revision="48d2a7f05e9b",
+        previous="c60f18e3b7d5",
+        added=ScanProfile.RESTORE_RUN_CHECK,
+        kept=ScanProfile.RESTORE_CHECK_CHECK,
+    ),
 ]
 #: Each revision under test, by the profile it admits.
 each_revision = pytest.mark.parametrize(

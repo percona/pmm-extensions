@@ -2031,17 +2031,47 @@ def _read_pbm_reduced(args, uri, deadline, reducer):
     return read, None
 
 
+def read_write_block_mode(uri):
+    """Return MongoDB's number for whether the cluster blocks users' writes.
+
+    :param uri: The resolved connection string for this cluster's reader.
+    :return: ``1`` when writes are allowed, ``2`` or ``3`` when they are blocked, or
+        ``None`` when the server has no such mode or did not answer.
+    """
+    from pymongo import MongoClient, ReadPreference
+    from pymongo.errors import PyMongoError
+
+    try:
+        client = MongoClient(
+            uri,
+            serverSelectionTimeoutMS=DEFAULT_CONNECT_TIMEOUT_MS,
+            socketTimeoutMS=DEFAULT_CONNECT_TIMEOUT_MS,
+        )
+        try:
+            answer = client.admin.command(
+                "serverStatus", read_preference=ReadPreference.PRIMARY_PREFERRED
+            )
+        finally:
+            client.close()
+    except (PyMongoError, ValueError):
+        return None
+    mode = (answer.get("repl") or {}).get("userWriteBlockMode")
+    return int(mode) if mode in (1, 2, 3) else None
+
+
 def collect_pbm_cluster(uri):
     """Return the cluster's PBM state, read with the connection string in the environment.
 
     Reads the resync log, then the status one section per call and the config, within a
     time budget, and reduces the log and the config on the host. The log goes first so
     the status calls cannot spend the budget it needs. The record carries no connection
-    string: every stream is redacted before it returns.
+    string: every stream is redacted before it returns. Whether users' writes are blocked
+    is read from MongoDB itself, not through PBM.
 
     :param uri: The resolved connection string for this cluster's reader.
     :return: A ``pbm_cluster`` mapping of the CLI version, each section's result, the
-        reduced config and the reduced resync log, ``None`` when it did not read.
+        reduced config, the reduced resync log, ``None`` when it did not read, and the
+        write block's mode.
     """
     deadline = time.monotonic() + PBM_BUDGET_SEC
     _, resync_log = _read_pbm_reduced(
@@ -2064,6 +2094,7 @@ def collect_pbm_cluster(uri):
         "config": reduced,
         "config_error": None if reduced is not None else config_read["stderr"] or "bad_output",
         "resync_log": resync_log,
+        "write_block_mode": read_write_block_mode(uri),
     }
 
 

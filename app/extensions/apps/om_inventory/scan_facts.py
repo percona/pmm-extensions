@@ -263,20 +263,23 @@ def pbm_cluster_facts(
 ) -> tuple[dict[str, Any], dict[str, FactClass]]:
     """Return a cluster's ``pbm.cluster.*`` facts and classes from the reader's record.
 
-    Every attempt records ``attempted_at``, ``reader``, ``state`` and ``reason``; a
-    successful read adds the storage, agents, running operation, PITR, backups, the
-    reduced config and ``storage_not_initialized``, whether PBM's newest resync failed to
-    write its init file to the storage, which no agent reports as an error. That flag is
-    ``None`` when the resync log was not read, never ``False``, so an unread log does not
-    pass for an initialized storage. ``snapshots`` holds the newest
-    :data:`PBM_SNAPSHOTS_CAP` backups PBM lists, failed and running ones included, and is
-    ``None`` when the backups were not read, never empty, so an unread list does not pass
-    for a cluster without backups. A backup's ``error_code`` tells apart why PBM lists it
-    as ``error``: only a ``failed`` one failed, and PBM before 2.16.0 also lists a finished
-    backup so whose size it cannot read. ``backups_truncated`` says that there are more than
-    ``snapshots`` holds, or that the reader cut PBM's output. The storage location and the
-    reduced config name internal infrastructure and are admin-only; every other fact is
-    public, and no credential reaches this layer.
+    Every attempt records ``attempted_at``, ``reader``, ``state``, ``reason`` and
+    ``write_block_mode``, MongoDB's number for whether it blocks users' writes: 1 for
+    allowed, 2 or 3 for blocked, and ``None`` when that is not known, never 1. It does
+    not depend on PBM, so it is there when the PBM read failed too. A successful read
+    adds the storage, agents, running operation, PITR, backups, the reduced config and
+    ``storage_not_initialized``, whether PBM's newest resync failed to write its init
+    file to the storage, which no agent reports as an error. That flag is ``None`` when
+    the resync log was not read, never ``False``, so an unread log does not pass for an
+    initialized storage. ``snapshots`` holds the newest :data:`PBM_SNAPSHOTS_CAP`
+    backups PBM lists, failed and running ones included, and is ``None`` when the
+    backups were not read, never empty, so an unread list does not pass for a cluster
+    without backups. A backup's ``error_code`` tells apart why PBM lists it as
+    ``error``: only a ``failed`` one failed, and PBM before 2.16.0 also lists a finished
+    backup so whose size it cannot read. ``backups_truncated`` says that there are more
+    than ``snapshots`` holds, or that the reader cut PBM's output. The storage location
+    and the reduced config name internal infrastructure and are admin-only; every other
+    fact is public, and no credential reaches this layer.
 
     :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
     :param attempted_at: When the read was attempted, recorded on every attempt.
@@ -289,6 +292,7 @@ def pbm_cluster_facts(
         "pbm.cluster.reader": reader,
         "pbm.cluster.state": state,
         "pbm.cluster.reason": reason,
+        "pbm.cluster.write_block_mode": pbm_cluster.get("write_block_mode"),
     }
     if state != CLUSTER_READ:
         return facts, dict.fromkeys(facts, FactClass.PUBLIC)
