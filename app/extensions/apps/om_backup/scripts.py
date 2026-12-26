@@ -70,6 +70,17 @@ only the fixed words of :data:`~app.extensions.apps.shared.om.pbm.PBM_KNOWN_ERRO
 matches, of the storage resync log only fixed texts, and of anything else ``pbm`` printed
 nothing. An error a printed document carries, such as an agent's or a backup's, is reduced
 the same way.
+
+A restore's steps each ask one fixed query in one ``mongosh``, which gets the agent's
+connection string and what the step was asked for in its environment. The query writes one
+word of a fixed set, on which the step stops with the report of that name, or the step's
+result. Only the start runs ``pbm``, once, and prints its answer as a backup step does; only
+the restart signals and starts pbm-agent, and tells its processes apart by what systemd and
+the kernel recorded of their start. Two steps read a secret from the request, through the
+runner's variable: the write block step the connection string of another user in place of
+the agent's, and the user step its user's password, which that one ``mongosh`` gets beside
+the agent's string. No error a query meets is printed, as the server's may name the user or
+quote a document.
 """
 
 import base64
@@ -90,14 +101,19 @@ from app.extensions.apps.om_backup.models import (
     HostStepReason,
     MAX_PBM_TEXT,
     PBM_MASK,
+    PbmAgentAction,
     PbmAgentDocument,
     PbmCheckDocument,
+    RoleGrant,
+    WriteBlockAction,
 )
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR
 from app.extensions.apps.shared.om.pbm import (
     PBM_BUSY_TEXT,
     PBM_KNOWN_ERRORS,
+    PBM_RESTORE_ERRORS,
     PBM_UNRECOGNIZED_ERROR,
+    PbmRestoreErrorCode,
     RESYNC_INIT_FAILED,
     RESYNC_SUCCEEDED,
 )
@@ -118,6 +134,7 @@ __all__ = [
     "REPORT_PREFIX",
     "STORAGE_KEY_FILE",
     "StepReport",
+    "build_agent_restart_script",
     "build_agents_script",
     "build_backup_start_script",
     "build_cluster_inventory_script",
@@ -127,8 +144,13 @@ __all__ = [
     "build_fs_check_script",
     "build_install_script",
     "build_manifest_script",
+    "build_restore_start_script",
+    "build_restore_state_script",
     "build_status_script",
     "build_uninstall_script",
+    "build_users_upsert_script",
+    "build_withdraw_script",
+    "build_write_block_script",
     "connection_uri",
 ]
 
@@ -265,6 +287,22 @@ _PBM_ROLE = "pbmAnyAction"
 #: The most one list of databases, users, roles or clients takes, in characters: four of
 #: them and a manifest stay below :data:`_OUTPUT_MAX`.
 _NAMES_MAX = 240 * 1024
+#: The part of a query that writes what the others read: ``text`` as one line of JSON in
+#: ASCII, so nothing in it splits the line, ``whole`` a whole number or ``null``, and
+#: ``bounded`` as much of a list as :data:`_NAMES_MAX` takes.
+_QUERY_TOOLS = (
+    "const text = (value) => EJSON.stringify(value, {relaxed: true}).replace(\n"
+    "  /[\\u007f-\\uffff]/g,\n"
+    '  (c) => "\\\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));\n'
+    "const whole = (value) => {\n"
+    "  const number = Number(value ?? NaN);\n"
+    "  return Number.isSafeInteger(number) ? number : null;\n"
+    "};\n"
+    "const bounded = (items) => {\n"
+    "  let used = 0;\n"
+    f"  return items.filter((item) => (used += text(item).length + 1) <= {_NAMES_MAX});\n"
+    "};\n"
+)
 #: The part of a query that lists the databases' namespaces a backup holds, from ``conn``,
 #: with facts of their options and indexes, for the manifest and the inventory step alike.
 #: No literal a user wrote in a validator, a view's pipeline or an index's filter is
@@ -275,19 +313,12 @@ _NAMES_MAX = 240 * 1024
 #: out, then names, which are still counted. Every option whose value is not written whole
 #: is named, so one unknown here is too, but not an index's usual version. A key's fields
 #: are written as a list, as a reader may not keep an object's order; ``mongosh`` itself
-#: puts number-like fields first, so such a key is named among the options. Every other
-#: character than ASCII is escaped, so nothing splits the line. ``created`` is for the
-#: manifest step to set.
+#: puts number-like fields first, so such a key is named among the options. ``created`` is for
+#: the manifest step to set.
 _NAMESPACES_QUERY = (
     f"const max = {MANIFEST_MAX};\n"
     'const own = (db, name) => db === "admin" && name.startsWith("pbm");\n'
-    "const text = (value) => EJSON.stringify(value, {relaxed: true}).replace(\n"
-    "  /[\\u007f-\\uffff]/g,\n"
-    '  (c) => "\\\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));\n'
-    "const whole = (value) => {\n"
-    "  const number = Number(value ?? NaN);\n"
-    "  return Number.isSafeInteger(number) ? number : null;\n"
-    "};\n"
+    f"{_QUERY_TOOLS}"
     "const others = (options, carried, prefix) => Object.entries(options)\n"
     "  .filter(([name, value]) => !(Object.hasOwn(carried, name) && carried[name](value)))\n"
     "  .map(([name]) => prefix + name).sort();\n"
@@ -378,10 +409,6 @@ _NAMESPACES_QUERY = (
 #: The part of a query, after :data:`_NAMESPACES_QUERY`, that reads the names of users and
 #: roles without PBM's own. A name that is too long is left out: cut, it could equal another.
 _ACCOUNTS_QUERY = (
-    "const bounded = (items) => {\n"
-    "  let used = 0;\n"
-    f"  return items.filter((item) => (used += text(item).length + 1) <= {_NAMES_MAX});\n"
-    "};\n"
     "const accountsOf = (collection, own) => {\n"
     '  const found = conn.getDB("admin").getCollection(collection)\n'
     "    .find({_id: {$ne: own}}, {_id: 1}).sort({_id: 1}).toArray()\n"
@@ -586,53 +613,34 @@ _MEMBER_STATES = json.dumps(
         10: "REMOVED",
     }
 )
-#: The query the inventory step runs (:func:`build_cluster_inventory_script`). Of a client's
-#: operation only its application, user and activity leave the server, never its command. A
-#: name that is not UTF-8 is read with replacement characters. The namespaces are listed
-#: again at the end, as one renamed during the read can be missed under both its names.
-_INVENTORY_QUERY = (
+#: The part of a query that opens a connection with the step's string and more options,
+#: writes the step's one line and tells whether the same primary still holds office.
+_CONNECT_QUERY = (
     f"const uri = process.env.{_QUERY_URI_VAR};\n"
     "const connect = (options) => new Mongo(uri + (uri.includes("
     f'"?") ? "&" : "?") + options\n'
     f'  + "&serverSelectionTimeoutMS={_PRIMARY_WAIT_MS}&appName={_INVENTORY_APP_NAME}");\n'
     "const write = (line) =>\n"
     f'  require("fs").writeFileSync(process.env.{_QUERY_OUT_VAR}, line + "\\n");\n'
-    "const limit = setTimeout(() => {\n"
-    f'  write("{_TIMED_OUT}");\n'
-    "  process.exit(0);\n"
-    f"}}, {_INVENTORY_READ_MAX_MS});\n"
     'const helloOf = (from) => from.getDB("admin").runCommand({hello: 1});\n'
-    "let conn = null;\n"
-    "try {\n"
-    f'  conn = connect("{_PRIMARY_READ_OPTIONS}");\n'
-    "} catch (error) {\n"
-    '  const hello = helloOf(connect("directConnection=true"));\n'
-    "  if (!hello.setName || hello.primary) throw error;\n"
-    "}\n"
-    "if (conn === null) {\n"
-    f'  write("{_NO_PRIMARY}");\n'
-    "} else {\n"
-    "const before = helloOf(conn);\n"
-    f"{_NAMESPACES_QUERY}"
-    f"{_ACCOUNTS_QUERY}"
-    'const admin = conn.getDB("admin");\n'
-    "const databases = admin.adminCommand({listDatabases: 1}).databases\n"
-    '  .filter((db) => !["admin", "config", "local"].includes(db.name))\n'
-    "  .map((db) => ({name: db.name, size: whole(db.sizeOnDisk)}))\n"
-    "  .sort((a, b) => (a.name < b.name ? -1 : 1));\n"
-    "const listedDatabases = bounded(databases);\n"
-    "const again = new Set();\n"
-    "for (const name of databasesOf()) {\n"
-    "  for (const info of namespacesOf(name)) again.add(identityOf(name, info));\n"
-    "}\n"
-    "const changed = skipped + [...seen].filter((one) => !again.has(one)).length\n"
-    "  + [...again].filter((one) => !seen.has(one)).length;\n"
+    "const isSame = (before, after) =>\n"
+    "  after.isWritablePrimary && after.me === before.me\n"
+    "  && String(after.electionId) === String(before.electionId);\n"
+)
+#: The part of a query that reads the replica set's members from ``admin``. An arbiter is
+#: known from the configuration, as a member that is down reports no role.
+_MEMBERS_QUERY = (
     f"const states = {_MEMBER_STATES};\n"
     "const arbiters = new Set(admin.adminCommand({replSetGetConfig: 1}).config.members\n"
     "  .filter((member) => member.arbiterOnly).map((member) => member.host));\n"
     "const members = admin.adminCommand({replSetGetStatus: 1}).members.map((member) => ({\n"
     '  host: member.name, state: states[member.state] ?? "UNKNOWN",\n'
     "  arbiter: arbiters.has(member.name), healthy: Number(member.health) === 1}));\n"
+)
+#: The part of a query that counts who is connected to ``admin``'s server. Of a client's
+#: operation only its application, user and activity leave the server, never its command. A
+#: name that is not UTF-8 is read with replacement characters.
+_CLIENTS_QUERY = (
     "const cut = (value, length) => {\n"
     "  const points = Array.from(value);\n"
     "  return points.length > length\n"
@@ -673,6 +681,43 @@ _INVENTORY_QUERY = (
     "  clients = null;\n"
     "}\n"
     "const listedClients = clients && bounded(clients);\n"
+)
+#: The query the inventory step runs (:func:`build_cluster_inventory_script`). The namespaces
+#: are listed again at the end, as one renamed during the read can be missed under both its
+#: names.
+_INVENTORY_QUERY = (
+    f"{_CONNECT_QUERY}"
+    "const limit = setTimeout(() => {\n"
+    f'  write("{_TIMED_OUT}");\n'
+    "  process.exit(0);\n"
+    f"}}, {_INVENTORY_READ_MAX_MS});\n"
+    "let conn = null;\n"
+    "try {\n"
+    f'  conn = connect("{_PRIMARY_READ_OPTIONS}");\n'
+    "} catch (error) {\n"
+    '  const hello = helloOf(connect("directConnection=true"));\n'
+    "  if (!hello.setName || hello.primary) throw error;\n"
+    "}\n"
+    "if (conn === null) {\n"
+    f'  write("{_NO_PRIMARY}");\n'
+    "} else {\n"
+    "const before = helloOf(conn);\n"
+    f"{_NAMESPACES_QUERY}"
+    f"{_ACCOUNTS_QUERY}"
+    'const admin = conn.getDB("admin");\n'
+    "const databases = admin.adminCommand({listDatabases: 1}).databases\n"
+    '  .filter((db) => !["admin", "config", "local"].includes(db.name))\n'
+    "  .map((db) => ({name: db.name, size: whole(db.sizeOnDisk)}))\n"
+    "  .sort((a, b) => (a.name < b.name ? -1 : 1));\n"
+    "const listedDatabases = bounded(databases);\n"
+    "const again = new Set();\n"
+    "for (const name of databasesOf()) {\n"
+    "  for (const info of namespacesOf(name)) again.add(identityOf(name, info));\n"
+    "}\n"
+    "const changed = skipped + [...seen].filter((one) => !again.has(one)).length\n"
+    "  + [...again].filter((one) => !seen.has(one)).length;\n"
+    f"{_MEMBERS_QUERY}"
+    f"{_CLIENTS_QUERY}"
     "const user = {$not: /^(config[.]|local[.]|admin[.](pbm|[$]cmd$))/};\n"
     "const notOwn = /^(?!pbm|system[.])/;\n"
     f"const commands = {json.dumps(_COLLECTION_COMMANDS)}\n"
@@ -694,9 +739,7 @@ _INVENTORY_QUERY = (
     "const version = admin.adminCommand({buildInfo: 1}).version;\n"
     "const after = helloOf(conn);\n"
     "const secondsOf = (hello) => Math.floor(hello.localTime.getTime() / 1000);\n"
-    "const same = after.isWritablePrimary && after.me === before.me\n"
-    "  && String(after.electionId) === String(before.electionId);\n"
-    f'write(!same ? "{_NO_PRIMARY}" : text({{\n'
+    f'write(!isSame(before, after) ? "{_NO_PRIMARY}" : text({{\n'
     "  member: after.me, replica_set: after.setName,\n"
     "  read_started_at: secondsOf(before), read_ended_at: secondsOf(after),\n"
     "  mongodb_version: version, fcv: fcv.version, fcv_target: fcv.targetVersion ?? null,\n"
@@ -883,6 +926,21 @@ class StepReport(StrEnum):
     :cvar INVENTORY_TIMED_OUT: Reading what the primary has took too long.
     :cvar NO_PRIMARY: The member answered and no primary did, or the primary changed
         during the read.
+    :cvar RESULT_BEGIN: What a restore step read or did follows, as one line of JSON.
+    :cvar RESULT_END: That line ended.
+    :cvar NOT_PRIMARY: The member is not the primary.
+    :cvar LOGIN_FAILED: The step's user could not log in.
+    :cvar CLUSTER_UNREADABLE: ``mongosh`` did not read what a restore step needs.
+    :cvar AGENT_NOT_READY: The primary's agent is missing, not well or silent.
+    :cvar RESTORE_WAITING: A restore command that is not settled has no record.
+    :cvar RESTORE_STARTED: PBM has a record of the restore to withdraw.
+    :cvar WITHDRAW_UNSUPPORTED: The server deletes nothing from a capped collection.
+    :cvar WITHDRAW_FAILED: The delete failed, or the command is still there.
+    :cvar PBM_BUSY_ELSEWHERE: A lock of a PBM operation is alive.
+    :cvar AGENT_NOT_RESTARTED: The agent's process was not replaced for certain.
+    :cvar WRITE_BLOCK_UNAVAILABLE: The write block cannot be switched.
+    :cvar WRITE_BLOCK_FAILED: The switch of the write block had no effect.
+    :cvar USERS_NOT_RESTORED: The user was not changed, or cannot log in.
     """
 
     INSTALLED = "installed"
@@ -934,24 +992,349 @@ class StepReport(StrEnum):
     INVENTORY_UNREADABLE = HostStepReason.INVENTORY_UNREADABLE.value
     INVENTORY_TIMED_OUT = HostStepReason.INVENTORY_TIMED_OUT.value
     NO_PRIMARY = HostStepReason.NO_PRIMARY.value
+    RESULT_BEGIN = "result_begin"
+    RESULT_END = "result_end"
+    NOT_PRIMARY = HostStepReason.NOT_PRIMARY.value
+    LOGIN_FAILED = HostStepReason.LOGIN_FAILED.value
+    CLUSTER_UNREADABLE = HostStepReason.CLUSTER_UNREADABLE.value
+    AGENT_NOT_READY = HostStepReason.AGENT_NOT_READY.value
+    RESTORE_WAITING = HostStepReason.RESTORE_WAITING.value
+    RESTORE_STARTED = HostStepReason.RESTORE_STARTED.value
+    WITHDRAW_UNSUPPORTED = HostStepReason.WITHDRAW_UNSUPPORTED.value
+    WITHDRAW_FAILED = HostStepReason.WITHDRAW_FAILED.value
+    PBM_BUSY_ELSEWHERE = HostStepReason.PBM_BUSY_ELSEWHERE.value
+    AGENT_NOT_RESTARTED = HostStepReason.AGENT_NOT_RESTARTED.value
+    WRITE_BLOCK_UNAVAILABLE = HostStepReason.WRITE_BLOCK_UNAVAILABLE.value
+    WRITE_BLOCK_FAILED = HostStepReason.WRITE_BLOCK_FAILED.value
+    USERS_NOT_RESTORED = HostStepReason.USERS_NOT_RESTORED.value
 
 
-def connection_uri(password: SecretStr, port: int) -> SecretStr:
-    """Return the connection string the agent on a member connects with.
+#: The variables a restore step's ``mongosh`` reads what it was asked for from: a
+#: restore's name, the ids of the settled commands, what to do with the write block, and
+#: the user to change with its roles and password.
+_QUERY_NAME_VAR = "OM_QUERY_NAME"
+_QUERY_SETTLED_VAR = "OM_QUERY_SETTLED"
+_QUERY_ACTION_VAR = "OM_QUERY_ACTION"
+_QUERY_ROLES_VAR = "OM_QUERY_ROLES"
+_QUERY_PASSWORD_VAR = "OM_QUERY_PASSWORD"  # noqa: S105
+#: MongoDB's code for a login that failed, and for a write a capped collection refuses.
+_AUTHENTICATION_FAILED = 18
+_ILLEGAL_OPERATION = 20
+#: After how many seconds without a heartbeat an agent or a lock is dead, as PBM counts.
+_HEARTBEAT_MAX_S = 30
+#: The most restore commands, and the newest records, a reading of the restores lists.
+_COMMANDS_MAX = 200
+_RECORDS_MAX = 10
+#: How long a delete or a change of a user may wait for most of the members, in
+#: milliseconds.
+_MAJORITY_WAIT_MS = 30_000
+#: The oldest feature compatibility version that can block users' writes.
+_WRITE_BLOCK_FCV = 6
+#: PBM's words for the stages of a restore from the dropping of the data on.
+_DROPPED_STAGES = json.dumps(
+    [
+        "cleanupCluster",
+        "running",
+        "dumpDone",
+        "copyReady",
+        "copyDone",
+        "partlyDone",
+        "done",
+    ]
+)
+#: What a restore step's query writes when nothing stands in the step's way.
+_READY = "ready"
+#: How a restore step's query ends: with the word or document its ``answer`` returns, or
+#: with the word for a login that failed. Any other error ends ``mongosh``.
+_ANSWER_TAIL = (
+    "try {\n"
+    "  write(answer());\n"
+    "} catch (error) {\n"
+    f"  if (error.code !== {_AUTHENTICATION_FAILED}) throw error;\n"
+    f'  write("{StepReport.LOGIN_FAILED}");\n'
+    "}\n"
+)
+#: The part of a query that opens the primary wherever the step runs, or ``null`` when the
+#: member answers and knows none.
+_PRIMARY_QUERY = (
+    f"{_CONNECT_QUERY}"
+    f"{_QUERY_TOOLS}"
+    "const openPrimary = () => {\n"
+    "  try {\n"
+    f'    return connect("{_PRIMARY_READ_OPTIONS}");\n'
+    "  } catch (error) {\n"
+    f"    if (error.code === {_AUTHENTICATION_FAILED}) throw error;\n"
+    '    const hello = helloOf(connect("directConnection=true"));\n'
+    "    if (!hello.setName || hello.primary) throw error;\n"
+    "    return null;\n"
+    "  }\n"
+    "};\n"
+)
+#: The part of a query that reads PBM's restore commands and locks. The commands are read
+#: before the records, so one an agent takes meanwhile counts as taken. A command waits
+#: while it has no record and is not settled.
+_RESTORES_QUERY = (
+    "const secondsOf = (time) => (time ? time.getHighBitsUnsigned() || null : null);\n"
+    "const idOf = (value) =>\n"
+    "  (/^[0-9a-f]{24}$/.test(String(value)) ? String(value) : null);\n"
+    "const commandsOf = (admin) => {\n"
+    '  const sent = admin.getCollection("pbmCmd").find({cmd: "restore"},\n'
+    '    {ts: 1, "restore.name": 1, "restore.backupName": 1}).toArray();\n'
+    '  const recorded = new Set(admin.getCollection("pbmRestores")\n'
+    "    .find({}, {_id: 0, name: 1}).toArray().map((record) => record.name));\n"
+    "  return sent.map((command) => ({id: idOf(command._id), name: command.restore.name,\n"
+    "    backup: command.restore.backupName || null, sent_at: whole(command.ts),\n"
+    "    has_record: recorded.has(command.restore.name)}))\n"
+    "    .sort((a, b) => b.sent_at - a.sent_at);\n"
+    "};\n"
+    "const isWaiting = (command) => !command.has_record\n"
+    f'  && !(process.env.{_QUERY_SETTLED_VAR} ?? "").split(",").includes(command.id);\n'
+    "const locksOf = (admin) => {\n"
+    "  const fields = {_id: 0, type: 1, replset: 1, node: 1, opid: 1, hb: 1};\n"
+    '  const held = admin.getCollection("pbmLock").find({}, fields).toArray()\n'
+    '    .concat(admin.getCollection("pbmLockOp").find({}, fields).toArray());\n'
+    "  return held.map((lock) => ({id: idOf(lock.opid), type: lock.type,\n"
+    "    replica_set: lock.replset || null, node: lock.node || null,\n"
+    "    heartbeat_at: secondsOf(lock.hb) ?? 0}));\n"
+    "};\n"
+    "const clusterTimeOf = (from) => secondsOf(helloOf(from).$clusterTime.clusterTime);\n"
+)
+#: The part of a query that reads whether the server blocks users' writes.
+_WRITE_MODE_QUERY = (
+    "const modeOf = (admin) =>\n"
+    "  whole(admin.adminCommand({serverStatus: 1}).repl?.userWriteBlockMode);\n"
+)
+#: What :data:`~app.extensions.apps.shared.om.pbm.PBM_RESTORE_ERRORS` finds, in order, and
+#: the pattern whose group names the namespace an error is about.
+_RESTORE_ERRORS = json.dumps(
+    [{"code": error.code, "pattern": error.pattern} for error in PBM_RESTORE_ERRORS]
+)
+_NAMESPACE_ERROR = json.dumps(
+    next(
+        error.pattern
+        for error in PBM_RESTORE_ERRORS
+        if error.code is PbmRestoreErrorCode.NAMESPACE_FAILED
+    )
+)
+#: The query the state step runs (:func:`build_restore_state_script`). Of a record only the
+#: named fields are read, as it can hold parts of users' transactions, and its error leaves
+#: the server's answer only as a code and the namespace it names.
+_RESTORE_STATE_QUERY = (
+    f"{_PRIMARY_QUERY}"
+    f"{_RESTORES_QUERY}"
+    f"{_WRITE_MODE_QUERY}"
+    f"const errors = {_RESTORE_ERRORS};\n"
+    f"const namespaceError = new RegExp({_NAMESPACE_ERROR});\n"
+    f"const dropped = {_DROPPED_STAGES};\n"
+    "const recordOf = (record) => {\n"
+    "  const parts = [record, ...(record.replsets ?? [])];\n"
+    "  const stages = parts.concat(parts.flatMap((part) => part.conditions ?? []));\n"
+    "  const error = stages.map((stage) => stage.error).find((found) => found) ?? null;\n"
+    '  const known = errors.find(({pattern}) => new RegExp(pattern).test(error ?? ""));\n'
+    '  const namespace = (error ?? "").match(namespaceError)?.[1] ?? null;\n'
+    "  return {id: idOf(record.opid), name: record.name, backup: record.backup || null,\n"
+    "    type: record.type || null,\n"
+    '    status: /^[A-Za-z]{1,20}$/.test(record.status) ? record.status : "unknown",\n'
+    "    started_at: whole(record.start_ts), changed_at: whole(record.last_transition_ts),\n"
+    "    heartbeat_at: secondsOf(record.hb),\n"
+    "    data_dropped: stages.some((stage) => dropped.includes(stage.status)),\n"
+    f'    error_code: error && (known?.code ?? "{PbmRestoreErrorCode.FAILED}"),\n'
+    f"    error_namespace: namespace && namespace.length <= {MAX_PBM_TEXT}\n"
+    "      ? namespace : null};\n"
+    "};\n"
+    "const recordsOf = (admin) => {\n"
+    "  const fields = {_id: 0, opid: 1, name: 1, backup: 1, type: 1, status: 1, error: 1,\n"
+    "    hb: 1, start_ts: 1, last_transition_ts: 1, conditions: 1,\n"
+    '    "replsets.status": 1, "replsets.error": 1, "replsets.conditions": 1};\n'
+    '  const found = admin.getCollection("pbmRestores");\n'
+    f"  const newest = found.find({{}}, fields).sort({{start_ts: -1}}).limit({_RECORDS_MAX})\n"
+    "    .toArray();\n"
+    f"  const name = process.env.{_QUERY_NAME_VAR};\n"
+    "  const named = !name || newest.some((record) => record.name === name)\n"
+    "    ? [] : found.find({name: name}, fields).toArray();\n"
+    "  return newest.concat(named).map(recordOf);\n"
+    "};\n"
+    "const answer = () => {\n"
+    "  const conn = openPrimary();\n"
+    f'  if (conn === null) return "{_NO_PRIMARY}";\n'
+    "  const before = helloOf(conn);\n"
+    '  const admin = conn.getDB("admin");\n'
+    "  const commands = commandsOf(admin);\n"
+    "  const records = recordsOf(admin);\n"
+    "  const locks = locksOf(admin);\n"
+    f"{_MEMBERS_QUERY}"
+    f"{_CLIENTS_QUERY}"
+    "  const mode = modeOf(admin);\n"
+    "  const after = helloOf(conn);\n"
+    f'  if (!isSame(before, after)) return "{_NO_PRIMARY}";\n'
+    "  return text({member: after.me, replica_set: after.setName,\n"
+    "    cluster_time: clusterTimeOf(conn),\n"
+    f"    commands: commands.slice(0, {_COMMANDS_MAX}),\n"
+    f"    commands_truncated: commands.length > {_COMMANDS_MAX},\n"
+    "    records: records, locks: locks, members: members, write_block_mode: mode,\n"
+    "    clients: listedClients,\n"
+    "    clients_truncated: clients !== null && listedClients.length < clients.length,\n"
+    "    client_connections: clients && sum(clients), connections_left_out: leftOut});\n"
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: The query the start step runs before it sends a restore: whether the member is the
+#: primary, its own agent is well and alive, and no earlier restore waits.
+_RESTORE_READY_QUERY = (
+    f"{_CONNECT_QUERY}"
+    f"{_QUERY_TOOLS}"
+    f"{_RESTORES_QUERY}"
+    "const answer = () => {\n"
+    '  const conn = connect("directConnection=true");\n'
+    "  const hello = helloOf(conn);\n"
+    f'  if (!hello.isWritablePrimary) return "{StepReport.NOT_PRIMARY}";\n'
+    '  const admin = conn.getDB("admin");\n'
+    '  const agent = admin.getCollection("pbmAgents").findOne({n: hello.me},\n'
+    '    {hb: 1, "pbms.ok": 1, "nodes.ok": 1, "stors.ok": 1});\n'
+    "  const ready = agent && agent.pbms?.ok && agent.nodes?.ok && agent.stors?.ok\n"
+    f"    && clusterTimeOf(conn) - secondsOf(agent.hb) <= {_HEARTBEAT_MAX_S};\n"
+    f'  if (!ready) return "{StepReport.AGENT_NOT_READY}";\n'
+    f'  return commandsOf(admin).some(isWaiting) ? "{StepReport.RESTORE_WAITING}"\n'
+    f'    : "{_READY}";\n'
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: The query the restart step runs before it kills an agent: whether any PBM operation is
+#: alive, or a restore waits that the new agent could still take.
+_RESTART_READY_QUERY = (
+    f"{_PRIMARY_QUERY}"
+    f"{_RESTORES_QUERY}"
+    "const answer = () => {\n"
+    "  const conn = openPrimary();\n"
+    f'  if (conn === null) return "{_NO_PRIMARY}";\n'
+    '  const admin = conn.getDB("admin");\n'
+    "  const locks = locksOf(admin);\n"
+    "  const now = clusterTimeOf(conn);\n"
+    f"  if (locks.some((lock) => now - lock.heartbeat_at <= {_HEARTBEAT_MAX_S})) {{\n"
+    f'    return "{StepReport.PBM_BUSY_ELSEWHERE}";\n'
+    "  }\n"
+    f'  return commandsOf(admin).some(isWaiting) ? "{StepReport.RESTORE_WAITING}"\n'
+    f'    : "{_READY}";\n'
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: The query the withdraw step runs: it deletes the commands of one restore by its exact
+#: name and reads back. The delete runs when there is none too, as only it proves that most
+#: members know of an earlier one.
+_WITHDRAW_QUERY = (
+    f"{_PRIMARY_QUERY}"
+    f"{_RESTORES_QUERY}"
+    f"const name = process.env.{_QUERY_NAME_VAR};\n"
+    'const named = {cmd: "restore", "restore.name": name};\n'
+    "const answer = () => {\n"
+    "  const conn = openPrimary();\n"
+    f'  if (conn === null) return "{_NO_PRIMARY}";\n'
+    '  const commands = conn.getDB("admin").getCollection("pbmCmd");\n'
+    '  const records = conn.getDB("admin").getCollection("pbmRestores");\n'
+    f'  if (records.countDocuments({{name: name}}) > 0) return "{StepReport.RESTORE_STARTED}";\n'
+    "  const found = commands.find(named, {_id: 1}).toArray();\n"
+    "  let deleted = 0;\n"
+    "  try {\n"
+    "    deleted = whole(commands.deleteMany(named, {writeConcern:\n"
+    f'      {{w: "majority", wtimeout: {_MAJORITY_WAIT_MS}}}}}).deletedCount);\n'
+    "  } catch (error) {\n"
+    f"    return error.code === {_ILLEGAL_OPERATION}\n"
+    f'      ? "{StepReport.WITHDRAW_UNSUPPORTED}" : "{StepReport.WITHDRAW_FAILED}";\n'
+    "  }\n"
+    f'  if (commands.countDocuments(named) > 0) return "{StepReport.WITHDRAW_FAILED}";\n'
+    f'  if (records.countDocuments({{name: name}}) > 0) return "{StepReport.RESTORE_STARTED}";\n'
+    "  return text({deleted: deleted, id: found.length ? idOf(found[0]._id) : null});\n"
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: The query the write block step runs. The right to switch is read from the login's own
+#: privileges, so a refusal is told apart from a failure.
+_WRITE_BLOCK_QUERY = (
+    f"{_PRIMARY_QUERY}"
+    f"{_WRITE_MODE_QUERY}"
+    "const answer = () => {\n"
+    "  const conn = openPrimary();\n"
+    f'  if (conn === null) return "{_NO_PRIMARY}";\n'
+    '  const admin = conn.getDB("admin");\n'
+    "  const before = modeOf(admin);\n"
+    "  const parameter = {getParameter: 1, featureCompatibilityVersion: 1};\n"
+    "  const fcv = admin.adminCommand(parameter).featureCompatibilityVersion.version;\n"
+    "  const privileges = admin.runCommand({connectionStatus: 1, showPrivileges: true})\n"
+    "    .authInfo.authenticatedUserPrivileges;\n"
+    "  const may = privileges.some(({resource, actions}) =>\n"
+    "    (resource.cluster || resource.anyResource)\n"
+    '      && (actions.includes("setUserWriteBlockMode") || actions.includes("anyAction")));\n'
+    f"  const canSwitch = before !== null && parseFloat(fcv) >= {_WRITE_BLOCK_FCV} && may;\n"
+    f"  const action = process.env.{_QUERY_ACTION_VAR};\n"
+    "  let after = before;\n"
+    f'  if (action !== "{WriteBlockAction.READ}") {{\n'
+    f'    if (!canSwitch) return "{StepReport.WRITE_BLOCK_UNAVAILABLE}";\n'
+    f'    const on = action === "{WriteBlockAction.ON}";\n'
+    "    if (before > 1 !== on) {\n"
+    "      try {\n"
+    "        admin.adminCommand({setUserWriteBlockMode: 1, global: on});\n"
+    "        after = modeOf(admin);\n"
+    "      } catch (error) {\n"
+    "        after = null;\n"
+    "      }\n"
+    f'      if (after === null || after > 1 !== on) return "{StepReport.WRITE_BLOCK_FAILED}";\n'
+    "    }\n"
+    "  }\n"
+    "  return text({mode_before: before, mode: after, can_switch: canSwitch});\n"
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: The query the user step runs, on the member itself, as the command carries the password.
+#: It ends with a login of that user over a connection of its own.
+_USER_QUERY = (
+    f"{_CONNECT_QUERY}"
+    f"{_QUERY_TOOLS}"
+    f"const user = process.env.{_QUERY_NAME_VAR};\n"
+    f"const password = process.env.{_QUERY_PASSWORD_VAR};\n"
+    f"const change = {{pwd: password, roles: JSON.parse(process.env.{_QUERY_ROLES_VAR}),\n"
+    f'  writeConcern: {{w: "majority", wtimeout: {_MAJORITY_WAIT_MS}}}}};\n'
+    "const answer = () => {\n"
+    '  const conn = connect("directConnection=true");\n'
+    f'  if (!helloOf(conn).isWritablePrimary) return "{StepReport.NOT_PRIMARY}";\n'
+    '  const admin = conn.getDB("admin");\n'
+    "  let created = false;\n"
+    "  try {\n"
+    '    const found = admin.runCommand({usersInfo: {user: user, db: "admin"}}).users;\n'
+    "    created = found.length === 0;\n"
+    "    admin.runCommand(created ? {createUser: user, ...change}\n"
+    "      : {updateUser: user, ...change});\n"
+    '    const own = new Mongo(uri.replace(/^(mongodb:[/][/])[^@]*@([^?]*).*$/, "$1$2")\n'
+    f'      + "?directConnection=true&appName={_INVENTORY_APP_NAME}");\n'
+    '    own.getDB("admin").auth(user, password);\n'
+    "  } catch (error) {\n"
+    f'    return "{StepReport.USERS_NOT_RESTORED}";\n'
+    "  }\n"
+    "  return text({username: user, created: created});\n"
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: How long the restart step waits for a killed agent to be gone, in seconds.
+_AGENT_KILL_WAIT_S = 30
 
-    The password is percent-encoded whole, so no character of it ends the userinfo
+
+def connection_uri(
+    password: SecretStr, port: int, username: str = PBM_USER
+) -> SecretStr:
+    """Return the connection string of a user on a member, by default its agent's.
+
+    The user and password are percent-encoded whole, so no character of it ends the userinfo
     or the YAML quoting it is written in. The path names no database, since PBM
     restores only that database when one is named, and there is no
     ``directConnection``.
 
-    :param password: The PBM user's password.
+    :param password: The user's password.
     :param port: The port the member's mongod listens on.
-    :return: ``mongodb://om_pbm:<password>@localhost:<port>/?authSource=admin``.
+    :param username: The user, in ``admin``.
+    :return: ``mongodb://<username>:<password>@localhost:<port>/?authSource=admin``.
     """
+    user = quote(username, safe="")
     encoded = quote(password.get_secret_value(), safe="")
-    return SecretStr(
-        f"mongodb://{PBM_USER}:{encoded}@localhost:{port}/?authSource=admin"
-    )
+    return SecretStr(f"mongodb://{user}:{encoded}@localhost:{port}/?authSource=admin")
 
 
 def _preamble(nonce: str) -> str:
@@ -2032,10 +2415,11 @@ def _reduce_errors() -> str:
     )
 
 
-def _backup_head(nonce: str) -> str:
+def _backup_head(nonce: str, connection: str | None = None) -> str:
     """Return the lines every backup step's body starts with.
 
     :param nonce: The dispatch's nonce.
+    :param connection: Bash that sets ``uri``, or ``None`` to read the agent's string.
     :return: The preamble, bash's own temporary files moved to the private directory,
         ``uri`` read, and the functions that print what ``pbm`` answered. ``section``
         prints a file between two reports, withholding one that holds the connection
@@ -2054,7 +2438,7 @@ def _backup_head(nonce: str) -> str:
     return (
         f"{_preamble(nonce)}"
         "TMPDIR=$work\n"
-        f"{_read_connection()}"
+        f"{_read_connection() if connection is None else connection}"
         "password=${uri#*://}\n"
         "password=${password%%@*}\n"
         "password=${password#*:}\n"
@@ -2088,7 +2472,7 @@ def _backup_head(nonce: str) -> str:
         '    printf \'{"Error":"%s"}\\n\' "$known" > "$work/answer.out"\n'
         '  elif [ "$1" -ne 0 ]; then\n'
         '    : > "$work/answer.out"\n'
-        '    re=\'^\\{"name":"([0-9TZ:-]+)"\'\n'
+        '    re=\'^\\{"name":"([0-9TZ:.-]+)"\'\n'
         "    if [[ $line =~ $re ]]; then\n"
         '      printf \'{"name":"%s"}\\n\' "${BASH_REMATCH[1]}" > "$work/answer.out"\n'
         "    fi\n"
@@ -2298,6 +2682,22 @@ def build_manifest_script(
     )
 
 
+def _stop_on(name: str, stops: Mapping[str, StepReport]) -> str:
+    """Return the bash that stops a step whose query wrote a word in place of a document.
+
+    :param name: The query's name, as :func:`_run_query` was given it.
+    :param stops: The report for each word.
+    :return: The bash.
+    """
+    return "".join(
+        f'if grep -qx {word} "$work/{name}.json"; then\n'
+        f"  report {report}\n"
+        "  exit 1\n"
+        "fi\n"
+        for word, report in stops.items()
+    )
+
+
 def build_cluster_inventory_script(*, nonce: str) -> str:
     """Render the ``cluster_inventory`` step's body.
 
@@ -2317,15 +2717,12 @@ def build_cluster_inventory_script(*, nonce: str) -> str:
         :attr:`StepReport.INVENTORY_TIMED_OUT` when it took too long.
     """
     query = _run_query("inventory", _INVENTORY_QUERY, StepReport.INVENTORY_UNREADABLE)
-    stops = "".join(
-        f'if grep -qx {word} "$work/inventory.json"; then\n'
-        f"  report {report}\n"
-        "  exit 1\n"
-        "fi\n"
-        for word, report in (
-            (_NO_PRIMARY, StepReport.NO_PRIMARY),
-            (_TIMED_OUT, StepReport.INVENTORY_TIMED_OUT),
-        )
+    stops = _stop_on(
+        "inventory",
+        {
+            _NO_PRIMARY: StepReport.NO_PRIMARY,
+            _TIMED_OUT: StepReport.INVENTORY_TIMED_OUT,
+        },
     )
     return (
         f"{_backup_head(nonce)}"
@@ -2334,4 +2731,293 @@ def build_cluster_inventory_script(*, nonce: str) -> str:
         f"{stops}"
         f'section "$work/inventory.json" {StepReport.INVENTORY_BEGIN} '
         f"{StepReport.INVENTORY_END}\n"
+    )
+
+
+#: The words a restore step's query can write in place of a document, each its report.
+_QUERY_STOPS: Mapping[str, StepReport] = {
+    report.value: report
+    for report in (
+        StepReport.NO_PRIMARY,
+        StepReport.NOT_PRIMARY,
+        StepReport.LOGIN_FAILED,
+        StepReport.AGENT_NOT_READY,
+        StepReport.RESTORE_WAITING,
+        StepReport.RESTORE_STARTED,
+        StepReport.WITHDRAW_UNSUPPORTED,
+        StepReport.WITHDRAW_FAILED,
+        StepReport.PBM_BUSY_ELSEWHERE,
+        StepReport.WRITE_BLOCK_UNAVAILABLE,
+        StepReport.WRITE_BLOCK_FAILED,
+        StepReport.USERS_NOT_RESTORED,
+    )
+}
+
+
+def _ask(query: str, *, env: str = "") -> str:
+    """Return the bash that runs a restore step's query and stops on its word.
+
+    :param query: The query, one ending with :data:`_ANSWER_TAIL`.
+    :param env: As :func:`_run_query` takes it.
+    :return: Bash that leaves the query's document in ``$work/restore.json``.
+    """
+    return (
+        f"{_run_query('restore', query, StepReport.CLUSTER_UNREADABLE, env=env)}"
+        f"{_stop_on('restore', _QUERY_STOPS)}"
+    )
+
+
+def _ask_ready(query: str, settled_commands: Sequence[str]) -> str:
+    """Return the bash that goes on only when a query found nothing in the way.
+
+    :param query: The query, one that writes :data:`_READY`.
+    :param settled_commands: The ids of the waiting commands to pass over.
+    :return: The bash.
+    """
+    settled = shlex.quote(",".join(settled_commands))
+    return (
+        f"{_ask(query, env=f'{_QUERY_SETTLED_VAR}={settled} ')}"
+        f'if ! grep -qx {_READY} "$work/restore.json"; then\n'
+        f"  report {StepReport.CLUSTER_UNREADABLE}\n"
+        "  exit 1\n"
+        "fi\n"
+    )
+
+
+#: How the body of a restore step that asks one query ends.
+_ANSWER_SECTION = (
+    f'section "$work/restore.json" {StepReport.RESULT_BEGIN} {StepReport.RESULT_END}\n'
+)
+
+
+def build_restore_start_script(
+    *, nonce: str, name: str, settled_commands: Sequence[str]
+) -> str:
+    """Render the ``pbm_restore_start`` step's body.
+
+    Stops with nothing sent unless the member is the primary, its own agent is alive and
+    no restore waits but the settled ones (:data:`_RESTORE_READY_QUERY`). Then it runs
+    ``pbm restore`` once and prints its answer, with the member's clock before and after,
+    as PBM names the restore and dates its command by it. Re-running sends another one.
+
+    :param nonce: The dispatch's nonce.
+    :param name: The backup's name, validated as a time.
+    :param settled_commands: The ids of the waiting commands no agent can take any more.
+    :return: The body.
+    """
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_require_mongosh()}"
+        f"{_ask_ready(_RESTORE_READY_QUERY, settled_commands)}"
+        f"{_name_backup(name)}"
+        f"{_run_pbm('restore "$1" --yes', 'name', timed=True)}"
+        f"{_BACKUP_TAIL}"
+    )
+
+
+def build_restore_state_script(*, nonce: str, name: str | None) -> str:
+    """Render the ``restore_state`` step's body, which only reads, from the primary.
+
+    :param nonce: The dispatch's nonce.
+    :param name: The restore to report however old it is, or ``None``.
+    :return: The body.
+    """
+    env = f"{_QUERY_NAME_VAR}={shlex.quote(name or '')} "
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_require_mongosh()}"
+        f"{_ask(_RESTORE_STATE_QUERY, env=env)}"
+        f"{_ANSWER_SECTION}"
+    )
+
+
+def build_withdraw_script(*, nonce: str, name: str) -> str:
+    """Render the ``pbm_restore_withdraw`` step's body.
+
+    :param nonce: The dispatch's nonce.
+    :param name: The restore's name, validated as a time.
+    :return: The body.
+    """
+    env = f"{_QUERY_NAME_VAR}={shlex.quote(name)} "
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_require_mongosh()}"
+        f"{_ask(_WITHDRAW_QUERY, env=env)}"
+        f"{_ANSWER_SECTION}"
+    )
+
+
+def build_write_block_script(
+    *, nonce: str, action: WriteBlockAction, own_login: bool
+) -> str:
+    """Render the ``write_block`` step's body.
+
+    :param nonce: The dispatch's nonce.
+    :param action: What to do.
+    :param own_login: Whether the step logs in with a string of its own, which the body
+        reads from :data:`CREDENTIAL_VAR`, rather than with the agent's.
+    :return: The body.
+    """
+    connection = f"uri=${CREDENTIAL_VAR}\n" if own_login else None
+    return (
+        f"{_backup_head(nonce, connection)}"
+        f"{_require_mongosh()}"
+        f"{_ask(_WRITE_BLOCK_QUERY, env=f'{_QUERY_ACTION_VAR}={action} ')}"
+        f"{_ANSWER_SECTION}"
+    )
+
+
+def build_users_upsert_script(
+    *, nonce: str, username: str, roles: Sequence[RoleGrant]
+) -> str:
+    """Render the ``users_upsert`` step's body.
+
+    The password reaches one ``mongosh``, in its environment, which sends it to the
+    member's own mongod alone.
+
+    :param nonce: The dispatch's nonce.
+    :param username: The user to create or change.
+    :param roles: All the roles it is to have.
+    :return: The body, reading the user's password from :data:`CREDENTIAL_VAR`.
+    """
+    granted = json.dumps([role.model_dump() for role in roles])
+    env = (
+        f"{_QUERY_NAME_VAR}={shlex.quote(username)} "
+        f"{_QUERY_ROLES_VAR}={shlex.quote(granted)} "
+        f"{_QUERY_PASSWORD_VAR}=${CREDENTIAL_VAR} "
+    )
+    return (
+        f"{_backup_head(nonce)}"
+        f"{_require_mongosh()}"
+        f"{_ask(_USER_QUERY, env=env)}"
+        f"{_ANSWER_SECTION}"
+    )
+
+
+def _agent_process() -> str:
+    """Return the bash functions that find pbm-agent's processes.
+
+    :return: Bash defining ``read_agent``, which sets ``pid``, the unit's main process or
+        ``0``, ``started`` and ``order``, the wall-clock time and the monotonic
+        microseconds systemd recorded at its start, and ``state``, the unit's, and fails
+        when ``systemctl`` does; ``ticks``, which prints when a process started, by the
+        kernel, and nothing for one that is gone; and ``count_others``, which sets
+        ``others`` to the number of other pbm-agent processes, ended ones aside. They read
+        with ``cat``, as a ``$(<file)`` that fails ends a script under ``set -e`` even
+        before ``||``, and a process can end at any time.
+    """
+    return (
+        "read_agent() {\n"
+        "  local shown key value stamp=\n"
+        "  pid='' started='' order='' state=''\n"
+        "  shown=$(LC_ALL=C TZ=UTC systemctl show -p MainPID -p ActiveState -p SubState "
+        "-p ExecMainStartTimestamp -p ExecMainStartTimestampMonotonic "
+        f"{AGENT_UNIT} 2>/dev/null) || return 1\n"
+        "  while IFS='=' read -r key value; do\n"
+        "    case $key in\n"
+        "      MainPID) pid=$value ;;\n"
+        "      ActiveState) state=$value$state ;;\n"
+        "      SubState) state=$state:$value ;;\n"
+        "      ExecMainStartTimestamp) stamp=$value ;;\n"
+        "      ExecMainStartTimestampMonotonic) order=$value ;;\n"
+        "    esac\n"
+        '  done <<<"$shown"\n'
+        "  case $pid in '' | *[!0-9]*) return 1 ;; esac\n"
+        "  case $order in '' | *[!0-9]*) order=0 ;; esac\n"
+        '  if [ "$pid" -ne 0 ] && [ -n "$stamp" ]; then\n'
+        '    started=$(LC_ALL=C date -u -d "$stamp" +%s 2>/dev/null) || started=\n'
+        "  fi\n"
+        "}\n"
+        "ticks() {\n"
+        "  local line\n"
+        '  line=$(cat -- "/proc/$1/stat" 2>/dev/null) || return 0\n'
+        '  read -r -a line <<<"${line##*) }"\n'
+        "  printf '%s' \"${line[19]}\"\n"
+        "}\n"
+        "count_others() {\n"
+        "  local process comm status\n"
+        "  others=0\n"
+        "  for process in /proc/[0-9]*; do\n"
+        '    comm=$(cat -- "$process/comm" 2>/dev/null) || continue\n'
+        '    [ "$comm" = pbm-agent ] || continue\n'
+        '    [ "${process#/proc/}" != "$pid" ] || continue\n'
+        '    status=$(cat -- "$process/status" 2>/dev/null) || continue\n'
+        "    case $status in *State:*Z\\ \\(zombie*) continue ;; esac\n"
+        "    others=$((others + 1))\n"
+        "  done\n"
+        "}\n"
+    )
+
+
+def build_agent_restart_script(
+    *, nonce: str, action: PbmAgentAction, settled_commands: Sequence[str]
+) -> str:
+    """Render the ``pbm_agent_restart`` step's body.
+
+    A reading asks systemd alone. A restart first asks the primary whether it may
+    (:data:`_RESTART_READY_QUERY`), then kills the agent with ``SIGKILL``, which ends a
+    frozen process without letting it go on, where a plain restart would wake it first.
+    It counts only when that process is gone and the unit keeps another one, started
+    later, for :data:`_AGENT_SETTLE_S` seconds, with no pbm-agent beside it.
+
+    :param nonce: The dispatch's nonce.
+    :param action: What to do.
+    :param settled_commands: The ids of the waiting commands no agent can take any more.
+    :return: The body.
+    """
+    restart = action is PbmAgentAction.RESTART
+    head = (
+        f"{_backup_head(nonce)}"
+        f"{_require_mongosh()}"
+        f"{_ask_ready(_RESTART_READY_QUERY, settled_commands)}"
+        if restart
+        else _preamble(nonce)
+    )
+    replace = (
+        "previous=$pid previous_started=$started previous_order=$order\n"
+        'previous_ticks=$(ticks "$previous")\n'
+        f"not_restarted() {{ report {StepReport.AGENT_NOT_RESTARTED}; exit 1; }}\n"
+        'if [ "$previous" -ne 0 ]; then\n'
+        f"  systemctl kill -s SIGKILL {AGENT_UNIT} >/dev/null 2>&1 || true\n"
+        f"  for ((i = 0; i < {_AGENT_KILL_WAIT_S}; i++)); do\n"
+        '    if [ "$(ticks "$previous")" != "$previous_ticks" ]; then break; fi\n'
+        "    sleep 1\n"
+        "  done\n"
+        '  if [ "$(ticks "$previous")" = "$previous_ticks" ]; then not_restarted; fi\n'
+        "fi\n"
+        f"systemctl reset-failed {AGENT_UNIT} >/dev/null 2>&1 || true\n"
+        f"systemctl start --no-block {AGENT_UNIT} >/dev/null 2>&1 || true\n"
+        "replaced() {\n"
+        '  read_agent && [ "$state" = active:running ] && [ "$pid" -ne 0 ] '
+        '&& [ -n "$started" ] && [ "$order" -gt "$previous_order" ] '
+        '&& [ "$pid:$(ticks "$pid")" != "$previous:$previous_ticks" ]\n'
+        "}\n"
+        f"for ((i = 0; i < {_AGENT_START_WAIT_S}; i++)); do\n"
+        "  if replaced; then break; fi\n"
+        "  sleep 1\n"
+        "done\n"
+        "replaced || not_restarted\n"
+        "settled=$pid\n"
+        f"sleep {_AGENT_SETTLE_S}\n"
+        "replaced || not_restarted\n"
+        'if [ "$pid" != "$settled" ]; then not_restarted; fi\n'
+        "count_others\n"
+        'if [ "$others" -ne 0 ]; then not_restarted; fi\n'
+        if restart
+        else "previous=0 previous_started=\ncount_others\n"
+    )
+    return (
+        f"{head}"
+        f"{_agent_process()}"
+        "read_agent\n"
+        f"{replace}"
+        "number() { case $1 in '' | 0) printf null ;; *) printf '%s' \"$1\" ;; esac; }\n"
+        "running=true\n"
+        'if [ "$pid" -eq 0 ]; then running=false; fi\n'
+        f"report {StepReport.RESULT_BEGIN}\n"
+        'printf \'{"running":%s,"pid":%s,"started_at":%s,"other_processes":%s,'
+        '"read_at":%s,"previous_pid":%s,"previous_started_at":%s}\\n\' "$running" '
+        '"$(number "$pid")" "$(number "$started")" "$others" "$(date +%s)" '
+        '"$(number "$previous")" "$(number "$previous_started")"\n'
+        f"report {StepReport.RESULT_END}\n"
     )

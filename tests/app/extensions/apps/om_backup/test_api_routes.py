@@ -95,6 +95,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     KEY_ID,
     PASSWORD,
     plain_body,
+    restore_body,
     SECRET_KEY,
     STORAGE_PATH,
 )
@@ -470,6 +471,25 @@ class TestDispatch:
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
         assert [error["loc"][-1] for error in response.json()["detail"]] == ["secret"]
         assert short not in response.text
+        dispatched.assert_not_awaited()
+
+    @pytest.mark.parametrize("password", ["", "Zq7~" * 257, "Zq7~\t"])
+    def test_a_refused_users_password_is_not_described(
+        self, admin_user: CasdoorUser, session: AsyncSession, password: str
+    ) -> None:
+        """Answer the same 422 for every such password, with no word on its length."""
+        body = restore_body(BackupStepKind.USERS_UPSERT, secret=password)
+        with patch(_DISPATCH, accepted()) as dispatched:
+            response = _client(admin_user, session, fake_tasks_api()).post(
+                f"{BASE}/host-steps", json=body
+            )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+        (error,) = response.json()["detail"]
+        assert error["loc"][-1] == "secret"
+        assert error["msg"] == "Value error, MongoDB would not take the password"
+        assert error.keys() <= {"type", "loc", "msg", "ctx", "url"}
+        assert "Zq7~" not in response.text
         dispatched.assert_not_awaited()
 
     @pytest.mark.parametrize(

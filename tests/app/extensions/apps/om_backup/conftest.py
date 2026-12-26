@@ -87,6 +87,31 @@ BACKUP_PARAMS: Mapping[BackupStepKind, Mapping[str, str | int]] = {
         "last_write_ts": LAST_WRITE_TS,
     },
 }
+#: The restore every body of a step on one restore names, as PBM names one, and the id of
+#: a waiting command.
+RESTORE_NAME = "2026-12-26T10:31:07.178024080Z"
+COMMAND_ID = "6b2f907744b342833bed0ab7"
+#: The user every ``users_upsert`` body names, with a password shorter than PMM's own.
+USER_NAME = "it's a.user"
+USER_PASSWORD = "Zq7~"
+#: The parameters each restore step takes beyond the member's OS.
+RESTORE_PARAMS: Mapping[BackupStepKind, Mapping[str, Any]] = {
+    BackupStepKind.PBM_RESTORE_START: {
+        "name": BACKUP_NAME,
+        "settled_commands": [COMMAND_ID],
+    },
+    BackupStepKind.RESTORE_STATE: {"name": RESTORE_NAME},
+    BackupStepKind.PBM_RESTORE_WITHDRAW: {"name": RESTORE_NAME},
+    BackupStepKind.PBM_AGENT_RESTART: {
+        "action": "restart",
+        "settled_commands": [COMMAND_ID],
+    },
+    BackupStepKind.WRITE_BLOCK: {"action": "on", "login": None},
+    BackupStepKind.USERS_UPSERT: {
+        "username": USER_NAME,
+        "roles": [{"role": "readWrite", "db": "shop"}],
+    },
+}
 #: The line the agents step's query wrote on a three-member replica set with no PBM
 #: storage configuration, read from a secondary; recorded with PBM 2.17.0.
 AGENTS_UNCONFIGURED = (
@@ -217,3 +242,16 @@ def backup_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]:
         ),
         **overrides,
     }
+
+
+def restore_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]:
+    """Build a valid body of one restore step, with fields overridden.
+
+    :param step_kind: The step, one of :data:`RESTORE_PARAMS`.
+    :param overrides: Fields to replace.
+    :return: The JSON-shaped body.
+    """
+    body = plain_body(step_kind, params={"os": "rocky", **RESTORE_PARAMS[step_kind]})
+    if step_kind is BackupStepKind.USERS_UPSERT:
+        body["secret"] = USER_PASSWORD
+    return body | {"kind": PbmOperationKind.RESTORE_RUN.value, **overrides}

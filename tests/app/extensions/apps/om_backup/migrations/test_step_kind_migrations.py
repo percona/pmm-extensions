@@ -91,6 +91,19 @@ REVISIONS = [
         added=(BackupStepKind.CLUSTER_INVENTORY.name,),
         kept=BackupStepKind.BACKUP_MANIFEST.name,
     ),
+    StepKindRevision(
+        revision="e93b5d1f6c07",
+        previous="7a52e0c9d148",
+        added=(
+            BackupStepKind.PBM_RESTORE_START.name,
+            BackupStepKind.RESTORE_STATE.name,
+            BackupStepKind.PBM_RESTORE_WITHDRAW.name,
+            BackupStepKind.PBM_AGENT_RESTART.name,
+            BackupStepKind.WRITE_BLOCK.name,
+            BackupStepKind.USERS_UPSERT.name,
+        ),
+        kept=BackupStepKind.CLUSTER_INVENTORY.name,
+    ),
 ]
 
 

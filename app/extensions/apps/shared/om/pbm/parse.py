@@ -45,6 +45,7 @@ __all__ = [
     "MIN_SUPPORTED_RELEASE",
     "PBM_BUSY_TEXT",
     "PBM_KNOWN_ERRORS",
+    "PBM_RESTORE_ERRORS",
     "PBM_UNRECOGNIZED_ERROR",
     "RESYNC_INIT_FAILED",
     "RESYNC_SUCCEEDED",
@@ -59,6 +60,8 @@ __all__ = [
     "PbmErrorKind",
     "PbmKnownError",
     "PbmRefusal",
+    "PbmRestoreError",
+    "PbmRestoreErrorCode",
     "PbmRunningOp",
     "PbmStatus",
     "PbmStorageLocation",
@@ -268,6 +271,16 @@ PBM_KNOWN_ERRORS = (
         "get backup meta: not found",
     ),
     PbmKnownError(
+        PbmRefusal.BACKUP_NOT_FOUND,
+        "^backup '[0-9TZ:.-]+' not found$",
+        "get backup meta: not found",
+    ),
+    PbmKnownError(
+        PbmRefusal.NOT_SENT,
+        "^backup '[0-9TZ:.-]+' didn't finish successfully$",
+        "backup didn't finish successfully",
+    ),
+    PbmKnownError(
         PbmRefusal.BACKUP_RUNNING,
         "(^|: )backup is in progress$",
         "backup is in progress",
@@ -304,6 +317,9 @@ PBM_KNOWN_ERRORS = (
             "unable to obtain node info",
             "get operation lock",
             "get cluster time",
+            "get epoch",
+            "get backup data",
+            "backup didn't finish successfully",
             "backup pre-check",
             "backup cannot be deleted",
             "Removing a single incremental backup is not allowed",
@@ -316,6 +332,64 @@ PBM_KNOWN_ERRORS = (
     *(
         PbmKnownError(PbmRefusal.OTHER, error.pattern, error.text)
         for error in _BACKUP_ERRORS
+    ),
+)
+
+
+class PbmRestoreErrorCode(StrEnum):
+    """Name why a restore failed, by the error PBM recorded for it.
+
+    :cvar PRIMARY_CHANGED: The replica set's primary changed during the restore.
+    :cvar STORAGE_LOST: PBM could not read the storage any more.
+    :cvar BACKUP_UNREADABLE: PBM read the backup's files and could not make sense of them.
+    :cvar AGENT_LOST: The agent that ran the restore gave no sign of life. It may still go
+        on.
+    :cvar NAMESPACE_FAILED: The restore of one namespace failed.
+    :cvar FAILED: Any other error.
+    """
+
+    PRIMARY_CHANGED = "primary_changed"
+    STORAGE_LOST = "storage_lost"
+    BACKUP_UNREADABLE = "backup_unreadable"
+    AGENT_LOST = "agent_lost"
+    NAMESPACE_FAILED = "namespace_failed"
+    FAILED = "failed"
+
+
+class PbmRestoreError(NamedTuple):
+    """Name one error PBM records for a restore, by its fixed text.
+
+    :param code: What the error says.
+    :param pattern: The regular expression that finds it in PBM's error text, in the
+        syntax Python and JavaScript share.
+    """
+
+    code: PbmRestoreErrorCode
+    pattern: str
+
+
+#: The errors PBM records for a restore that a reader tells apart, tried in order. PBM
+#: calls an archive corrupt also when it could not download the rest of it, so the storage
+#: comes before the archive. A failed namespace is named in the pattern's group.
+PBM_RESTORE_ERRORS = (
+    PbmRestoreError(
+        PbmRestoreErrorCode.PRIMARY_CHANGED,
+        "InterruptedDueToReplStateChange|NotWritablePrimary|PrimarySteppedDown"
+        "|not (master|primary)",
+    ),
+    PbmRestoreError(PbmRestoreErrorCode.AGENT_LOST, "^lost agent"),
+    PbmRestoreError(
+        PbmRestoreErrorCode.STORAGE_LOST,
+        "SourceReader: |download '|GetObject|exceeded maximum number of attempts"
+        "|get object|storage: ",
+    ),
+    PbmRestoreError(
+        PbmRestoreErrorCode.BACKUP_UNREADABLE,
+        "corruption found in archive|error reading length or terminator",
+    ),
+    PbmRestoreError(
+        PbmRestoreErrorCode.NAMESPACE_FAILED,
+        r"fails: [0-9]+\): ([^.]+\..+?): error restoring",
     ),
 )
 

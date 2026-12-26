@@ -18,15 +18,17 @@
 Each step runs as root through the shared exec-artifact runner, served from this
 app's own scratch directory (:data:`SCRATCH`). :func:`plan_step` builds the step's
 contract, its script body and the non-secret parameters a repeated dispatch key must
-match, and hands a step's secret, the install step's connection string or the
+match, and hands a step's secret, such as the install step's connection string or the
 configure step's document, to the runner on its own, so it reaches the script file
 only and never the argv, the parameters or the dispatch record. A configure step's
 parameters carry the configuration's version, and a shared-directory check step's the
 storage directory, the check's id, its token and the members' numbers, and a step on
 one backup the backup's name and times, so a repeated dispatch key carrying another
-value is refused.
+value is refused. So do a restore's steps their fields, the names of a user and its roles
+among them, never the password that comes with a user.
 """
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import assert_never
@@ -38,6 +40,7 @@ from app.extensions.apps.om_backup.models import (
     BackupStepKind,
     ClusterInventoryStepWrite,
     HostStepWrite,
+    PbmAgentRestartStepWrite,
     PbmAgentsStepWrite,
     PbmBackupStartStepWrite,
     PbmConfigApplyStepWrite,
@@ -45,10 +48,16 @@ from app.extensions.apps.om_backup.models import (
     PbmDescribeBackupStepWrite,
     PbmFsCheckStepWrite,
     PbmInstallStepWrite,
+    PbmRestoreStartStepWrite,
+    PbmRestoreWithdrawStepWrite,
     PbmStatusStepWrite,
     PbmUninstallStepWrite,
+    RestoreStateStepWrite,
+    UsersUpsertStepWrite,
+    WriteBlockStepWrite,
 )
 from app.extensions.apps.om_backup.scripts import (
+    build_agent_restart_script,
     build_agents_script,
     build_backup_start_script,
     build_cluster_inventory_script,
@@ -58,8 +67,13 @@ from app.extensions.apps.om_backup.scripts import (
     build_fs_check_script,
     build_install_script,
     build_manifest_script,
+    build_restore_start_script,
+    build_restore_state_script,
     build_status_script,
     build_uninstall_script,
+    build_users_upsert_script,
+    build_withdraw_script,
+    build_write_block_script,
     connection_uri,
 )
 from app.extensions.apps.shared.om.dispatch import HostStepRequest
@@ -102,13 +116,22 @@ type _BackupStepWrite = (
     | BackupManifestStepWrite
     | ClusterInventoryStepWrite
 )
+#: A request for one step of a restore.
+type _RestoreStepWrite = (
+    PbmRestoreStartStepWrite
+    | RestoreStateStepWrite
+    | PbmRestoreWithdrawStepWrite
+    | PbmAgentRestartStepWrite
+    | WriteBlockStepWrite
+    | UsersUpsertStepWrite
+)
 
 #: Each step's declared contract. Every step runs as root on one member, and every one
-#: but the backup's start converges when repeated: a start under another dispatch key
-#: starts another backup, and one under the same key is answered with the first
-#: submission. The configure step and the backup steps run ``pbm``, and the agents,
-#: configure, manifest and inventory steps ``mongosh``, each of which reads the agent's
-#: connection string from its own environment alone. The shared-directory
+#: but the starts of a backup and of a restore converges when repeated: a start under
+#: another dispatch key starts another one, and one under the same key is answered with
+#: the first submission. The configure step, the backup steps and a restore's start run
+#: ``pbm``, and the agents, configure, manifest, inventory and restore steps ``mongosh``,
+#: each of which reads the connection string from its own environment alone. The shared-directory
 #: check's steps need root to read pbm-agent's unit and drop to its ids, and read no
 #: secret.
 STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
@@ -184,6 +207,38 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
         target_kind=StepTargetKind.MEMBER,
         idempotent=True,
     ),
+    BackupStepKind.PBM_RESTORE_START: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=False,
+        long_running=True,
+        pbm_cli_secret_exception=True,
+    ),
+    BackupStepKind.RESTORE_STATE: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
+    BackupStepKind.PBM_RESTORE_WITHDRAW: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
+    BackupStepKind.PBM_AGENT_RESTART: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
+    BackupStepKind.WRITE_BLOCK: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
+    BackupStepKind.USERS_UPSERT: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
 }
 
 #: How long each step's script may run before it is killed, in seconds: the
@@ -193,7 +248,10 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
 #: seconds; the check's writer and clean-up touch one file each. ``pbm`` waits up to 33
 #: seconds for a backup it started, and for a delete until the files are gone. The
 #: manifest step reads the backup's files, then every collection's indexes, and the
-#: inventory step every collection's indexes.
+#: inventory step every collection's indexes. A restore's steps run one ``mongosh`` query,
+#: which waits up to 30 seconds each for a primary, for the connections and for most
+#: members; its start runs one ``pbm restore`` after that, and a restart waits up to 65
+#: seconds more for the old agent to end and the new one to stay.
 STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_INSTALL_MEMBER: 900,
     BackupStepKind.PBM_UNINSTALL_MEMBER: 600,
@@ -208,6 +266,12 @@ STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_DELETE_BACKUP: 900,
     BackupStepKind.BACKUP_MANIFEST: 600,
     BackupStepKind.CLUSTER_INVENTORY: 600,
+    BackupStepKind.PBM_RESTORE_START: 120,
+    BackupStepKind.RESTORE_STATE: 120,
+    BackupStepKind.PBM_RESTORE_WITHDRAW: 120,
+    BackupStepKind.PBM_AGENT_RESTART: 180,
+    BackupStepKind.WRITE_BLOCK: 120,
+    BackupStepKind.USERS_UPSERT: 120,
 }
 #: How long a check's clean-up may run when it also proves other members' directories,
 #: which it may have to wait for as a read waits for the marker.
@@ -224,8 +288,9 @@ class StepPlan:
     :param request: The step's contract, argv and non-secret parameters.
     :param timeout_s: How long the step's script may run.
     :param secret: What the step's script reads from the runner: the install step's
-        connection string, the configure step's document, or ``None`` for a step
-        that reads no secret from the request.
+        connection string or that of a write block step's own login, the configure step's
+        document, the password of the user step's user, or ``None`` for a step that reads
+        no secret from the request.
     """
 
     request: HostStepRequest
@@ -264,6 +329,61 @@ def _backup_script(body: _BackupStepWrite, nonce: str) -> str:
             return build_cluster_inventory_script(nonce=nonce)
         case _:
             assert_never(body)
+
+
+def _restore_script(body: _RestoreStepWrite, nonce: str) -> str:
+    """Render the script of one step of a restore.
+
+    :param body: The validated request.
+    :param nonce: The dispatch's nonce, stamped on what the script reports.
+    :return: The script's body.
+    """
+    match body:
+        case PbmRestoreStartStepWrite():
+            return build_restore_start_script(
+                nonce=nonce,
+                name=body.params.name,
+                settled_commands=body.params.settled_commands,
+            )
+        case RestoreStateStepWrite():
+            return build_restore_state_script(nonce=nonce, name=body.params.name)
+        case PbmRestoreWithdrawStepWrite():
+            return build_withdraw_script(nonce=nonce, name=body.params.name)
+        case PbmAgentRestartStepWrite():
+            return build_agent_restart_script(
+                nonce=nonce,
+                action=body.params.action,
+                settled_commands=body.params.settled_commands,
+            )
+        case WriteBlockStepWrite():
+            return build_write_block_script(
+                nonce=nonce,
+                action=body.params.action,
+                own_login=body.params.login is not None,
+            )
+        case UsersUpsertStepWrite():
+            return build_users_upsert_script(
+                nonce=nonce, username=body.params.username, roles=body.params.roles
+            )
+        case _:
+            assert_never(body)
+
+
+def _restore_secret(body: _RestoreStepWrite) -> SecretStr | None:
+    """Return what the script of a restore's step reads from the runner.
+
+    :param body: The validated request.
+    :return: The connection string of a write block step's own login, the password of the
+        user step's user, or ``None``.
+    """
+    if (
+        isinstance(body, WriteBlockStepWrite)
+        and body.params.login is not None
+        and body.secret is not None
+    ):
+        login = body.params.login
+        return connection_uri(body.secret, login.mongod_port, login.username)
+    return body.secret
 
 
 def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
@@ -316,6 +436,20 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
                 "token": body.params.token,
                 "member_no": body.params.member_no,
                 "peers": ",".join(map(str, body.params.peers)),
+            }
+        case (
+            PbmRestoreStartStepWrite()
+            | RestoreStateStepWrite()
+            | PbmRestoreWithdrawStepWrite()
+            | PbmAgentRestartStepWrite()
+            | WriteBlockStepWrite()
+            | UsersUpsertStepWrite()
+        ):
+            script = _restore_script(body, nonce)
+            secret = _restore_secret(body)
+            params |= {
+                name: value if isinstance(value, str) else json.dumps(value)
+                for name, value in body.params.model_dump(mode="json").items()
             }
         case _:
             script = _backup_script(body, nonce)

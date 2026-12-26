@@ -16,6 +16,7 @@
 """Test how a PBM host step request becomes what the shared dispatch submits."""
 
 import base64
+import json
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -48,10 +49,15 @@ from tests.app.extensions.apps.om_backup.conftest import (
     install_body,
     KEY_ID,
     LAST_WRITE_TS,
+    PASSWORD,
     plain_body,
+    restore_body,
+    RESTORE_NAME,
+    RESTORE_PARAMS,
     SECRET_KEY,
     START_TS,
     STORAGE_PATH,
+    USER_PASSWORD,
 )
 
 _ADAPTER = TypeAdapter(HostStepWrite)
@@ -66,6 +72,7 @@ _BODIES: Mapping[BackupStepKind, dict[str, Any]] = {
     BackupStepKind.PBM_CONFIG_APPLY: configure_body(),
     **{step_kind: fs_check_body(step_kind) for step_kind in FS_CHECK_STEPS},
     **{step_kind: backup_body(step_kind) for step_kind in BACKUP_PARAMS},
+    **{step_kind: restore_body(step_kind) for step_kind in RESTORE_PARAMS},
 }
 #: ``PBM_MONGODB_URI`` set as the prefix of a ``pbm`` command, negated or not, that
 #: starts a pipeline stage, a list item or a compound command's body.
@@ -107,16 +114,19 @@ class TestContracts:
         assert contract.privilege is StepPrivilege.ROOT
         assert contract.target_kind is StepTargetKind.MEMBER
 
-    def test_only_a_backup_start_does_not_converge(self) -> None:
-        """Declare every step idempotent but the one a repeat of starts a backup."""
+    def test_only_the_starts_do_not_converge(self) -> None:
+        """Declare every step idempotent but those a repeat of starts something more."""
         repeating = {
             step_kind
             for step_kind, contract in STEP_CONTRACTS.items()
             if not contract.idempotent
         }
 
-        assert repeating == {BackupStepKind.PBM_BACKUP_START}
-        assert STEP_CONTRACTS[BackupStepKind.PBM_BACKUP_START].long_running is True
+        assert repeating == {
+            BackupStepKind.PBM_BACKUP_START,
+            BackupStepKind.PBM_RESTORE_START,
+        }
+        assert all(STEP_CONTRACTS[step_kind].long_running for step_kind in repeating)
 
     def test_only_the_steps_that_run_pbm_hand_it_a_secret(self) -> None:
         """Claim the ``pbm`` CLI exception on every step whose ``pbm`` gets the URI."""
@@ -126,7 +136,11 @@ class TestContracts:
             if contract.pbm_cli_secret_exception
         }
 
-        assert claiming == {BackupStepKind.PBM_CONFIG_APPLY, *BACKUP_PARAMS}
+        assert claiming == {
+            BackupStepKind.PBM_CONFIG_APPLY,
+            BackupStepKind.PBM_RESTORE_START,
+            *BACKUP_PARAMS,
+        }
         assert STEP_CONTRACTS.keys() == set(BackupStepKind)
 
     @pytest.mark.parametrize(
@@ -423,6 +437,111 @@ class TestPlanStep:
             f"set -- {BACKUP_NAME}"
         ]
         assert any('-backup "$1" ' in line or '--yes "$1" ' in line for line in lines)
+
+    @pytest.mark.parametrize("step_kind", list(RESTORE_PARAMS))
+    def test_a_restore_step_records_its_fields_and_never_a_secret(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Record every field as text, the lists and objects as JSON."""
+        plan = plan_step(_ADAPTER.validate_python(restore_body(step_kind)), "n0")
+
+        assert plan.request.params == {
+            "step_kind": step_kind.value,
+            "os": "rocky",
+            **{
+                name: value if isinstance(value, str) else json.dumps(value)
+                for name, value in RESTORE_PARAMS[step_kind].items()
+            },
+        }
+        assert USER_PASSWORD not in str(plan.request)
+        assert (plan.secret is not None) is (step_kind is BackupStepKind.USERS_UPSERT)
+
+    def test_a_users_password_goes_to_the_runner_alone(self) -> None:
+        """Hand the runner the password as it is, however short."""
+        body = restore_body(BackupStepKind.USERS_UPSERT)
+
+        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+
+        assert plan.secret is not None
+        assert plan.secret.get_secret_value() == USER_PASSWORD
+        assert USER_PASSWORD not in repr(plan)
+        assert _apply_fingerprint(body | {"secret": "other"}) == _apply_fingerprint(
+            body
+        )
+
+    def test_an_own_login_becomes_a_connection_string(self) -> None:
+        """Build the string of the named user, and record its name and port alone."""
+        login = {"username": "it's me", "mongod_port": 27018}
+        body = restore_body(
+            BackupStepKind.WRITE_BLOCK,
+            params={"os": "rocky", "action": "off", "login": login},
+            secret=PASSWORD,
+        )
+
+        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+
+        assert plan.secret is not None
+        assert plan.secret.get_secret_value() == (
+            f"mongodb://it%27s%20me:{PASSWORD}@localhost:27018/?authSource=admin"
+        )
+        assert plan.request.params["login"] == json.dumps(login)
+        assert PASSWORD not in str(plan.request)
+
+    @pytest.mark.parametrize(
+        ("step_kind", "timeout_s"),
+        [
+            (BackupStepKind.PBM_RESTORE_START, 120),
+            (BackupStepKind.RESTORE_STATE, 120),
+            (BackupStepKind.PBM_RESTORE_WITHDRAW, 120),
+            (BackupStepKind.PBM_AGENT_RESTART, 180),
+            (BackupStepKind.WRITE_BLOCK, 120),
+            (BackupStepKind.USERS_UPSERT, 120),
+        ],
+    )
+    def test_a_restore_step_may_run_as_long_as_pmm_expects(
+        self, step_kind: BackupStepKind, timeout_s: int
+    ) -> None:
+        """Pin the timeouts pmm-managed plans its own waits around."""
+        plan = plan_step(_ADAPTER.validate_python(restore_body(step_kind)), "n0")
+
+        assert plan.timeout_s == timeout_s
+
+    @pytest.mark.parametrize(
+        ("step_kind", "field", "value"),
+        [
+            (BackupStepKind.PBM_RESTORE_START, "name", "2020-01-01T00:00:00Z"),
+            (BackupStepKind.PBM_RESTORE_START, "settled_commands", []),
+            (BackupStepKind.RESTORE_STATE, "name", None),
+            (BackupStepKind.PBM_RESTORE_WITHDRAW, "name", "2020-01-01T00:00:00.1Z"),
+            (BackupStepKind.PBM_AGENT_RESTART, "action", "read"),
+            (BackupStepKind.PBM_AGENT_RESTART, "settled_commands", []),
+            (BackupStepKind.WRITE_BLOCK, "action", "off"),
+            (BackupStepKind.USERS_UPSERT, "username", "another"),
+            (BackupStepKind.USERS_UPSERT, "roles", [{"role": "read", "db": "shop"}]),
+        ],
+    )
+    def test_a_restore_repeat_matches_on_every_field(
+        self, step_kind: BackupStepKind, field: str, value: object
+    ) -> None:
+        """Drift the descriptor when a repeat asks for something else."""
+        body = restore_body(step_kind)
+        other = body | {"params": body["params"] | {field: value}}
+
+        assert _apply_fingerprint(other) != _apply_fingerprint(body)
+
+    @pytest.mark.parametrize(
+        "step_kind",
+        [BackupStepKind.RESTORE_STATE, BackupStepKind.PBM_RESTORE_WITHDRAW],
+    )
+    def test_a_restore_is_named_only_in_the_querys_environment(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Hand the name to ``mongosh`` as a variable, never as part of the query."""
+        plan = plan_step(_ADAPTER.validate_python(restore_body(step_kind)), "n0")
+        script = plan.request.argv[-1]
+
+        assert script.count(RESTORE_NAME) == 1
+        assert f"OM_QUERY_NAME={RESTORE_NAME} OM_QUERY_URI=$uri " in script
 
     @pytest.mark.parametrize("body", list(_BODIES.values()), ids=list(_BODIES))
     def test_the_script_is_a_bash_body(self, body: dict[str, object]) -> None:

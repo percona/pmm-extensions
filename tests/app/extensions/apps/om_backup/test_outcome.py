@@ -43,6 +43,7 @@ from app.extensions.apps.om_backup.models import (
     PbmFsCheckResult,
     PbmInstallResult,
     PbmReplsetBackup,
+    PbmRestoreStartResult,
     PbmRunningOperation,
     PbmSnapshot,
     PbmStatusAgent,
@@ -66,8 +67,10 @@ from tests.app.extensions.apps.om_backup.conftest import (
     AGENTS_UNCONFIGURED,
     BACKUP_NAME,
     BACKUP_PARAMS,
+    COMMAND_ID,
     FS_CHECK_STEPS,
     LAST_WRITE_TS,
+    RESTORE_NAME,
     START_TS,
 )
 from tests.app.extensions.apps.shared.om import pbm as pbm_tests
@@ -85,6 +88,7 @@ _READ_FROM_PBM = {
     HostStepReason.BACKUP_RUNNING,
     HostStepReason.PITR_BASE,
     HostStepReason.DELETE_REFUSED,
+    HostStepReason.RESTORE_REFUSED,
 }
 #: The error PBM 2.17.0 prints while another operation runs.
 _BUSY = (
@@ -918,6 +922,245 @@ class TestStartOutcome:
 
         assert "psmdb-s3" in recorded("25-broken-backup.err")
         assert outcome.result.detail == "PBM refused to start the backup"
+
+
+class TestRestoreStartOutcome:
+    """Assert a restore counts as not sent only by an error PBM prints before it sends."""
+
+    #: The answer PBM 2.18.0 printed for a restore it sent.
+    SENT = f'{{"name":"{RESTORE_NAME}","snapshot":"{BACKUP_NAME}"}}'
+
+    def test_a_start_names_the_restore_and_the_backup(self) -> None:
+        """Read the name PBM gave the restore, with the backup the step was to restore."""
+        outcome = answered(BackupStepKind.PBM_RESTORE_START, self.SENT)
+
+        assert outcome.result.kind is StepResultKind.OK
+        assert outcome.summary == PbmRestoreStartResult(
+            kind=BackupStepKind.PBM_RESTORE_START, name=RESTORE_NAME, backup=BACKUP_NAME
+        )
+
+    @pytest.mark.parametrize(
+        ("stderr", "reason"),
+        [
+            (_BUSY, HostStepReason.PBM_BUSY),
+            (_NOT_CONFIGURED, HostStepReason.NOT_CONFIGURED),
+            (
+                "Error: get backup meta: get backup meta: not found",
+                HostStepReason.BACKUP_MISSING,
+            ),
+            (
+                f"Error: backup '{BACKUP_NAME}' didn't finish successfully",
+                HostStepReason.RESTORE_REFUSED,
+            ),
+            ("Error: connect to mongodb: EOF", HostStepReason.RESTORE_REFUSED),
+        ],
+        ids=["busy", "not-configured", "missing", "failed-backup", "no-connection"],
+    )
+    def test_an_error_before_the_send_is_a_refusal(
+        self, stderr: str, reason: HostStepReason
+    ) -> None:
+        """Name the refusal, with a fixed text and no restore."""
+        outcome = answered(BackupStepKind.PBM_RESTORE_START, stderr=stderr, exit_code=1)
+
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is reason
+        assert outcome.summary is None
+        assert BACKUP_NAME not in str(outcome.result.detail)
+
+    @pytest.mark.parametrize(
+        ("stdout", "stderr", "exit_code"),
+        [
+            ("", "", 0),
+            ("", "", 1),
+            ("", "Terminated", 1),
+            ("", "Error: send command: write exception", 1),
+            ("", "Error: unrecognized error", 1),
+            ('{"Error":"unrecognized error"}', "", 1),
+            ('{"name":5}', "", 0),
+            ('{"name":"$(id)"}', "", 0),
+            ("[]", "", 0),
+            ("half a docu", "", 0),
+        ],
+        ids=[
+            "silent",
+            "silent-failure",
+            "killed",
+            "send-failed",
+            "unrecognized",
+            "unrecognized-document",
+            "name-not-text",
+            "name-not-a-time",
+            "another-document",
+            "cut",
+        ],
+    )
+    def test_any_other_end_may_have_sent_a_restore(
+        self, stdout: str, stderr: str, exit_code: int
+    ) -> None:
+        """Keep the backup and no name when nothing proves that none was sent."""
+        outcome = answered(BackupStepKind.PBM_RESTORE_START, stdout, stderr, exit_code)
+
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert outcome.summary == PbmRestoreStartResult(
+            kind=BackupStepKind.PBM_RESTORE_START, name=None, backup=BACKUP_NAME
+        )
+
+    @pytest.mark.parametrize("stderr", ["", _BUSY, _NOT_CONFIGURED])
+    def test_a_failed_start_that_names_its_restore_is_unconfirmed(
+        self, stderr: str
+    ) -> None:
+        """Keep the restore PBM named before it failed, whatever its error says."""
+        outcome = answered(BackupStepKind.PBM_RESTORE_START, self.SENT, stderr, 1)
+
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert isinstance(outcome.summary, PbmRestoreStartResult)
+        assert outcome.summary.name == RESTORE_NAME
+
+
+#: What each restore step that answers with one line wrote on a real replica set.
+RESTORE_ANSWERS: dict[BackupStepKind, dict[str, Any]] = {
+    BackupStepKind.RESTORE_STATE: {
+        "member": "node-1:27017",
+        "replica_set": "rs0",
+        "cluster_time": 1798280087,
+        "commands": [
+            {
+                "id": COMMAND_ID,
+                "name": RESTORE_NAME,
+                "backup": BACKUP_NAME,
+                "sent_at": 1798279287,
+                "has_record": True,
+            }
+        ],
+        "commands_truncated": False,
+        "records": [
+            {
+                "id": COMMAND_ID,
+                "name": RESTORE_NAME,
+                "backup": BACKUP_NAME,
+                "type": "logical",
+                "status": "error",
+                "started_at": 1798279292,
+                "changed_at": 1798279452,
+                "heartbeat_at": 1798279447,
+                "data_dropped": True,
+                "error_code": "namespace_failed",
+                "error_namespace": "shop.orders",
+            }
+        ],
+        "locks": [
+            {
+                "id": None,
+                "type": "pitr",
+                "replica_set": "rs0",
+                "node": "node-1:27017",
+                "heartbeat_at": 1798280080,
+            }
+        ],
+        "members": [
+            {
+                "host": "node-1:27017",
+                "state": "PRIMARY",
+                "arbiter": False,
+                "healthy": True,
+            }
+        ],
+        "write_block_mode": 2,
+        "clients": None,
+        "clients_truncated": False,
+        "client_connections": None,
+        "connections_left_out": None,
+    },
+    BackupStepKind.PBM_RESTORE_WITHDRAW: {"deleted": 1, "id": COMMAND_ID},
+    BackupStepKind.PBM_AGENT_RESTART: {
+        "running": True,
+        "pid": 6676,
+        "started_at": 1798280272,
+        "other_processes": 0,
+        "read_at": 1798280277,
+        "previous_pid": 2379,
+        "previous_started_at": 1798278871,
+    },
+    BackupStepKind.WRITE_BLOCK: {"mode_before": 1, "mode": 2, "can_switch": True},
+    BackupStepKind.USERS_UPSERT: {"username": "shop app", "created": False},
+}
+
+
+def restore_answer(step_kind: BackupStepKind, *lines: str) -> StepOutcome | None:
+    """Read the outcome of a restore step that wrote its result.
+
+    :param step_kind: The step.
+    :param lines: What the step printed after its result's begin report.
+    :return: The outcome.
+    """
+    printed = "\n".join([report(StepReport.RESULT_BEGIN), *lines])
+    return read_outcome(step_kind, _NONCE, printed)
+
+
+class TestRestoreAnswers:
+    """Assert a restore step's own line reads as its typed result, or as a failure."""
+
+    @pytest.mark.parametrize("step_kind", list(RESTORE_ANSWERS))
+    def test_a_written_result_reads_whole(self, step_kind: BackupStepKind) -> None:
+        """Read every field, under the step's kind."""
+        outcome = restore_answer(
+            step_kind,
+            json.dumps(RESTORE_ANSWERS[step_kind]),
+            report(StepReport.RESULT_END),
+        )
+
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.OK
+        assert outcome.summary is not None
+        assert outcome.summary.model_dump(mode="json") == {
+            "kind": step_kind.value,
+            **RESTORE_ANSWERS[step_kind],
+        }
+
+    @pytest.mark.parametrize("step_kind", list(RESTORE_ANSWERS))
+    @pytest.mark.parametrize(
+        "line", ["", "[]", "5", "{}", '{"surprise":"host-name"}', "[" * 200_000]
+    )
+    def test_a_line_that_does_not_validate_fails_unechoed(
+        self, step_kind: BackupStepKind, line: str
+    ) -> None:
+        """Fail with a fixed text on any line that is not the step's result."""
+        outcome = restore_answer(step_kind, line, report(StepReport.RESULT_END))
+
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.INVALID_RESULT
+        assert outcome.summary is None
+        assert outcome.result.detail == (
+            "what the step read on the member is not in the expected form"
+        )
+
+    @pytest.mark.parametrize("step_kind", list(RESTORE_ANSWERS))
+    def test_a_result_without_its_end_is_no_outcome(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Read a step killed while it printed as no outcome."""
+        line = json.dumps(RESTORE_ANSWERS[step_kind])
+
+        assert restore_answer(step_kind, line) is None
+
+    @pytest.mark.parametrize(
+        ("mode", "valid"), [(0, False), (1, True), (3, True), (4, False), (None, True)]
+    )
+    def test_only_mongodbs_own_modes_are_read(
+        self, mode: int | None, *, valid: bool
+    ) -> None:
+        """Refuse a number MongoDB does not define rather than call it unblocked."""
+        answer = RESTORE_ANSWERS[BackupStepKind.WRITE_BLOCK] | {"mode": mode}
+
+        outcome = restore_answer(
+            BackupStepKind.WRITE_BLOCK,
+            json.dumps(answer),
+            report(StepReport.RESULT_END),
+        )
+
+        assert outcome is not None
+        assert (outcome.reason is None) is valid
 
 
 class TestDescribeOutcome:

@@ -27,6 +27,7 @@ from app.extensions.apps.om_backup.models import (
     ClusterInventoryStepWrite,
     HostStepObservation,
     HostStepWrite,
+    PbmAgentRestartStepWrite,
     PbmAgentsStepWrite,
     PbmBackupStartStepWrite,
     PbmConfigApplyStepWrite,
@@ -35,9 +36,14 @@ from app.extensions.apps.om_backup.models import (
     PbmFsCheckStepWrite,
     PbmInstallStepWrite,
     PbmOperationKind,
+    PbmRestoreStartStepWrite,
+    PbmRestoreWithdrawStepWrite,
     PbmStatusStepWrite,
     PbmUninstallStepWrite,
+    RestoreStateStepWrite,
     STEPS_BY_KIND,
+    UsersUpsertStepWrite,
+    WriteBlockStepWrite,
 )
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
 from tests.app.extensions.apps.om_backup.conftest import (
@@ -46,6 +52,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     BACKUP_PARAMS,
     CHECK_ID,
     CHECK_TOKEN,
+    COMMAND_ID,
     CONFIG_DOCUMENT,
     CONFIG_VERSION,
     configure_body,
@@ -55,6 +62,9 @@ from tests.app.extensions.apps.om_backup.conftest import (
     KEY_ID,
     PASSWORD,
     plain_body,
+    restore_body,
+    RESTORE_NAME,
+    RESTORE_PARAMS,
     SECRET_KEY,
     STORAGE_PATH,
 )
@@ -726,6 +736,129 @@ class TestBackupStepWrite:
 
         with pytest.raises(ValidationError, match=field):
             _ADAPTER.validate_python(backup_body(step_kind, params=params))
+
+
+class TestRestoreStepWrite:
+    """Assert each restore step's body admits exactly its own shape."""
+
+    @pytest.mark.parametrize(
+        ("step_kind", "model"),
+        [
+            (BackupStepKind.PBM_RESTORE_START, PbmRestoreStartStepWrite),
+            (BackupStepKind.RESTORE_STATE, RestoreStateStepWrite),
+            (BackupStepKind.PBM_RESTORE_WITHDRAW, PbmRestoreWithdrawStepWrite),
+            (BackupStepKind.PBM_AGENT_RESTART, PbmAgentRestartStepWrite),
+            (BackupStepKind.WRITE_BLOCK, WriteBlockStepWrite),
+            (BackupStepKind.USERS_UPSERT, UsersUpsertStepWrite),
+        ],
+    )
+    def test_a_restore_body_reads_as_its_step(
+        self, step_kind: BackupStepKind, model: type[BaseModel]
+    ) -> None:
+        """Parse each body into its own model with the parameters it carries."""
+        body = _ADAPTER.validate_python(restore_body(step_kind))
+
+        assert type(body) is model
+        assert body.params.model_dump(mode="json") == {
+            "os": "rocky",
+            **RESTORE_PARAMS[step_kind],
+        }
+
+    def test_the_restore_kinds_run_their_own_steps(self) -> None:
+        """Pin what a restore, and allowing writes on its own, may dispatch."""
+        assert STEPS_BY_KIND[PbmOperationKind.RESTORE_RUN] == {
+            BackupStepKind.PBM_AGENTS,
+            BackupStepKind.PBM_STATUS,
+            BackupStepKind.PBM_DESCRIBE_BACKUP,
+            BackupStepKind.CLUSTER_INVENTORY,
+            *RESTORE_PARAMS,
+        }
+        assert STEPS_BY_KIND[PbmOperationKind.CLUSTER_ALLOW_WRITES] == {
+            BackupStepKind.WRITE_BLOCK
+        }
+
+    @pytest.mark.parametrize("step_kind", list(RESTORE_PARAMS))
+    def test_a_check_changes_nothing(self, step_kind: BackupStepKind) -> None:
+        """Refuse every restore step within a restore's check."""
+        body = restore_body(step_kind, kind=PbmOperationKind.RESTORE_CHECK.value)
+
+        with pytest.raises(ValidationError, match="does not run"):
+            _ADAPTER.validate_python(body)
+
+    @pytest.mark.parametrize(
+        "step_kind",
+        [step for step in RESTORE_PARAMS if step is not BackupStepKind.USERS_UPSERT],
+    )
+    def test_a_step_without_a_login_refuses_a_secret(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Refuse a secret no part of the step reads, rather than carry it."""
+        with pytest.raises(ValidationError):
+            _ADAPTER.validate_python(restore_body(step_kind, secret=PASSWORD))
+
+    @pytest.mark.parametrize("secret", [None, PASSWORD[:15]])
+    def test_an_own_login_needs_its_password(self, secret: str | None) -> None:
+        """Refuse a login without a password, or with one PMM never generates."""
+        login = {"username": "pmm_automation", "mongod_port": 27017}
+        params = {"os": "rocky", "action": "off", "login": login}
+
+        with pytest.raises(ValidationError):
+            _ADAPTER.validate_python(
+                restore_body(BackupStepKind.WRITE_BLOCK, params=params, secret=secret)
+            )
+
+    @pytest.mark.parametrize("password", ["x", "pa ss'\"$\\", "\u017c" * 1024])
+    def test_a_user_may_have_any_password_mongodb_stores(self, password: str) -> None:
+        """Accept the password an existing user has, one of a single character too."""
+        body = _ADAPTER.validate_python(
+            restore_body(BackupStepKind.USERS_UPSERT, secret=password)
+        )
+
+        assert body.secret.get_secret_value() == password
+
+    @pytest.mark.parametrize(
+        "password", ["", "y" * 1025, "tab\there", "line\nend", "\x7f", "nul\x00"]
+    )
+    def test_a_password_mongodb_refuses_is_refused_without_a_word_on_it(
+        self, password: str
+    ) -> None:
+        """Refuse with one text that names neither the password nor its length."""
+        with pytest.raises(ValidationError) as refused:
+            _ADAPTER.validate_python(
+                restore_body(BackupStepKind.USERS_UPSERT, secret=password)
+            )
+
+        (error,) = refused.value.errors()
+        assert error["loc"][-1] == "secret"
+        assert error["msg"] == "Value error, MongoDB would not take the password"
+
+    @pytest.mark.parametrize(
+        ("step_kind", "field", "value"),
+        [
+            (BackupStepKind.PBM_RESTORE_START, "name", RESTORE_NAME),
+            (BackupStepKind.PBM_RESTORE_START, "settled_commands", ["$(id)"]),
+            (BackupStepKind.PBM_RESTORE_START, "settled_commands", [COMMAND_ID] * 201),
+            (BackupStepKind.RESTORE_STATE, "name", "$(id)"),
+            (BackupStepKind.PBM_RESTORE_WITHDRAW, "name", None),
+            (BackupStepKind.PBM_RESTORE_WITHDRAW, "name", ""),
+            (BackupStepKind.PBM_RESTORE_WITHDRAW, "name", RESTORE_NAME + "\n"),
+            (BackupStepKind.PBM_AGENT_RESTART, "action", "stop"),
+            (BackupStepKind.PBM_AGENT_RESTART, "settled_commands", [COMMAND_ID[1:]]),
+            (BackupStepKind.WRITE_BLOCK, "action", "toggle"),
+            (BackupStepKind.USERS_UPSERT, "username", "om_pbm"),
+            (BackupStepKind.USERS_UPSERT, "username", "a\nb"),
+            (BackupStepKind.USERS_UPSERT, "roles", []),
+            (BackupStepKind.USERS_UPSERT, "roles", [{"role": "root"}]),
+        ],
+    )
+    def test_a_field_not_in_its_form_is_refused(
+        self, step_kind: BackupStepKind, field: str, value: object
+    ) -> None:
+        """Refuse another shape of a field, shell text and PBM's own user included."""
+        params = {"os": "rocky", **RESTORE_PARAMS[step_kind], field: value}
+
+        with pytest.raises(ValidationError, match=field):
+            _ADAPTER.validate_python(restore_body(step_kind, params=params))
 
 
 class TestBackupStepResult:

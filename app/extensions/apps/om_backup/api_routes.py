@@ -244,9 +244,9 @@ async def observe_backup_host_step(
     :raises TimeoutError: When the Tasks API does not answer in time.
     :raises ValueError: When the Tasks API answers with a body that is not JSON.
     :return: The step's status, a fixed detail and the reason it ended without its
-        effect, its task history id, for a finished install, agents or backup step its
-        summary or for a check's clean-up the members it names, and for a start when it
-        ran its command.
+        effect, its task history id, for a finished install, agents, backup or restore
+        step its summary or for a check's clean-up the members it names, and for a start
+        when it ran its command.
     """
     step = await BackupHostStepManager.get_by_submission_id(session, submission_id)
     runner = ExecArtifactRunner(session, tasks_client, request, SCRATCH)

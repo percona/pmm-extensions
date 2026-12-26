@@ -26,6 +26,7 @@ exist, the ``pbm logs`` entries PBM 2.17.0 logged on a live cluster.
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,7 @@ from app.extensions.apps.shared.om.pbm import (
     pbm_error_text,
     PBM_KNOWN_ERRORS,
     pbm_refusal,
+    PBM_RESTORE_ERRORS,
     PBM_UNRECOGNIZED_ERROR,
     pbm_version,
     PbmBackupErrorCode,
@@ -54,6 +56,7 @@ from app.extensions.apps.shared.om.pbm import (
     PbmErrorKind,
     PbmKnownError,
     PbmRefusal,
+    PbmRestoreErrorCode,
     read_pbm_json,
     read_pbm_trailing_json,
     storage_not_initialized,
@@ -948,6 +951,13 @@ def test_a_recorded_failed_start_names_its_refusal(release: str) -> None:
             PbmRefusal.NOT_SENT,
         ),
         ("schedule delete: EOF", PbmRefusal.OTHER),
+        ("backup '2026-12-24T10:00:00Z' not found", PbmRefusal.BACKUP_NOT_FOUND),
+        (
+            "backup '2026-12-24T10:00:00Z' didn't finish successfully",
+            PbmRefusal.NOT_SENT,
+        ),
+        ("get epoch: EOF", PbmRefusal.NOT_SENT),
+        ("get backup data: EOF", PbmRefusal.NOT_SENT),
         ("wait for backup status: storage is full", PbmRefusal.OTHER),
     ],
 )
@@ -965,6 +975,76 @@ def test_the_kept_words_of_an_error_say_the_same(known: PbmKnownError) -> None:
 
     assert isinstance(error, PbmError)
     assert pbm_refusal(error) is known.refusal
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "namespace"),
+    [
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 40500 / fails: 0): big.c0: "
+                "error restoring from archive on stdin: bulk write exception: write concern "
+                "error: (InterruptedDueToReplStateChange) operation was interrupted"
+            ),
+            PbmRestoreErrorCode.PRIMARY_CHANGED,
+            "big.c0",
+        ),
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 25008 / fails: 0): corruption "
+                "found in archive; I/O error reading length or terminator ( compose: write "
+                "namespaces: split: read bson: SourceReader: download 'p/2026-12-25T22:29:02Z/"
+                "rs0/big.c1.s2': operation error S3: GetObject, exceeded maximum number of "
+                "attempts, 3, https response error StatusCode: 0"
+            ),
+            PbmRestoreErrorCode.STORAGE_LOST,
+            None,
+        ),
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 25008 / fails: 0): corruption "
+                "found in archive; I/O error reading length or terminator"
+            ),
+            PbmRestoreErrorCode.BACKUP_UNREADABLE,
+            None,
+        ),
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 0 / fails: 0): shop.capped: "
+                "error restoring from archive on stdin: received termination signal"
+            ),
+            PbmRestoreErrorCode.NAMESPACE_FAILED,
+            "shop.capped",
+        ),
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 0 / fails: 0): shop.a.b: "
+                "error restoring from archive on stdin: EOF"
+            ),
+            PbmRestoreErrorCode.NAMESPACE_FAILED,
+            "shop.a.b",
+        ),
+        (
+            "lost agent, last heartbeat: 1798237995",
+            PbmRestoreErrorCode.AGENT_LOST,
+            None,
+        ),
+        ("check cluster: something else", None, None),
+    ],
+)
+def test_a_restores_recorded_error_has_one_code(
+    error: str, code: PbmRestoreErrorCode | None, namespace: str | None
+) -> None:
+    """Find the first pattern that names an error, and the namespace of any."""
+    found = [known for known in PBM_RESTORE_ERRORS if re.search(known.pattern, error)]
+    named = next(
+        re.search(known.pattern, error)
+        for known in PBM_RESTORE_ERRORS
+        if known.code is PbmRestoreErrorCode.NAMESPACE_FAILED
+    )
+
+    assert (found[0].code if found else None) is code
+    assert (named and named.group(1)) == namespace
 
 
 def test_an_unrecognized_error_names_no_refusal() -> None:
