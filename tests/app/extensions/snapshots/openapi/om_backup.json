@@ -8087,8 +8087,19 @@
       },
       "om_backup__WriteBlockResult": {
         "additionalProperties": false,
-        "description": "Report whether a cluster blocks users' writes.\n\nA mode is MongoDB's number: 1 for allowed, 2 for blocked, 3 for blocked as a sharded\ncluster does; ``None`` for a release without that mode.\n\n:param kind: ``write_block``.\n:param mode_before: The mode the step found.\n:param mode: The mode read after a switch, or the same one.\n:param can_switch: Whether the server has that mode, at its release and feature\n    compatibility version, and the step's user may switch it.",
+        "description": "Report whether a cluster blocks users' writes.\n\nA mode is MongoDB's number: 1 for allowed, 2 for blocked, 3 for blocked as a sharded\ncluster does; ``None`` for a release without that mode.\n\n:param kind: ``write_block``.\n:param mode_before: The mode the step found.\n:param mode: The mode read after a switch, or the same one.\n:param can_switch: Whether the server has that mode, at its release and feature\n    compatibility version, and the step's user may switch it.\n:param auth_enforced: Whether the primary enforces authentication, or ``None`` when\n    that could not be read. When it does not, a block holds only clients that did not\n    log in: a logged-in user can write past it.",
         "properties": {
+          "auth_enforced": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Enforced"
+          },
           "can_switch": {
             "title": "Can Switch",
             "type": "boolean"

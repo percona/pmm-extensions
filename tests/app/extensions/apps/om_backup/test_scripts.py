@@ -5271,6 +5271,10 @@ const answers = {
     .map(({host, state, health}) => ({name: host, state, health}))}),
   getParameter: () => ({featureCompatibilityVersion: world.fcv ?? {version: "7.0"}}),
   buildInfo: () => ({version: "7.0.50-26"}),
+  getCmdLineOpts: () => {
+    if (world.options_error) throw failed(world.options_error);
+    return world.options ?? {parsed: {security: {keyFile: "/a-literal"}}};
+  },
   serverStatus: () => ({repl: {userWriteBlockMode:
     world.modes ? next(world.modes) : world.mode}}),
   setUserWriteBlockMode: ({global}) => {
@@ -6526,6 +6530,45 @@ def silent_connection() -> dict[str, Any]:
     return entry
 
 
+#: A server's security options, with whether it then enforces authentication.
+SECURITY_OPTIONS = {
+    "none": ({}, False),
+    "empty": ({"security": {}}, False),
+    "authorization": ({"security": {"authorization": "enabled"}}, True),
+    "disabled": ({"security": {"authorization": "disabled"}}, False),
+    "key-file": ({"security": {"keyFile": "/a-literal"}}, True),
+    "disabled-with-key-file": (
+        {"security": {"authorization": "disabled", "keyFile": "/a-literal"}},
+        True,
+    ),
+    "x509": ({"security": {"clusterAuthMode": "x509"}}, True),
+    "transition": (
+        {"security": {"keyFile": "/a-literal", "transitionToAuth": True}},
+        False,
+    ),
+    "authorization-in-transition": (
+        {
+            "security": {
+                "authorization": "enabled",
+                "keyFile": "/a-literal",
+                "transitionToAuth": True,
+            }
+        },
+        False,
+    ),
+    "x509-in-transition": (
+        {"security": {"clusterAuthMode": "x509", "transitionToAuth": True}},
+        False,
+    ),
+}
+#: A server that enforces no authentication, and those that do not say whether they do.
+NOT_KNOWN_TO_ENFORCE = {
+    "off": {"options": {"parsed": {}}},
+    "refused": {"options_error": 13},
+    "no-options": {"options": {}},
+}
+
+
 def run_inventory_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, Any]:
     """Run the inventory's query against a made-up replica set.
 
@@ -6727,6 +6770,27 @@ class TestInventoryQuery:
             for client in document["clients"]
         ] == [(None, None, 2), ("orders", None, 1)]
         assert document["connections_left_out"] == 0
+
+    @pytest.mark.parametrize(
+        "change", list(NOT_KNOWN_TO_ENFORCE.values()), ids=list(NOT_KNOWN_TO_ENFORCE)
+    )
+    def test_a_client_that_may_write_without_a_login_is_listed(
+        self, tmp_path: Path, change: dict[str, Any]
+    ) -> None:
+        """List the name of PBM's command unless authentication is enforced."""
+        operations = [
+            connection("sdk", None),
+            connection("sdk", "admin.om_pbm"),
+            connection("pbm-agent", None),
+        ]
+        world = cluster(operations=operations) | change
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert [
+            (client["application"], client["user"]) for client in document["clients"]
+        ] == [("sdk", None)]
+        assert document["connections_left_out"] == len(operations) - 1
 
     def test_a_client_name_that_is_not_utf8_hides_no_client(
         self, tmp_path: Path
@@ -7787,6 +7851,33 @@ class TestRestoreStateQuery:
         assert state.client_connections == len(state.clients)
         assert state.connections_left_out == 1
 
+    @pytest.mark.parametrize(
+        "change", list(NOT_KNOWN_TO_ENFORCE.values()), ids=list(NOT_KNOWN_TO_ENFORCE)
+    )
+    def test_a_client_that_may_write_without_a_login_is_listed(
+        self, tmp_path: Path, change: dict[str, Any]
+    ) -> None:
+        """List what may be another's than PBM's unless authentication is enforced."""
+        operations = [
+            connection("sdk", None),
+            connection("mongorestore", None),
+            silent_connection(),
+            connection("mongorestore", "admin.om_pbm"),
+            connection("pbm-agent", None),
+        ]
+
+        state = self._state(
+            tmp_path, _pbm_world() | {"operations": operations} | change
+        )
+
+        assert state.clients is not None
+        assert {(client.application, client.user) for client in state.clients} == {
+            ("sdk", None),
+            ("mongorestore", None),
+            (None, None),
+        }
+        assert state.connections_left_out == len(operations) - len(state.clients)
+
     def test_a_mongorestore_of_another_user_is_a_client(self, tmp_path: Path) -> None:
         """List one run by hand on PBM's own host, beside PBM's."""
         operations = [
@@ -8213,8 +8304,63 @@ class TestRestoreQueries:
             "mode_before": before,
             "mode": after,
             "can_switch": True,
+            "auth_enforced": True,
         }
         assert self._done(tmp_path) == switched
+
+    @pytest.mark.parametrize(
+        ("options", "enforced"),
+        list(SECURITY_OPTIONS.values()),
+        ids=list(SECURITY_OPTIONS),
+    )
+    def test_a_write_block_tells_whether_authentication_is_enforced(
+        self, tmp_path: Path, options: dict[str, Any], *, enforced: bool
+    ) -> None:
+        """Answer yes or no, and none of the server's options."""
+        world = _pbm_world() | {
+            "privileges": _MAY_SWITCH,
+            "options": {"parsed": options},
+        }
+
+        line = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION="read")
+
+        assert json.loads(line) == {
+            "mode_before": 1,
+            "mode": 1,
+            "can_switch": True,
+            "auth_enforced": enforced,
+        }
+
+    @pytest.mark.parametrize(
+        ("change", "enforced"),
+        list(zip(NOT_KNOWN_TO_ENFORCE.values(), [False, None, None], strict=True)),
+        ids=list(NOT_KNOWN_TO_ENFORCE),
+    )
+    @pytest.mark.parametrize(
+        ("action", "before", "after"), [("read", 1, 1), ("on", 1, 2), ("off", 2, 1)]
+    )
+    def test_a_write_block_is_switched_without_authentication_too(
+        self,
+        tmp_path: Path,
+        action: str,
+        before: int,
+        after: int,
+        change: dict[str, Any],
+        *,
+        enforced: bool | None,
+    ) -> None:
+        """Read and switch as with it, and say that it is off or not known."""
+        world = _pbm_world() | {"mode": before, "privileges": _MAY_SWITCH} | change
+
+        line = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION=action)
+
+        assert json.loads(line) == {
+            "mode_before": before,
+            "mode": after,
+            "can_switch": True,
+            "auth_enforced": enforced,
+        }
+        assert len(self._done(tmp_path)) == (before != after)
 
     @pytest.mark.parametrize(
         "change",
@@ -8271,6 +8417,7 @@ class TestRestoreQueries:
             "mode_before": answered[0],
             "mode": answered[1],
             "can_switch": True,
+            "auth_enforced": True,
         }
         assert self._done(tmp_path) == switched
 
@@ -8341,6 +8488,7 @@ class TestRestoreQueries:
             "mode_before": mode,
             "mode": mode,
             "can_switch": True,
+            "auth_enforced": True,
         }
         assert self._done(tmp_path) == []
 

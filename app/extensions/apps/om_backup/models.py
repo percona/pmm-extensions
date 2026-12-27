@@ -1935,8 +1935,10 @@ class _ClientsReading(BaseModel):
         ``None`` as ``clients``.
     :param connections_left_out: How many connections of PBM, PMM's monitoring and the
         step itself are not in ``clients``, or ``None`` as ``clients``. One that is not
-        logged in counts by the name it gives itself. In ``restore_state`` those that have
-        not introduced themselves to the server yet are counted too.
+        logged in counts by the name it gives itself. Only when the cluster enforces
+        authentication do these count as well: those of the ``pbm`` command, and, in
+        ``restore_state``, those that load the data and those that have not introduced
+        themselves to the server yet.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -2207,6 +2209,9 @@ class WriteBlockResult(BaseModel):
     :param mode: The mode read after a switch, or the same one.
     :param can_switch: Whether the server has that mode, at its release and feature
         compatibility version, and the step's user may switch it.
+    :param auth_enforced: Whether the primary enforces authentication, or ``None`` when
+        that could not be read. When it does not, a block holds only clients that did not
+        log in: a logged-in user can write past it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -2215,6 +2220,7 @@ class WriteBlockResult(BaseModel):
     mode_before: _WriteBlockMode | None
     mode: _WriteBlockMode | None
     can_switch: bool
+    auth_enforced: bool | None = None
 
 
 class UsersUpsertResult(BaseModel):

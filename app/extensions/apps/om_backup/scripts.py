@@ -668,12 +668,12 @@ _MANIFEST_QUERY = (
 )
 #: How the inventory step's connections name themselves, so it can leave them out.
 _INVENTORY_APP_NAME = "pmm-cluster-inventory"
-#: How the connections of PBM and PMM's monitoring name themselves. The ``pbm`` command
-#: opens some under each of the two names.
-_PBM_APP_NAMES = "^(pbm|sdk$)"
+#: How the connections of PBM and PMM's monitoring name themselves.
+_PBM_APP_NAMES = "^pbm"
 _MONITORING_APP_NAMES = "^(mongodb_exporter|QAN-mongodb-|rta-mongodb-)"
-#: How PBM's connections name themselves while it restores: the driver that loads the data
-#: keeps one that never logs in, to watch the server.
+#: The same with the names a program that is not PBM may have too: that of the ``pbm``
+#: command, and, while PBM restores, that of the driver that loads the data.
+_PBM_COMMAND_APP_NAMES = "^(pbm|sdk$)"
 _PBM_RESTORE_APP_NAMES = "^(pbm|(sdk|mongorestore)$)"
 #: The most characters of an application's name the inventory keeps, as many as MongoDB
 #: itself accepts in bytes.
@@ -736,6 +736,21 @@ _MEMBERS_QUERY = (
     "const members = admin.adminCommand({replSetGetStatus: 1}).members.map((member) => ({\n"
     '  host: member.name, state: states[member.state] ?? "UNKNOWN",\n'
     "  arbiter: arbiters.has(member.name), healthy: Number(member.health) === 1}));\n"
+)
+#: The part of a query that reads whether ``admin``'s server lets only clients that logged
+#: in read and write: ``null`` when that cannot be read. A key file turns it on even when
+#: ``authorization`` is disabled, and X.509 between the members without a key file. No
+#: option leaves the query.
+_AUTH_QUERY = (
+    "const authEnforcedOf = (admin) => {\n"
+    "  try {\n"
+    "    const {security = {}} = admin.adminCommand({getCmdLineOpts: 1}).parsed;\n"
+    '    return !security.transitionToAuth && (security.authorization === "enabled"\n'
+    "      || Boolean(security.keyFile || security.clusterAuthMode));\n"
+    "  } catch (error) {\n"
+    "    return null;\n"
+    "  }\n"
+    "};\n"
 )
 #: The part of a query that counts who is connected to ``admin``'s server. Of a client's
 #: operation only its application, user and activity leave the server, never its command. A
@@ -821,7 +836,9 @@ _INVENTORY_QUERY = (
     "const changed = skipped + [...seen].filter((one) => !again.has(one)).length\n"
     "  + [...again].filter((one) => !seen.has(one)).length;\n"
     f"{_MEMBERS_QUERY}"
-    f"const pbmNames = /{_PBM_APP_NAMES}/;\n"
+    f"{_AUTH_QUERY}"
+    "const pbmNames = authEnforcedOf(admin)\n"
+    f"  ? /{_PBM_COMMAND_APP_NAMES}/ : /{_PBM_APP_NAMES}/;\n"
     "const silent = {$literal: false};\n"
     f"{_CLIENTS_QUERY}"
     "const user = {$not: /^(config[.]|local[.]|admin[.](pbm|[$]cmd$))/};\n"
@@ -1280,6 +1297,7 @@ _RESTORE_STATE_QUERY = (
     "    ? [] : found.find({name: name}, fields).toArray();\n"
     "  return newest.concat(named).map(recordOf);\n"
     "};\n"
+    f"{_AUTH_QUERY}"
     "const answer = () => {\n"
     "  const readAt = Math.floor(Date.now() / 1000);\n"
     "  const conn = openPrimary();\n"
@@ -1290,9 +1308,10 @@ _RESTORE_STATE_QUERY = (
     "  const records = recordsOf(admin);\n"
     "  const locks = locksOf(admin);\n"
     f"{_MEMBERS_QUERY}"
-    f"  const pbmNames = /{_PBM_RESTORE_APP_NAMES}/;\n"
-    "  const silent = {$not: [\n"
-    '    {$or: ["$effectiveUsers", "$appName", "$clientMetadata"]}]};\n'
+    "  const enforced = authEnforcedOf(admin);\n"
+    f"  const pbmNames = enforced ? /{_PBM_RESTORE_APP_NAMES}/ : /{_PBM_APP_NAMES}/;\n"
+    "  const silent = enforced ? {$not: [\n"
+    '    {$or: ["$effectiveUsers", "$appName", "$clientMetadata"]}]} : {$literal: false};\n'
     f"{_CLIENTS_QUERY}"
     "  const mode = known(modeOf(admin));\n"
     "  const after = helloOf(conn);\n"
@@ -1383,6 +1402,7 @@ _WITHDRAW_QUERY = (
 _WRITE_BLOCK_QUERY = (
     f"{_PRIMARY_QUERY}"
     f"{_WRITE_MODE_QUERY}"
+    f"{_AUTH_QUERY}"
     "const answer = () => {\n"
     "  const conn = openPrimary();\n"
     f'  if (conn === null) return "{_NO_PRIMARY}";\n'
@@ -1414,7 +1434,8 @@ _WRITE_BLOCK_QUERY = (
     f'      if (after === null || after > 1 !== on) return "{StepReport.WRITE_BLOCK_FAILED}";\n'
     "    }\n"
     "  }\n"
-    "  return text({mode_before: before, mode: after, can_switch: canSwitch});\n"
+    "  return text({mode_before: before, mode: after, can_switch: canSwitch,\n"
+    "    auth_enforced: authEnforcedOf(admin)});\n"
     "};\n"
     f"{_ANSWER_TAIL}"
 )
@@ -2902,7 +2923,9 @@ def build_cluster_inventory_script(*, nonce: str) -> str:
     A driver watches the server without logging in, so connections of nobody count as
     clients. PBM is known by its user, monitoring by its user and application, and a
     connection of nobody by its application, so another user's client that takes such a
-    name is still listed. Those left out are counted.
+    name is still listed. Those left out are counted. The ``pbm`` command's name is known
+    as PBM's only when authentication is enforced (:data:`_AUTH_QUERY`), as a client that
+    did not log in may write otherwise.
 
     :param nonce: The dispatch's nonce.
     :return: The body, reporting :attr:`StepReport.NO_PRIMARY` and stopping when the
@@ -3078,10 +3101,11 @@ def build_restore_start_script(
 def build_restore_state_script(*, nonce: str, name: str | None) -> str:
     """Render the ``restore_state`` step's body, which only reads, from the primary.
 
-    Clients are counted as in :func:`build_cluster_inventory_script`, except that a
-    connection of nobody named ``mongorestore`` counts as PBM's, and one of nobody that
-    gave neither a name nor a driver is left out, as it has not introduced itself. A
-    ``mongorestore`` that is logged in as another user than PBM's is listed.
+    Clients are counted as in :func:`build_cluster_inventory_script`, except that, when
+    authentication is enforced, a connection of nobody named ``mongorestore`` counts as
+    PBM's, and one of nobody that gave neither a name nor a driver is left out, as it has
+    not introduced itself. A ``mongorestore`` that is logged in as another user than
+    PBM's is listed.
 
     :param nonce: The dispatch's nonce.
     :param name: The restore to report however old it is, or ``None``.

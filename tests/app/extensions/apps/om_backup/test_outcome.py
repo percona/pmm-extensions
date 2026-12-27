@@ -1084,7 +1084,12 @@ RESTORE_ANSWERS: dict[BackupStepKind, dict[str, Any]] = {
         "previous_pid": 2379,
         "previous_started_at": 1798278871,
     },
-    BackupStepKind.WRITE_BLOCK: {"mode_before": 1, "mode": 2, "can_switch": True},
+    BackupStepKind.WRITE_BLOCK: {
+        "mode_before": 1,
+        "mode": 2,
+        "can_switch": True,
+        "auth_enforced": False,
+    },
     BackupStepKind.USERS_UPSERT: {"username": "shop app", "created": False},
     BackupStepKind.USER_LOGIN: {
         "username": "shop app",
