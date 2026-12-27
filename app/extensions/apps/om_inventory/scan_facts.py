@@ -39,6 +39,7 @@ from typing import Any
 
 from app.extensions.apps.shared.om.classification import FactClass
 from app.extensions.apps.shared.om.pbm import (
+    operation_stalled,
     parse_status,
     PbmBackup,
     PbmError,
@@ -277,9 +278,11 @@ def pbm_cluster_facts(
     without backups. A backup's ``error_code`` tells apart why PBM lists it as
     ``error``: only a ``failed`` one failed, and PBM before 2.16.0 also lists a finished
     backup so whose size it cannot read. ``backups_truncated`` says that there are more
-    than ``snapshots`` holds, or that the reader cut PBM's output. The storage location
-    and the reduced config name internal infrastructure and are admin-only; every other
-    fact is public, and no credential reaches this layer.
+    than ``snapshots`` holds, or that the reader cut PBM's output. The running operation's
+    ``stalled`` is ``True`` when it gave no sign of life for more than 30 seconds, though
+    it may still go on, and ``False`` also when its locks were not read. The storage
+    location and the reduced config name internal infrastructure and are admin-only; every
+    other fact is public, and no credential reaches this layer.
 
     :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
     :param attempted_at: When the read was attempted, recorded on every attempt.
@@ -306,6 +309,7 @@ def pbm_cluster_facts(
             "type": status.running.op_type,
             "name": status.running.name,
             "status": status.running.status,
+            "stalled": operation_stalled(status.running, pbm_cluster.get("locks")),
         }
         if status.running is not None
         else None

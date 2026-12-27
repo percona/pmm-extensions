@@ -69,7 +69,8 @@ holding the connection string or its password is withheld whole. Of an error the
 only the fixed words of :data:`~app.extensions.apps.shared.om.pbm.PBM_KNOWN_ERRORS` it
 matches, of the storage resync log only fixed texts, and of anything else ``pbm`` printed
 nothing. An error a printed document carries, such as an agent's or a backup's, is reduced
-the same way.
+the same way. When PBM names a running operation, the status step also hands the string to
+one ``mongosh`` running a fixed query, for the ids, types and heartbeats of PBM's locks.
 
 A restore's steps each ask one fixed query in one ``mongosh``, which gets the agent's
 connection string and what the step was asked for in its environment. The query writes one
@@ -111,6 +112,7 @@ from app.extensions.apps.om_backup.models import (
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR
 from app.extensions.apps.shared.om.pbm import (
     PBM_BUSY_TEXT,
+    PBM_HEARTBEAT_MAX_S,
     PBM_KNOWN_ERRORS,
     PBM_RESTORE_ERRORS,
     PBM_UNRECOGNIZED_ERROR,
@@ -1040,6 +1042,8 @@ class StepReport(StrEnum):
     :cvar PBM_EXIT: ``pbm`` ended; followed by ``:<exit status>``.
     :cvar RESYNC_LOG_BEGIN: The reduced log of PBM's storage resyncs follows.
     :cvar RESYNC_LOG_END: The reduced log ended.
+    :cvar LOCKS_BEGIN: The locks of PBM's operations follow, as one line of JSON.
+    :cvar LOCKS_END: The locks ended.
     :cvar MANIFEST_BEGIN: The member's namespaces follow, as one line of JSON.
     :cvar MANIFEST_END: The member's namespaces ended.
     :cvar MANIFEST_UNREADABLE: ``mongosh`` did not read the member's namespaces.
@@ -1109,6 +1113,8 @@ class StepReport(StrEnum):
     PBM_EXIT = "pbm_exit"
     RESYNC_LOG_BEGIN = "resync_log_begin"
     RESYNC_LOG_END = "resync_log_end"
+    LOCKS_BEGIN = "locks_begin"
+    LOCKS_END = "locks_end"
     MANIFEST_BEGIN = "manifest_begin"
     MANIFEST_END = "manifest_end"
     MANIFEST_UNREADABLE = HostStepReason.MANIFEST_UNREADABLE.value
@@ -1147,8 +1153,6 @@ _QUERY_PASSWORD_VAR = "OM_QUERY_PASSWORD"  # noqa: S105
 #: MongoDB's code for a login that failed, and for a write a capped collection refuses.
 _AUTHENTICATION_FAILED = 18
 _ILLEGAL_OPERATION = 20
-#: After how many seconds without a heartbeat an agent or a lock is dead, as PBM counts.
-_HEARTBEAT_MAX_S = 30
 #: The most restore commands, and the newest records, a reading of the restores lists.
 _COMMANDS_MAX = 200
 _RECORDS_MAX = 10
@@ -1226,6 +1230,25 @@ _RESTORES_QUERY = (
     "};\n"
     "const clusterTimeOf = (from) => secondsOf(helloOf(from).$clusterTime.clusterTime);\n"
 )
+#: The query the status step runs for the locks of PBM's operations. The time is read before
+#: them, so no lock looks older than it is, and only from the primary, as a secondary that
+#: lags shows old heartbeats.
+_LOCKS_QUERY = (
+    f"{_PRIMARY_QUERY}"
+    f"{_RESTORES_QUERY}"
+    "const answer = () => {\n"
+    "  const conn = openPrimary();\n"
+    f'  if (conn === null || !helloOf(conn).isWritablePrimary) return "{_NO_PRIMARY}";\n'
+    "  const now = clusterTimeOf(conn);\n"
+    '  return text({cluster_time: now, locks: locksOf(conn.getDB("admin"))\n'
+    "    .map(({id, type, heartbeat_at}) => ({id, type, heartbeat_at}))});\n"
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: How long the status step waits for its locks, in seconds, and what it finds a running
+#: operation by in the document ``pbm`` printed.
+_LOCKS_READ_MAX_S = 30
+_RUNNING_KEY = '"running":{"'
 #: How often, and with how many milliseconds between, the mode of the write block is read
 #: while the server does not know it.
 _WRITE_MODE_READS = 5
@@ -1341,7 +1364,7 @@ _RESTORE_READY_QUERY = (
     '  const agent = admin.getCollection("pbmAgents").findOne({n: hello.me},\n'
     '    {hb: 1, "pbms.ok": 1, "nodes.ok": 1, "stors.ok": 1});\n'
     "  const ready = agent && agent.pbms?.ok && agent.nodes?.ok && agent.stors?.ok\n"
-    f"    && clusterTimeOf(conn) - secondsOf(agent.hb) <= {_HEARTBEAT_MAX_S};\n"
+    f"    && clusterTimeOf(conn) - secondsOf(agent.hb) <= {PBM_HEARTBEAT_MAX_S};\n"
     f'  if (!ready) return "{StepReport.AGENT_NOT_READY}";\n'
     f'  return commandsOf(admin).some(isWaiting) ? "{StepReport.RESTORE_WAITING}"\n'
     f'    : "{_READY}";\n'
@@ -1359,7 +1382,7 @@ _RESTART_READY_QUERY = (
     '  const admin = conn.getDB("admin");\n'
     "  const locks = locksOf(admin);\n"
     "  const now = clusterTimeOf(conn);\n"
-    f"  if (locks.some((lock) => now - lock.heartbeat_at <= {_HEARTBEAT_MAX_S})) {{\n"
+    f"  if (locks.some((lock) => now - lock.heartbeat_at <= {PBM_HEARTBEAT_MAX_S})) {{\n"
     f'    return "{StepReport.PBM_BUSY_ELSEWHERE}";\n'
     "  }\n"
     f'  return commandsOf(admin).some(isWaiting) ? "{StepReport.RESTORE_WAITING}"\n'
@@ -1902,6 +1925,50 @@ def _require_mongosh() -> str:
     )
 
 
+def _write_query(name: str, query: str) -> str:
+    """Return the bash that writes a query to ``$work/<name>.js``.
+
+    :param name: The name of the query's files in the private directory.
+    :param query: The query.
+    :return: The bash.
+    """
+    return f"cat > \"$work/{name}.js\" <<'OM_BACKUP_QUERY'\n{query}OM_BACKUP_QUERY\n"
+
+
+def _query_command(name: str, *, env: str = "") -> str:
+    """Return the command that runs a query :func:`_write_query` wrote.
+
+    :param name: The name of the query's files in the private directory.
+    :param env: As :func:`_run_query` takes it.
+    :return: One simple bash command, without the line's end.
+    """
+    return (
+        f"HOME=$work {env}{_QUERY_URI_VAR}=$uri {_QUERY_OUT_VAR}=$work/{name}.json "
+        f'mongosh --nodb --quiet --norc --file "$work/{name}.js" '
+        "</dev/null >/dev/null 2>&1"
+    )
+
+
+def _wait_or_kill(limit_s: int) -> str:
+    """Return the bash that waits for the command just started in the background.
+
+    The command stays the only process that holds the secret in its environment, which
+    ``timeout`` would hold too.
+
+    :param limit_s: After how many seconds to kill the command.
+    :return: Bash leaving its exit status in ``rc``.
+    """
+    return (
+        "rc=0 pid=$! alive=yes\n"
+        f"for _ in $(seq 1 {limit_s}); do\n"
+        '  if ! kill -0 "$pid" 2>/dev/null; then alive=; break; fi\n'
+        "  sleep 1\n"
+        "done\n"
+        'if [ -n "$alive" ]; then kill -KILL "$pid" 2>/dev/null || true; fi\n'
+        'wait "$pid" 2>/dev/null || rc=$?\n'
+    )
+
+
 def _run_query(name: str, query: str, unread: StepReport, *, env: str = "") -> str:
     """Return the bash that runs one fixed query in ``mongosh`` with the agent's string.
 
@@ -1919,12 +1986,9 @@ def _run_query(name: str, query: str, unread: StepReport, *, env: str = "") -> s
     :return: Bash reporting ``unread`` and stopping when the query wrote nothing.
     """
     return (
-        f"cat > \"$work/{name}.js\" <<'OM_BACKUP_QUERY'\n"
-        f"{query}"
-        "OM_BACKUP_QUERY\n"
-        f"if ! HOME=$work {env}{_QUERY_URI_VAR}=$uri {_QUERY_OUT_VAR}=$work/{name}.json "
-        f'mongosh --nodb --quiet --norc --file "$work/{name}.js" '
-        f'</dev/null >/dev/null 2>&1 || [ ! -s "$work/{name}.json" ]; then\n'
+        f"{_write_query(name, query)}"
+        f"if ! {_query_command(name, env=env)} "
+        f'|| [ ! -s "$work/{name}.json" ]; then\n'
         f"  report {unread}\n"
         "  exit 1\n"
         "fi\n"
@@ -2759,8 +2823,9 @@ def build_status_script(*, nonce: str) -> str:
     """Render the ``pbm_status`` step's body.
 
     Prints ``pbm status``, then, when that succeeded, PBM's log of its storage resyncs
-    with every message but the fixed texts emptied (:data:`_RESYNC_REDUCTION`). A log
-    that cannot be read prints nothing and fails nothing.
+    with every message but the fixed texts emptied (:data:`_RESYNC_REDUCTION`), and, when
+    PBM names a running operation, the locks (:data:`_LOCKS_QUERY`). A log or locks that
+    cannot be read print nothing and fail nothing.
 
     :param nonce: The dispatch's nonce.
     :return: The body.
@@ -2775,6 +2840,14 @@ def build_status_script(*, nonce: str) -> str:
         '"$work/resync.out" > "$work/resync.json"\n'
         f'  section "$work/resync.json" {StepReport.RESYNC_LOG_BEGIN} '
         f"{StepReport.RESYNC_LOG_END}\n"
+        "fi\n"
+        f'if grep -qF {shlex.quote(_RUNNING_KEY)} "$work/pbm.out"; then\n'
+        f"{_write_query('locks', _LOCKS_QUERY)}"
+        f"{_query_command('locks')} &\n"
+        f"{_wait_or_kill(_LOCKS_READ_MAX_S)}"
+        '  if [ "$rc" -eq 0 ] && [ -s "$work/locks.json" ]; then\n'
+        f'    section "$work/locks.json" {StepReport.LOCKS_BEGIN} {StepReport.LOCKS_END}\n'
+        "  fi\n"
         "fi\n"
     )
 
@@ -2805,16 +2878,9 @@ def _read_archive() -> str:
         it did not end in :data:`_ARCHIVE_READ_WAIT_S` seconds.
     """
     return (
-        "rc=0\n"
         'PBM_MONGODB_URI=$uri pbm describe-backup "$1" --with-collections -o json '
         '</dev/null >"$work/pbm.out" 2>"$work/pbm.err" &\n'
-        "pid=$! alive=yes\n"
-        f"for _ in $(seq 1 {_ARCHIVE_READ_WAIT_S}); do\n"
-        '  if ! kill -0 "$pid" 2>/dev/null; then alive=; break; fi\n'
-        "  sleep 1\n"
-        "done\n"
-        'if [ -n "$alive" ]; then kill -KILL "$pid" 2>/dev/null || true; fi\n'
-        'wait "$pid" 2>/dev/null || rc=$?\n'
+        f"{_wait_or_kill(_ARCHIVE_READ_WAIT_S)}"
     )
 
 

@@ -44,6 +44,7 @@ from typing import Any, NamedTuple
 __all__ = [
     "MIN_SUPPORTED_RELEASE",
     "PBM_BUSY_TEXT",
+    "PBM_HEARTBEAT_MAX_S",
     "PBM_KNOWN_ERRORS",
     "PBM_RESTORE_ERRORS",
     "PBM_UNRECOGNIZED_ERROR",
@@ -68,6 +69,7 @@ __all__ = [
     "PbmVersion",
     "backup_status",
     "is_supported_release",
+    "operation_stalled",
     "parse_backup_start",
     "parse_config",
     "parse_delete_backup",
@@ -108,6 +110,10 @@ _MISSING_CONFIG = re.compile(
 
 #: What every release prints when another PBM operation holds the lock.
 PBM_BUSY_TEXT = "another operation in progress"
+#: After how many seconds without a heartbeat PBM takes an agent or a lock as stale.
+PBM_HEARTBEAT_MAX_S = 30
+#: The type of the lock point-in-time recovery holds beside any other operation's.
+_PITR_LOCK = "pitr"
 #: The seconds of the placeholder PBM keeps as a backup's last write until it is known.
 _UNSET_LAST_WRITE = 1
 
@@ -544,11 +550,14 @@ class PbmRunningOp:
     :param status: PBM's status text for the operation, or ``None`` when absent.
     :param name: The backup being taken or restored, or ``None`` when the operation
         names none.
+    :param op_id: PBM's id of the operation, which its locks carry too, or ``None`` when
+        absent.
     """
 
     op_type: str | None
     status: str | None
     name: str | None
+    op_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1102,7 +1111,51 @@ def _parse_running(running: Mapping[str, Any]) -> PbmRunningOp | None:
         op_type=_as_optional_str(running.get("type")),
         status=_as_optional_str(running.get("status")),
         name=_as_optional_str(running.get("name")) or None,
+        op_id=_as_optional_str(running.get("opID")) or None,
     )
+
+
+def operation_stalled(running: PbmRunningOp, reading: Any) -> bool:
+    """Return whether the operation PBM reports running gives no sign of life.
+
+    PBM reports an operation as long as a lock of it exists, also one a killed agent
+    left. An operation is stalled when it has a lock and neither one of its own nor one
+    of another operation, but for point-in-time recovery's, had a heartbeat within
+    :data:`PBM_HEARTBEAT_MAX_S` seconds of the cluster time.
+
+    It may still go on: a frozen agent can continue, and for a few seconds after a longer
+    time without a primary, when no agent could renew its lock, a live operation looks
+    stalled too.
+
+    :param running: The operation.
+    :param reading: The locks as the host read them: a mapping of ``cluster_time``, in
+        seconds, and ``locks``, each with ``id``, ``type`` and ``heartbeat_at``, or
+        ``None`` when they were not read.
+    :return: ``True`` when it is stalled, ``False`` when it is not or that is not known.
+    """
+    locks = _as_mapping(reading).get("locks")
+    now = _as_seconds(_as_mapping(reading).get("cluster_time"))
+    if running.op_id is None or now is None or not isinstance(locks, list):
+        return False
+    is_found = False
+    for lock in map(_as_mapping, locks):
+        is_own = lock.get("id") == running.op_id
+        if not is_own and lock.get("type") == _PITR_LOCK:
+            continue
+        heartbeat_at = _as_seconds(lock.get("heartbeat_at"))
+        if heartbeat_at is None or now - heartbeat_at <= PBM_HEARTBEAT_MAX_S:
+            return False
+        is_found = is_found or is_own
+    return is_found
+
+
+def _as_seconds(value: Any) -> int | None:
+    """Return a time in whole seconds, or ``None`` for anything else.
+
+    :param value: The parsed JSON value.
+    :return: The value when it is a positive integer.
+    """
+    return value if type(value) is int and value > 0 else None
 
 
 def _parse_location(settings: Mapping[str, Any]) -> PbmStorageLocation:

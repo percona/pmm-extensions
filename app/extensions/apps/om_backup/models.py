@@ -1326,18 +1326,23 @@ class PbmStatusAgent(BaseModel):
 class PbmRunningOperation(BaseModel):
     """Report the operation PBM is running.
 
-    PBM names a backup whose agent died here until another operation runs; its snapshot
-    then has the error code ``stalled``.
+    PBM goes on naming an operation whose agent was killed; ``stalled`` marks one that
+    gives no sign of life. A backup's snapshot has an error code of that name too.
 
     :param type: The operation, such as ``backup``, ``restore`` or ``resync``, or
         ``None`` when PBM names none.
     :param name: The backup it takes or restores, or ``None`` when it names none.
+    :param stalled: Whether the operation gave no sign of life for more than 30 seconds of
+        the cluster's time, while nothing else runs but point-in-time recovery. An agent
+        that was only frozen may still go on with it. ``False`` also when that could not
+        be read.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     type: _PbmText | None
     name: _PbmText | None
+    stalled: bool = False
 
 
 class PbmSnapshot(BaseModel):

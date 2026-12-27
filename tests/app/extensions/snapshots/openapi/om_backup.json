@@ -6862,7 +6862,7 @@
       },
       "om_backup__PbmRunningOperation": {
         "additionalProperties": false,
-        "description": "Report the operation PBM is running.\n\nPBM names a backup whose agent died here until another operation runs; its snapshot\nthen has the error code ``stalled``.\n\n:param type: The operation, such as ``backup``, ``restore`` or ``resync``, or\n    ``None`` when PBM names none.\n:param name: The backup it takes or restores, or ``None`` when it names none.",
+        "description": "Report the operation PBM is running.\n\nPBM goes on naming an operation whose agent was killed; ``stalled`` marks one that\ngives no sign of life. A backup's snapshot has an error code of that name too.\n\n:param type: The operation, such as ``backup``, ``restore`` or ``resync``, or\n    ``None`` when PBM names none.\n:param name: The backup it takes or restores, or ``None`` when it names none.\n:param stalled: Whether the operation gave no sign of life for more than 30 seconds of\n    the cluster's time, while nothing else runs but point-in-time recovery. An agent\n    that was only frozen may still go on with it. ``False`` also when that could not\n    be read.",
         "properties": {
           "name": {
             "anyOf": [
@@ -6876,6 +6876,11 @@
               }
             ],
             "title": "Name"
+          },
+          "stalled": {
+            "default": false,
+            "title": "Stalled",
+            "type": "boolean"
           },
           "type": {
             "anyOf": [

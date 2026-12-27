@@ -740,7 +740,44 @@ class TestStatusOutcome:
 
         assert isinstance(summary, PbmStatusResult)
         assert summary.running == PbmRunningOperation(type="backup", name=BACKUP_NAME)
+        assert summary.running.stalled is False
         assert summary.snapshots[0].status is PbmBackupStatus.RUNNING
+
+    @pytest.mark.parametrize(
+        ("printed", "stalled"),
+        [
+            ('{"cluster_time":1000,"locks":[%s969}]}', True),
+            ('{"cluster_time":1000,"locks":[%s970}]}', False),
+            ('{"cluster_time":1000,"locks":[]}', False),
+            ("no_primary", False),
+            ("", False),
+        ],
+        ids=["dead", "alive", "no-lock", "no-primary", "withheld"],
+    )
+    def test_a_running_operation_without_a_sign_of_life_is_stalled(
+        self, printed: str, *, stalled: bool
+    ) -> None:
+        """Mark an operation that gives no sign of life, and never guess."""
+        document = json.loads(recorded("11-backup-done-status.json"))
+        document["running"] = {"type": "delete", "opID": "op1"}
+        lock = '{"id":"op1","type":"delete","heartbeat_at":'
+
+        summary = answered(
+            BackupStepKind.PBM_STATUS,
+            json.dumps(document),
+            extra=(
+                report(StepReport.LOCKS_BEGIN),
+                printed.replace("%s", lock),
+                report(StepReport.LOCKS_END),
+            ),
+        ).summary
+
+        assert isinstance(summary, PbmStatusResult)
+        assert summary.model_dump()["running"] == {
+            "type": "delete",
+            "name": None,
+            "stalled": stalled,
+        }
 
     @pytest.mark.parametrize(
         ("messages", "expected"),

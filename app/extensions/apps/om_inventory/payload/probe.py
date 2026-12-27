@@ -162,6 +162,8 @@ PBM_BUDGET_SEC = 60
 #: that fails and the ``pitr`` section reads the config.
 #: ``running`` is before ``backups``, so the list is never older than the operation.
 PBM_STATUS_SECTIONS = ("cluster", "running", "pitr", "backups")
+#: The collections in ``admin`` PBM keeps the locks of its operations in.
+PBM_LOCK_COLLECTIONS = ("pbmLock", "pbmLockOp")
 #: The ``pbm logs`` read of the storage resyncs at info level and above. A resync logs its
 #: outcome last, so the newest 100 entries hold the newest resync's outcome once it has one.
 PBM_RESYNC_LOG_ARGS = ("logs", "-e", "resync", "-s", "I", "-t", "100", "-o", "json")
@@ -2059,6 +2061,59 @@ def read_write_block_mode(uri):
     return int(mode) if mode in (1, 2, 3) else None
 
 
+def read_pbm_locks(uri):
+    """Return the locks of PBM's operations and the cluster time they are read at.
+
+    The time is read before the locks, so none looks older than it is, and both come from
+    the primary, as a secondary that lags shows old heartbeats.
+
+    :param uri: The resolved connection string for this cluster's reader.
+    :return: A mapping of ``cluster_time``, in seconds, and ``locks``, each with ``id``,
+        ``type`` and ``heartbeat_at``, or ``None`` when no primary answered in full.
+    """
+    from pymongo import MongoClient, ReadPreference
+    from pymongo.errors import PyMongoError
+
+    primary = ReadPreference.PRIMARY
+    locks = []
+    try:
+        with MongoClient(
+            uri,
+            directConnection=False,
+            serverSelectionTimeoutMS=DEFAULT_CONNECT_TIMEOUT_MS,
+            socketTimeoutMS=DEFAULT_CONNECT_TIMEOUT_MS,
+        ) as client:
+            hello = client.admin.command("hello", read_preference=primary)
+            if not hello.get("isWritablePrimary"):
+                return None
+            cluster_time = hello["$clusterTime"]["clusterTime"].time
+            for name in PBM_LOCK_COLLECTIONS:
+                held = client.admin.get_collection(name, read_preference=primary)
+                for lock in held.find({}, {"_id": 0, "opid": 1, "type": 1, "hb": 1}):
+                    locks.append(
+                        {
+                            "id": lock.get("opid"),
+                            "type": lock.get("type"),
+                            "heartbeat_at": getattr(lock.get("hb"), "time", None),
+                        }
+                    )
+    except (PyMongoError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return {"cluster_time": cluster_time, "locks": locks}
+
+
+def _names_operation(section):
+    """Return whether the ``running`` section of ``pbm status`` names an operation.
+
+    :param section: The section's result from :func:`run_pbm`.
+    :return: ``True`` when it does, ``False`` when none runs or it was not read.
+    """
+    try:
+        return bool(json.loads(section["stdout"]).get("running"))
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 def collect_pbm_cluster(uri):
     """Return the cluster's PBM state, read with the connection string in the environment.
 
@@ -2066,12 +2121,13 @@ def collect_pbm_cluster(uri):
     time budget, and reduces the log and the config on the host. The log goes first so
     the status calls cannot spend the budget it needs. The record carries no connection
     string: every stream is redacted before it returns. Whether users' writes are blocked
-    is read from MongoDB itself, not through PBM.
+    is read from MongoDB itself, not through PBM, and so are the locks, only when PBM
+    names a running operation.
 
     :param uri: The resolved connection string for this cluster's reader.
     :return: A ``pbm_cluster`` mapping of the CLI version, each section's result, the
-        reduced config, the reduced resync log, ``None`` when it did not read, and the
-        write block's mode.
+        reduced config, the reduced resync log, ``None`` when it did not read, the write
+        block's mode and the locks, ``None`` when they were not read.
     """
     deadline = time.monotonic() + PBM_BUDGET_SEC
     _, resync_log = _read_pbm_reduced(
@@ -2095,6 +2151,7 @@ def collect_pbm_cluster(uri):
         "config_error": None if reduced is not None else config_read["stderr"] or "bad_output",
         "resync_log": resync_log,
         "write_block_mode": read_write_block_mode(uri),
+        "locks": read_pbm_locks(uri) if _names_operation(sections["running"]) else None,
     }
 
 

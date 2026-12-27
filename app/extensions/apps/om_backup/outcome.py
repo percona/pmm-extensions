@@ -92,6 +92,7 @@ from app.extensions.apps.om_backup.scripts import (
 )
 from app.extensions.apps.shared.om.pbm import (
     backup_status,
+    operation_stalled,
     parse_backup_start,
     parse_delete_backup,
     parse_describe_backup,
@@ -772,28 +773,30 @@ def _read_failure(error: PbmError) -> StepOutcome:
     )
 
 
-def _resync_log(stdout: str, nonce: str) -> Any:
-    """Return the resync log a status step printed.
+def _printed_document(
+    stdout: str, nonce: str, begin: StepReport, end: StepReport
+) -> Any:
+    """Return a document a status step printed after ``pbm``'s answer.
 
     :param stdout: The script's stdout.
     :param nonce: The dispatch's nonce.
+    :param begin: The report before the document.
+    :param end: The report after it.
     :return: The parsed document, or ``None`` when the step printed none or it is not
         JSON.
     """
-    text = _section(
-        stdout, nonce, StepReport.RESYNC_LOG_BEGIN, StepReport.RESYNC_LOG_END
-    )
     try:
-        return json.loads(text)
+        return json.loads(_section(stdout, nonce, begin, end))
     except ValueError, RecursionError:
         return None
 
 
-def _status_outcome(answer: _PbmAnswer, resync_log: Any) -> StepOutcome:
+def _status_outcome(answer: _PbmAnswer, resync_log: Any, locks: Any) -> StepOutcome:
     """Read a status step's answer.
 
     :param answer: What ``pbm status`` answered.
     :param resync_log: The parsed log of PBM's storage resyncs, or ``None``.
+    :param locks: The parsed locks of PBM's operations, or ``None``.
     :return: The outcome.
     """
     document = read_pbm_json(*answer)
@@ -820,7 +823,9 @@ def _status_outcome(answer: _PbmAnswer, resync_log: Any) -> StepOutcome:
             running=None
             if status.running is None
             else PbmRunningOperation(
-                type=status.running.op_type or None, name=status.running.name or None
+                type=status.running.op_type or None,
+                name=status.running.name or None,
+                stalled=operation_stalled(status.running, locks),
             ),
             snapshots=[
                 PbmSnapshot(
@@ -1245,7 +1250,18 @@ def _backup_outcome(
     try:
         match step_kind:
             case BackupStepKind.PBM_STATUS:
-                outcome = _status_outcome(answer, _resync_log(stdout, nonce))
+                outcome = _status_outcome(
+                    answer,
+                    _printed_document(
+                        stdout,
+                        nonce,
+                        StepReport.RESYNC_LOG_BEGIN,
+                        StepReport.RESYNC_LOG_END,
+                    ),
+                    _printed_document(
+                        stdout, nonce, StepReport.LOCKS_BEGIN, StepReport.LOCKS_END
+                    ),
+                )
             case BackupStepKind.PBM_BACKUP_START:
                 outcome = _start_outcome(answer)
             case BackupStepKind.PBM_RESTORE_START:

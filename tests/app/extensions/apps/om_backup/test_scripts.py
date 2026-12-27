@@ -69,6 +69,7 @@ from app.extensions.apps.om_backup.models import (
     PbmFsCheckResult,
     PbmInstallResult,
     PbmRestoreStartResult,
+    PbmRunningOperation,
     PbmStatusResult,
     RestoreStateResult,
     RoleGrant,
@@ -106,6 +107,8 @@ from app.extensions.apps.om_backup.scripts import (
     _INVENTORY_QUERY,
     _INVENTORY_READ_MAX_MS,
     _LAG_WAIT_S,
+    _LOCKS_QUERY,
+    _LOCKS_READ_MAX_S,
     _LOGIN_PAUSE_MS,
     _LOGIN_QUERY,
     _MANIFEST_QUERY,
@@ -382,6 +385,7 @@ _STUBS = {
         'cp --preserve=mode -- "$query" "$STUB_CAPTURE/${query##*/}"\n'
         'printf "Connecting to: %s\\n" "$OM_QUERY_URI"\n'
         'printf "MongoServerError: bad auth %s\\n" "$OM_QUERY_URI" >&2\n'
+        'if [ -n "${STUB_MONGOSH_HANGS:-}" ]; then exec /usr/bin/sleep 30; fi\n'
         'if [ -n "${STUB_MONGOSH_WRITES:-}" ]; then\n'
         '  printf "%s\\n" "$STUB_MONGOSH_WRITES" > "$OM_QUERY_OUT"\n'
         "fi\n"
@@ -4297,6 +4301,10 @@ _STATUS_ANSWER = (
     '{"backups":{"type":"S3","path":"s3://bucket.internal","snapshot":[]},'
     '"cluster":[],"pitr":{"conf":false,"run":false},"running":{}}'
 )
+#: The status of a cluster that deletes a backup.
+_DELETE_RUNS = _STATUS_ANSWER.replace(
+    '"running":{}', f'"running":{{"type":"delete","opID":"{COMMAND_ID}"}}'
+)
 #: The line the manifest's query writes for a member with one collection.
 _MANIFEST_LINE = json.dumps(
     {
@@ -4393,6 +4401,67 @@ class TestBackupStepsRun:
         assert holding <= {"pbm", "mongosh"}
         printed = run.argv + run.stdout + run.stderr
         assert not any(form in printed for form in secret_forms())
+
+    @pytest.mark.parametrize(
+        ("answer", "stub", "read", "stalled"),
+        [
+            (_DELETE_RUNS, {}, True, True),
+            (_DELETE_RUNS, {"STUB_MONGOSH_RC": "1"}, True, False),
+            (_DELETE_RUNS, {"STUB_MONGOSH_WRITES": ""}, True, False),
+            (_DELETE_RUNS, {"STUB_MONGOSH_WRITES": _URI}, True, False),
+            (_STATUS_ANSWER, {}, False, None),
+        ],
+        ids=["read", "failed", "nothing-written", "withheld", "idle"],
+    )
+    def test_a_status_reads_the_locks_of_a_running_operation(
+        self,
+        tmp_path: Path,
+        answer: str,
+        stub: dict[str, str],
+        *,
+        read: bool,
+        stalled: bool | None,
+    ) -> None:
+        """Report a stalled operation, and fail nothing when its locks are not read."""
+        lock = {"id": COMMAND_ID, "type": "delete", "heartbeat_at": 900}
+        locks = json.dumps({"cluster_time": 1000, "locks": [lock]})
+
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            **{"STUB_ANSWER": answer, "STUB_MONGOSH_WRITES": locks} | stub,
+        )
+
+        assert run.returncode == 0
+        assert (run.capture / "mongosh-uri").exists() is read
+        summary = backup_outcome(run, BackupStepKind.PBM_STATUS).summary
+        assert isinstance(summary, PbmStatusResult)
+        assert (summary.running and summary.running.stalled) is stalled
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    def test_a_status_does_not_wait_for_locks_that_do_not_come(
+        self, tmp_path: Path
+    ) -> None:
+        """Kill the query after its time and report the status without the locks."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+        body = build_status_script(nonce=_NONCE)
+        wait = f"seq 1 {_LOCKS_READ_MAX_S}"
+        assert body.count(wait) == 1
+
+        run = run_step(
+            tmp_path,
+            body.replace(wait, "seq 1 2"),
+            STUB_ANSWER=_DELETE_RUNS,
+            STUB_MONGOSH_HANGS="1",
+        )
+
+        assert run.returncode == 0
+        summary = backup_outcome(run, BackupStepKind.PBM_STATUS).summary
+        assert isinstance(summary, PbmStatusResult)
+        assert summary.running == PbmRunningOperation(
+            type="delete", name=None, stalled=False
+        )
 
     @pytest.mark.parametrize("step_kind", list(BACKUP_BODIES))
     def test_bash_keeps_its_own_files_in_the_private_directory(
@@ -7787,6 +7856,34 @@ def _pbm_world(**collections: list[dict[str, Any]]) -> dict[str, Any]:
     :return: The replica set.
     """
     return cluster(pbm={"pbmCmd": [], "pbmRestores": [], **collections}, mode=1)
+
+
+class TestLocksQuery:
+    """Run the status step's query for the locks against made-up replica sets."""
+
+    def test_the_locks_of_both_collections_are_listed(self, tmp_path: Path) -> None:
+        """Write the primary's time and each lock's id, type and heartbeat."""
+        world = _pbm_world(
+            pbmLock=[_lock(400, type="delete")], pbmLockOp=[_lock(995, type="pitr")]
+        )
+
+        assert json.loads(run_query(tmp_path, _LOCKS_QUERY, world)) == {
+            "cluster_time": 1000,
+            "locks": [
+                {"id": COMMAND_ID, "type": "delete", "heartbeat_at": 400},
+                {"id": COMMAND_ID, "type": "pitr", "heartbeat_at": 995},
+            ],
+        }
+
+    def test_a_member_that_is_no_primary_answers_with_a_word(
+        self, tmp_path: Path
+    ) -> None:
+        """Read no lock where a heartbeat may be older than on the primary."""
+        world = _pbm_world(pbmLock=[_lock(400)]) | {
+            "hellos": [_PRIMARY | {"isWritablePrimary": False}]
+        }
+
+        assert run_query(tmp_path, _LOCKS_QUERY, world) == "no_primary\n"
 
 
 class TestRestoreStateQuery:

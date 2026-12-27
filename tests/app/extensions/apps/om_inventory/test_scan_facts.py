@@ -75,6 +75,7 @@ def _cluster_record(
     config: dict | None = None,
     resync_log: list[dict] | None = None,
     write_block_mode: int | None = None,
+    locks: dict | None = None,
 ) -> dict:
     """Return a ``pbm_cluster`` record built from the given section results."""
     return {
@@ -83,6 +84,7 @@ def _cluster_record(
         "config": config,
         "resync_log": resync_log,
         "write_block_mode": write_block_mode,
+        "locks": locks,
     }
 
 
@@ -304,10 +306,37 @@ class TestPbmClusterFacts:
             "type": "backup",
             "name": "2026-12-10T00:00:00Z",
             "status": "snapshot backup",
+            "stalled": False,
         }
         assert facts["pbm.cluster.backups_truncated"] is False
         assert classes["pbm.cluster.snapshots"] is FactClass.PUBLIC
         assert "shop" not in str(facts)
+
+    @pytest.mark.parametrize(
+        ("heartbeat_at", "stalled"), [(969, True), (970, False), (None, False)]
+    )
+    def test_a_running_operation_without_a_sign_of_life_is_stalled(
+        self, heartbeat_at: int | None, *, stalled: bool
+    ) -> None:
+        """Mark an operation that gives no sign of life."""
+        lock = {"id": "op1", "type": "delete", "heartbeat_at": heartbeat_at}
+        record = _cluster_record(
+            {
+                "cluster": _section(_CLUSTER_STDOUT),
+                "running": _section('{"running":{"type":"delete","opID":"op1"}}'),
+            },
+            locks={"cluster_time": 1000, "locks": [lock]},
+        )
+
+        facts, classes = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.running"] == {
+            "type": "delete",
+            "name": None,
+            "status": None,
+            "stalled": stalled,
+        }
+        assert classes["pbm.cluster.running"] is FactClass.PUBLIC
 
     @pytest.mark.parametrize(
         ("listed", "truncated"),

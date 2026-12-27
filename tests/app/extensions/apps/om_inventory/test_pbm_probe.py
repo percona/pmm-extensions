@@ -29,8 +29,8 @@ import stat
 import sys
 import time
 from pathlib import Path
-from types import ModuleType
-from typing import Any
+from types import ModuleType, SimpleNamespace
+from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
@@ -107,6 +107,11 @@ _DPKG_CONFIG_FILES = "deinstall ok config-files|2.17.0-1.noble"
 
 #: MongoDB's number for a cluster that blocks users' writes.
 _WRITES_BLOCKED = 2
+#: What the probe reads of a cluster with one lock.
+_LOCKS = {
+    "cluster_time": 1000,
+    "locks": [{"id": "op1", "type": "delete", "heartbeat_at": 900}],
+}
 
 
 class _PyMongoError(Exception):
@@ -701,11 +706,38 @@ class TestCollectPbmCluster:
     """Read the status sections, the config and the resync log, reducing on the host."""
 
     @pytest.fixture(autouse=True)
-    def _write_block(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Answer the write block's mode without a server."""
+    def _server(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Answer the write block's mode and the locks without a server."""
         monkeypatch.setattr(
             probe, "read_write_block_mode", lambda _uri: _WRITES_BLOCKED
         )
+        monkeypatch.setattr(probe, "read_pbm_locks", lambda _uri: _LOCKS)
+
+    @pytest.mark.parametrize(
+        ("running", "locks"),
+        [
+            ('{"running":{"type":"delete","opID":"op1"}}', _LOCKS),
+            ('{"running":{}}', None),
+            ("Error: connect to mongodb", None),
+            ("[]", None),
+            ("", None),
+        ],
+        ids=["runs", "idle", "failed", "another-shape", "empty"],
+    )
+    def test_the_locks_are_read_only_when_an_operation_is_named(
+        self, monkeypatch: pytest.MonkeyPatch, running: str, locks: dict | None
+    ) -> None:
+        """Read the locks for the operation PBM names, and none for an idle cluster."""
+
+        def fake_run_pbm(args: list[str], *_: object) -> dict[str, Any]:
+            named = args[-1] == "--sections=running"
+            stdout = running if named else "{}"
+            return {"stdout": stdout, "stderr": "", "exit": 0, "truncated": False}
+
+        monkeypatch.setattr(probe, "run_pbm", fake_run_pbm)
+        monkeypatch.setattr(probe, "_pbm_cli_version", lambda: "2.17.0")
+
+        assert probe.collect_pbm_cluster(URI)["locks"] == locks
 
     def test_reads_every_section_and_reduces_config(
         self, monkeypatch: pytest.MonkeyPatch
@@ -834,6 +866,97 @@ class TestCollectPbmCluster:
         assert cluster["resync_log"] is None
 
 
+def _put_pymongo(monkeypatch: pytest.MonkeyPatch, admin: MagicMock) -> MagicMock:
+    """Put a stand-in for pymongo in place.
+
+    :param monkeypatch: Puts it in place.
+    :param admin: The server's ``admin`` database.
+    :return: The stand-in for ``MongoClient``.
+    """
+    client = MagicMock(admin=admin)
+    client.__enter__.return_value = client
+    module = ModuleType("pymongo")
+    module.MongoClient = MagicMock(  # ty: ignore[unresolved-attribute]
+        return_value=client
+    )
+    module.ReadPreference = MagicMock()  # ty: ignore[unresolved-attribute]
+    errors = ModuleType("pymongo.errors")
+    errors.PyMongoError = _PyMongoError  # ty: ignore[unresolved-attribute]
+    monkeypatch.setitem(sys.modules, "pymongo", module)
+    monkeypatch.setitem(sys.modules, "pymongo.errors", errors)
+    return module.MongoClient
+
+
+class TestReadPbmLocks:
+    """Read the locks of PBM's operations from the primary."""
+
+    _HELLO: ClassVar[dict[str, Any]] = {
+        "isWritablePrimary": True,
+        "$clusterTime": {"clusterTime": SimpleNamespace(time=1000)},
+    }
+
+    @staticmethod
+    def _admin(hello: Any, held: dict[str, Any]) -> MagicMock:
+        """Return an ``admin`` database.
+
+        :param hello: What ``hello`` answers, or the error it raises.
+        :param held: The locks of each collection, or the error reading it raises.
+        :return: The database.
+        """
+        admin = MagicMock()
+        admin.command.side_effect = [hello]
+        admin.get_collection.side_effect = lambda name, **_: MagicMock(
+            find=MagicMock(side_effect=[held.get(name, [])])
+        )
+        return admin
+
+    def test_both_collections_are_read_from_the_primary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Return the id, type and heartbeat of each lock, and nothing else."""
+        dead = {"opid": "op1", "type": "delete", "hb": SimpleNamespace(time=900)}
+        admin = self._admin(
+            self._HELLO, {"pbmLock": [dead], "pbmLockOp": [{"type": "pitr"}]}
+        )
+        client = _put_pymongo(monkeypatch, admin)
+
+        assert probe.read_pbm_locks(URI) == {
+            "cluster_time": 1000,
+            "locks": [
+                {"id": "op1", "type": "delete", "heartbeat_at": 900},
+                {"id": None, "type": "pitr", "heartbeat_at": None},
+            ],
+        }
+        assert client.call_args.kwargs["directConnection"] is False
+
+    @pytest.mark.parametrize(
+        ("hello", "held"),
+        [
+            (_PyMongoError("no server"), {}),
+            (ValueError("port"), {}),
+            (_HELLO | {"isWritablePrimary": False}, {}),
+            ({"isWritablePrimary": True}, {}),
+            (_HELLO, {"pbmLock": _PyMongoError("not authorized")}),
+            (_HELLO, {"pbmLockOp": _PyMongoError("not authorized")}),
+        ],
+        ids=[
+            "no-server",
+            "bad-string",
+            "no-primary",
+            "no-time",
+            "no-permission",
+            "half-read",
+        ],
+    )
+    def test_locks_that_were_not_read_in_full_are_unknown(
+        self, monkeypatch: pytest.MonkeyPatch, hello: Any, held: dict[str, Any]
+    ) -> None:
+        """Return ``None``, never a part of the locks, and raise nothing."""
+        _put_pymongo(monkeypatch, self._admin(hello, held))
+
+        assert probe.read_pbm_locks(URI) is None
+
+
 class TestWriteBlockMode:
     """Read from MongoDB whether the cluster blocks users' writes."""
 
@@ -845,15 +968,7 @@ class TestWriteBlockMode:
         :param command: What ``client.admin.command`` does.
         :return: What the probe read.
         """
-        module = ModuleType("pymongo")
-        module.MongoClient = MagicMock(  # ty: ignore[unresolved-attribute]
-            return_value=MagicMock(admin=MagicMock(command=command))
-        )
-        module.ReadPreference = MagicMock()  # ty: ignore[unresolved-attribute]
-        errors = ModuleType("pymongo.errors")
-        errors.PyMongoError = _PyMongoError  # ty: ignore[unresolved-attribute]
-        monkeypatch.setitem(sys.modules, "pymongo", module)
-        monkeypatch.setitem(sys.modules, "pymongo.errors", errors)
+        _put_pymongo(monkeypatch, MagicMock(command=command))
         return probe.read_write_block_mode(URI)
 
     @pytest.mark.parametrize(

@@ -36,6 +36,7 @@ from app.extensions.apps.shared.om.pbm import (
     backup_status,
     is_supported_release,
     MIN_SUPPORTED_RELEASE,
+    operation_stalled,
     parse_backup_start,
     parse_config,
     parse_delete_backup,
@@ -44,6 +45,7 @@ from app.extensions.apps.shared.om.pbm import (
     parse_version,
     PBM_BUSY_TEXT,
     pbm_error_text,
+    PBM_HEARTBEAT_MAX_S,
     PBM_KNOWN_ERRORS,
     pbm_refusal,
     PBM_RESTORE_ERRORS,
@@ -57,6 +59,7 @@ from app.extensions.apps.shared.om.pbm import (
     PbmKnownError,
     PbmRefusal,
     PbmRestoreErrorCode,
+    PbmRunningOp,
     read_pbm_json,
     read_pbm_trailing_json,
     storage_not_initialized,
@@ -186,6 +189,7 @@ def test_parse_status_backup_running(release: str) -> None:
 
     assert status.running is not None
     assert status.running.op_type == "backup"
+    assert re.fullmatch(r"[0-9a-f]{24}", status.running.op_id or "")
     assert status.backup_count >= 1
     assert status.last_backup is not None
 
@@ -1149,3 +1153,68 @@ def test_a_status_without_a_configuration_is_refused_as_not_configured(
 
     assert isinstance(error, PbmError)
     assert pbm_refusal(error) is PbmRefusal.NOT_CONFIGURED
+
+
+_OP_ID = "6b188f0e8dc575cab31befe4"
+_NOW = 1_000
+_DEAD = _NOW - PBM_HEARTBEAT_MAX_S - 1
+_ALIVE = _NOW - PBM_HEARTBEAT_MAX_S
+
+
+def _lock(heartbeat_at: Any, op_id: str | None = _OP_ID, kind: str = "delete") -> dict:
+    """Return a lock as a host reports it."""
+    return {"id": op_id, "type": kind, "heartbeat_at": heartbeat_at}
+
+
+@pytest.mark.parametrize(
+    ("locks", "stalled"),
+    [
+        pytest.param([_lock(_DEAD)], True, id="dead"),
+        pytest.param([_lock(_ALIVE)], False, id="alive"),
+        pytest.param([_lock(_NOW + 5)], False, id="renewed-after-the-time-was-read"),
+        pytest.param([_lock(_DEAD), _lock(_DEAD - 9)], True, id="every-shard-dead"),
+        pytest.param([_lock(_DEAD), _lock(_ALIVE)], False, id="one-shard-alive"),
+        pytest.param([_lock(_DEAD), _lock(None)], False, id="one-heartbeat-unknown"),
+        pytest.param([_lock(0)], False, id="no-heartbeat"),
+        pytest.param([_lock("900")], False, id="not-a-time"),
+        pytest.param([], False, id="no-lock"),
+        pytest.param([_lock(_DEAD, "other")], False, id="only-of-another-operation"),
+        pytest.param(
+            [_lock(_DEAD), _lock(_ALIVE, "other", "backup")],
+            False,
+            id="another-operation-alive",
+        ),
+        pytest.param(
+            [_lock(_DEAD), _lock(_ALIVE, "other", "pitr")], True, id="recovery-alive"
+        ),
+        pytest.param([_lock(_DEAD), "text"], False, id="not-a-lock"),
+        pytest.param(None, False, id="no-list"),
+    ],
+)
+def test_an_operation_is_stalled_only_when_every_lock_is_old(
+    locks: Any, *, stalled: bool
+) -> None:
+    """Call an operation stalled on old heartbeats alone, and never on a doubt."""
+    running = PbmRunningOp(op_type="delete", status=None, name=None, op_id=_OP_ID)
+
+    assert operation_stalled(running, {"cluster_time": _NOW, "locks": locks}) is stalled
+
+
+@pytest.mark.parametrize(
+    ("op_id", "reading"),
+    [
+        (None, {"cluster_time": _NOW, "locks": [_lock(_DEAD, None)]}),
+        (_OP_ID, None),
+        (_OP_ID, "no_primary"),
+        (_OP_ID, {"locks": [_lock(_DEAD)]}),
+        (_OP_ID, {"cluster_time": None, "locks": [_lock(_DEAD)]}),
+    ],
+    ids=["no-operation-id", "not-read", "a-word", "no-time", "time-unknown"],
+)
+def test_an_operation_is_not_stalled_without_a_full_reading(
+    op_id: str | None, reading: Any
+) -> None:
+    """Count an operation as running when its locks or the time were not read."""
+    running = PbmRunningOp(op_type="delete", status=None, name=None, op_id=op_id)
+
+    assert operation_stalled(running, reading) is False
