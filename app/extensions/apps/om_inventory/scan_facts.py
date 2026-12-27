@@ -41,11 +41,15 @@ from app.extensions.apps.shared.om.classification import FactClass
 from app.extensions.apps.shared.om.pbm import (
     operation_stalled,
     parse_status,
+    PBM_UNRECORDED_RESTORE,
     PbmBackup,
     PbmError,
     PbmErrorKind,
+    PbmRunningOp,
+    PbmStatus,
     read_pbm_json,
     storage_not_initialized,
+    unrecorded_restore,
 )
 
 __all__ = [
@@ -189,6 +193,24 @@ def _merged_status(pbm_cluster: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _running_operation(
+    pbm_cluster: Mapping[str, Any], status: PbmStatus
+) -> PbmRunningOp | None:
+    """Return the operation that runs, also a restore that has no record yet.
+
+    :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
+    :param status: The status its sections make up.
+    :return: The operation, or ``None`` when PBM names none or was not read.
+    """
+    section = (pbm_cluster.get("sections") or {}).get("running") or {}
+    answer = read_pbm_json(
+        section.get("exit"), section.get("stdout"), section.get("stderr")
+    )
+    if isinstance(answer, PbmError) and answer.message == PBM_UNRECORDED_RESTORE:
+        return unrecorded_restore(pbm_cluster.get("locks"))
+    return status.running
+
+
 def _storage_location(config: Mapping[str, Any] | None, fallback: str | None) -> Any:
     """Return the storage location as endpoint, bucket and prefix, or a path.
 
@@ -304,14 +326,15 @@ def pbm_cluster_facts(
     status = parse_status(document)
     config = pbm_cluster.get("config")
     backups = (pbm_cluster.get("sections") or {}).get("backups") or {}
+    operation = _running_operation(pbm_cluster, status)
     running = (
         {
-            "type": status.running.op_type,
-            "name": status.running.name,
-            "status": status.running.status,
-            "stalled": operation_stalled(status.running, pbm_cluster.get("locks")),
+            "type": operation.op_type,
+            "name": operation.name,
+            "status": operation.status,
+            "stalled": operation_stalled(operation, pbm_cluster.get("locks")),
         }
-        if status.running is not None
+        if operation is not None
         else None
     )
     last_backup = (

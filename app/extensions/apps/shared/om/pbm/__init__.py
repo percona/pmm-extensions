@@ -43,6 +43,7 @@ from app.extensions.apps.shared.om.pbm.parse import (
     pbm_refusal,
     PBM_RESTORE_ERRORS,
     PBM_UNRECOGNIZED_ERROR,
+    PBM_UNRECORDED_RESTORE,
     pbm_version,
     PbmAgent,
     PbmBackup,
@@ -66,6 +67,7 @@ from app.extensions.apps.shared.om.pbm.parse import (
     RESYNC_INIT_FAILED,
     RESYNC_SUCCEEDED,
     storage_not_initialized,
+    unrecorded_restore,
 )
 
 __all__ = [
@@ -75,6 +77,7 @@ __all__ = [
     "PBM_KNOWN_ERRORS",
     "PBM_RESTORE_ERRORS",
     "PBM_UNRECOGNIZED_ERROR",
+    "PBM_UNRECORDED_RESTORE",
     "RESYNC_INIT_FAILED",
     "RESYNC_SUCCEEDED",
     "PbmAgent",
@@ -109,4 +112,5 @@ __all__ = [
     "read_pbm_json",
     "read_pbm_trailing_json",
     "storage_not_initialized",
+    "unrecorded_restore",
 ]

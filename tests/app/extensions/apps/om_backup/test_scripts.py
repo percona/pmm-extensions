@@ -153,6 +153,7 @@ from app.extensions.apps.shared.om.pbm import (
     parse_describe_backup,
     parse_status,
     PBM_KNOWN_ERRORS,
+    PBM_UNRECORDED_RESTORE,
     PbmBackupErrorCode,
     PbmKnownError,
     PbmRestoreErrorCode,
@@ -397,6 +398,9 @@ _STUBS = {
         '    printf "%s\\n" "${STUB_RESYNC_LOG-}"\n'
         '    exit "${STUB_RESYNC_LOG_RC:-0}" ;;\n'
         "  status | backup | restore | describe-backup | delete-backup)\n"
+        '    if [[ -n "${STUB_STATUS_ERROR:-}" && "$*" = "status -o json" ]]; then\n'
+        '      printf "Error: %s\\n" "$STUB_STATUS_ERROR" >&2; exit 1\n'
+        "    fi\n"
         '    if [[ -n "${STUB_COLLECTIONS:-}" && "$*" = *--with-collections* ]]; then\n'
         '      if [ -n "${STUB_COLLECTIONS_HANGS:-}" ]; then exec /usr/bin/sleep 30; fi\n'
         '      printf "%s" "$STUB_COLLECTIONS"\n'
@@ -4439,6 +4443,80 @@ class TestBackupStepsRun:
         assert (summary.running and summary.running.stalled) is stalled
         printed = run.argv + run.stdout + run.stderr
         assert not any(form in printed for form in secret_forms())
+
+    @pytest.mark.parametrize(
+        ("heartbeat_at", "stalled"), [(900, True), (995, False), (None, False)]
+    )
+    def test_a_status_reports_a_restore_without_a_record(
+        self, tmp_path: Path, heartbeat_at: int | None, *, stalled: bool
+    ) -> None:
+        """Read the rest of the status, and the restore from its lock."""
+        lock = {"id": COMMAND_ID, "type": "restore", "heartbeat_at": heartbeat_at}
+        locks = json.dumps({"cluster_time": 1000, "locks": [lock]})
+
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            STUB_STATUS_ERROR=PBM_UNRECORDED_RESTORE,
+            STUB_ANSWER=_STATUS_ANSWER.replace(',"running":{}', ""),
+            STUB_MONGOSH_WRITES="" if heartbeat_at is None else locks,
+        )
+
+        assert run.returncode == 0
+        assert _pbm_commands(run)[:2] == [
+            "pbm status -o json",
+            "pbm status -s cluster -s pitr -s backups -o json",
+        ]
+        summary = backup_outcome(run, BackupStepKind.PBM_STATUS).summary
+        assert isinstance(summary, PbmStatusResult)
+        assert summary.running == PbmRunningOperation(
+            type="restore", name=None, stalled=stalled
+        )
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "get status of running: get restore info: get: no server",
+            "get status of running: get backup info: get backup meta: not found",
+            f"{PBM_UNRECORDED_RESTORE} {_URI}",
+        ],
+        ids=["not-read", "backup", "more-text"],
+    )
+    def test_any_other_failed_status_stays_a_failure(
+        self, tmp_path: Path, error: str
+    ) -> None:
+        """Read nothing again, and fail without PBM's text."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            STUB_STATUS_ERROR=error,
+            STUB_ANSWER=_STATUS_ANSWER,
+        )
+
+        assert run.returncode == 1
+        assert _pbm_commands(run) == ["pbm status -o json"]
+        outcome = backup_outcome(run, BackupStepKind.PBM_STATUS)
+        assert outcome.reason == HostStepReason.PBM_UNREAD
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    def test_a_restore_without_a_record_does_not_hide_a_later_failure(
+        self, tmp_path: Path
+    ) -> None:
+        """Fail when the rest of the status cannot be read either."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            STUB_STATUS_ERROR=PBM_UNRECORDED_RESTORE,
+            STUB_ANSWER_RC="1",
+            STUB_ANSWER_ERROR="Error: connect to mongodb",
+        )
+
+        assert run.returncode == 1
+        outcome = backup_outcome(run, BackupStepKind.PBM_STATUS)
+        assert outcome.reason == HostStepReason.PBM_UNREAD
 
     def test_a_status_does_not_wait_for_locks_that_do_not_come(
         self, tmp_path: Path

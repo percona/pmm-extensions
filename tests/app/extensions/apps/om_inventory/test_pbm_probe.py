@@ -37,7 +37,10 @@ import pytest
 
 from app.extensions.apps.om_backup.scripts import STORAGE_KEY_FILE
 from app.extensions.apps.om_inventory.payload import probe
-from app.extensions.apps.shared.om.pbm import storage_not_initialized
+from app.extensions.apps.shared.om.pbm import (
+    PBM_UNRECORDED_RESTORE,
+    storage_not_initialized,
+)
 
 #: A connection string with a password, used across the redaction and resolution tests.
 URI = "mongodb://pbm:s3cr3t-pw@127.0.0.1:27017/?authSource=admin"
@@ -714,25 +717,42 @@ class TestCollectPbmCluster:
         monkeypatch.setattr(probe, "read_pbm_locks", lambda _uri: _LOCKS)
 
     @pytest.mark.parametrize(
-        ("running", "locks"),
+        ("running", "error", "locks"),
         [
-            ('{"running":{"type":"delete","opID":"op1"}}', _LOCKS),
-            ('{"running":{}}', None),
-            ("Error: connect to mongodb", None),
-            ("[]", None),
-            ("", None),
+            ('{"running":{"type":"delete","opID":"op1"}}', "", _LOCKS),
+            ('{"running":{}}', "", None),
+            ("", f"Error: {PBM_UNRECORDED_RESTORE}\n", _LOCKS),
+            ("", "Error: connect to mongodb", None),
+            ("[]", "", None),
+            ("", "", None),
         ],
-        ids=["runs", "idle", "failed", "another-shape", "empty"],
+        ids=[
+            "runs",
+            "idle",
+            "restore-without-a-record",
+            "failed",
+            "another-shape",
+            "empty",
+        ],
     )
     def test_the_locks_are_read_only_when_an_operation_is_named(
-        self, monkeypatch: pytest.MonkeyPatch, running: str, locks: dict | None
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        running: str,
+        error: str,
+        locks: dict | None,
     ) -> None:
-        """Read the locks for the operation PBM names, and none for an idle cluster."""
+        """Read the locks for the operation PBM shows, and none for an idle cluster."""
 
         def fake_run_pbm(args: list[str], *_: object) -> dict[str, Any]:
-            named = args[-1] == "--sections=running"
-            stdout = running if named else "{}"
-            return {"stdout": stdout, "stderr": "", "exit": 0, "truncated": False}
+            if args[-1] != "--sections=running":
+                return {"stdout": "{}", "stderr": "", "exit": 0, "truncated": False}
+            return {
+                "stdout": running,
+                "stderr": error,
+                "exit": int(bool(error)),
+                "truncated": False,
+            }
 
         monkeypatch.setattr(probe, "run_pbm", fake_run_pbm)
         monkeypatch.setattr(probe, "_pbm_cli_version", lambda: "2.17.0")

@@ -164,6 +164,8 @@ PBM_BUDGET_SEC = 60
 PBM_STATUS_SECTIONS = ("cluster", "running", "pitr", "backups")
 #: The collections in ``admin`` PBM keeps the locks of its operations in.
 PBM_LOCK_COLLECTIONS = ("pbmLock", "pbmLockOp")
+#: How ``pbm status`` fails while a restore holds its lock and has no record yet.
+PBM_UNRECORDED_RESTORE = "get status of running: get restore info: not found"
 #: The ``pbm logs`` read of the storage resyncs at info level and above. A resync logs its
 #: outcome last, so the newest 100 entries hold the newest resync's outcome once it has one.
 PBM_RESYNC_LOG_ARGS = ("logs", "-e", "resync", "-s", "I", "-t", "100", "-o", "json")
@@ -2103,11 +2105,14 @@ def read_pbm_locks(uri):
 
 
 def _names_operation(section):
-    """Return whether the ``running`` section of ``pbm status`` names an operation.
+    """Return whether the ``running`` section of ``pbm status`` shows an operation.
 
     :param section: The section's result from :func:`run_pbm`.
-    :return: ``True`` when it does, ``False`` when none runs or it was not read.
+    :return: ``True`` when it names one or failed on a restore without a record,
+        ``False`` when none runs or it was not read.
     """
+    if section["exit"] and PBM_UNRECORDED_RESTORE in section["stdout"] + section["stderr"]:
+        return True
     try:
         return bool(json.loads(section["stdout"]).get("running"))
     except (ValueError, TypeError, AttributeError):

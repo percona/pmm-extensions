@@ -37,6 +37,7 @@ from app.extensions.apps.om_inventory.scan_facts import (
     systemd_unit_facts,
 )
 from app.extensions.apps.shared.om.classification import FactClass
+from app.extensions.apps.shared.om.pbm import PBM_UNRECORDED_RESTORE
 
 #: A live-shaped cluster section with one data-bearing agent.
 _CLUSTER_STDOUT = (
@@ -337,6 +338,35 @@ class TestPbmClusterFacts:
             "stalled": stalled,
         }
         assert classes["pbm.cluster.running"] is FactClass.PUBLIC
+
+    @pytest.mark.parametrize(
+        ("error", "lock", "running"),
+        [
+            (PBM_UNRECORDED_RESTORE, 969, {"stalled": True}),
+            (PBM_UNRECORDED_RESTORE, 970, {"stalled": False}),
+            (PBM_UNRECORDED_RESTORE, None, {"stalled": False}),
+            ("get status of running: get restore info: get: no server", 969, None),
+        ],
+        ids=["dead", "alive", "locks-not-read", "another-error"],
+    )
+    def test_a_restore_without_a_record_runs(
+        self, error: str, lock: int | None, running: dict[str, bool] | None
+    ) -> None:
+        """Report the restore PBM's status fails on, and take no other failure for one."""
+        held = {"id": "op1", "type": "restore", "heartbeat_at": lock}
+        record = _cluster_record(
+            {
+                "cluster": _section(_CLUSTER_STDOUT),
+                "running": _section("", stderr=f"Error: {error}\n", exit_code=1),
+            },
+            locks=None if lock is None else {"cluster_time": 1000, "locks": [held]},
+        )
+
+        facts, _ = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.running"] == (
+            running and {"type": "restore", "name": None, "status": None} | running
+        )
 
     @pytest.mark.parametrize(
         ("listed", "truncated"),

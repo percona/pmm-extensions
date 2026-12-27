@@ -116,6 +116,7 @@ from app.extensions.apps.shared.om.pbm import (
     PBM_KNOWN_ERRORS,
     PBM_RESTORE_ERRORS,
     PBM_UNRECOGNIZED_ERROR,
+    PBM_UNRECORDED_RESTORE,
     PbmRestoreErrorCode,
     RESYNC_INIT_FAILED,
     RESYNC_SUCCEEDED,
@@ -2788,6 +2789,18 @@ def _report_time(name: StepReport) -> str:
     return f'report "{name}:$(date +%s)"\n'
 
 
+def _pbm_command(command: str) -> str:
+    """Return the bash that runs one ``pbm`` command and prints nothing.
+
+    :param command: The command's arguments, as shell text without a value of its own.
+    :return: Bash that sets ``rc`` to the exit status when the command fails.
+    """
+    return (
+        f"PBM_MONGODB_URI=$uri pbm {command} -o json "
+        '</dev/null >"$work/pbm.out" 2>"$work/pbm.err" || rc=$?\n'
+    )
+
+
 def _run_pbm(command: str, first_key: str, *, timed: bool = False) -> str:
     """Return the bash that runs one ``pbm`` command and prints its answer.
 
@@ -2799,8 +2812,7 @@ def _run_pbm(command: str, first_key: str, *, timed: bool = False) -> str:
     return (
         "rc=0\n"
         f"{_report_time(StepReport.COMMAND_STARTED) if timed else ''}"
-        f"PBM_MONGODB_URI=$uri pbm {command} -o json "
-        '</dev/null >"$work/pbm.out" 2>"$work/pbm.err" || rc=$?\n'
+        f"{_pbm_command(command)}"
         f"{_report_time(StepReport.COMMAND_ENDED) if timed else ''}"
         f'answer "$rc" {first_key}\n'
     )
@@ -2827,12 +2839,25 @@ def build_status_script(*, nonce: str) -> str:
     PBM names a running operation, the locks (:data:`_LOCKS_QUERY`). A log or locks that
     cannot be read print nothing and fail nothing.
 
+    While a restore holds its lock and has no record yet, ``pbm status`` fails with one
+    fixed error (:data:`~app.extensions.apps.shared.om.pbm.PBM_UNRECORDED_RESTORE`). For
+    that error alone the status is read again without its ``running`` section, and the
+    locks with it. The error is looked for on stderr, where PBM 2.9.0 and later print it;
+    older releases print errors on stdout, so there the step fails as for any other error.
+
     :param nonce: The dispatch's nonce.
     :return: The body.
     """
     return (
         f"{_backup_head(nonce)}"
-        f"{_run_pbm('status', 'backups')}"
+        "rc=0 unrecorded=\n"
+        f"{_pbm_command('status')}"
+        'if [ "$rc" -ne 0 ] && grep -qxF '
+        f'{shlex.quote(f"Error: {PBM_UNRECORDED_RESTORE}")} "$work/pbm.err"; then\n'
+        "  rc=0 unrecorded=yes\n"
+        f"  {_pbm_command('status -s cluster -s pitr -s backups')}"
+        "fi\n"
+        'answer "$rc" backups\n'
         f"{_BACKUP_TAIL}"
         "if PBM_MONGODB_URI=$uri pbm logs -e resync -s I -t 100 -o json "
         '</dev/null >"$work/resync.out" 2>/dev/null; then\n'
@@ -2841,7 +2866,8 @@ def build_status_script(*, nonce: str) -> str:
         f'  section "$work/resync.json" {StepReport.RESYNC_LOG_BEGIN} '
         f"{StepReport.RESYNC_LOG_END}\n"
         "fi\n"
-        f'if grep -qF {shlex.quote(_RUNNING_KEY)} "$work/pbm.out"; then\n'
+        'if [ -n "$unrecorded" ] '
+        f'|| grep -qF {shlex.quote(_RUNNING_KEY)} "$work/pbm.out"; then\n'
         f"{_write_query('locks', _LOCKS_QUERY)}"
         f"{_query_command('locks')} &\n"
         f"{_wait_or_kill(_LOCKS_READ_MAX_S)}"

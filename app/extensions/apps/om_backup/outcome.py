@@ -104,6 +104,7 @@ from app.extensions.apps.shared.om.pbm import (
     read_pbm_json,
     read_pbm_trailing_json,
     storage_not_initialized,
+    unrecorded_restore,
 )
 from app.extensions.apps.shared.om.step_contract import StepResult, StepResultKind
 
@@ -805,6 +806,8 @@ def _status_outcome(answer: _PbmAnswer, resync_log: Any, locks: Any) -> StepOutc
     if not isinstance(document, Mapping) or "backups" not in document:
         return _pbm_failure(HostStepReason.PBM_UNREAD)
     status = parse_status(document)
+    # The step leaves this section out only for a restore without a record.
+    running = status.running if "running" in document else unrecorded_restore(locks)
     return _backup_ok(
         PbmStatusResult(
             kind=BackupStepKind.PBM_STATUS,
@@ -821,11 +824,11 @@ def _status_outcome(answer: _PbmAnswer, resync_log: Any, locks: Any) -> StepOutc
                 for agent in status.agents
             ],
             running=None
-            if status.running is None
+            if running is None
             else PbmRunningOperation(
-                type=status.running.op_type or None,
-                name=status.running.name or None,
-                stalled=operation_stalled(status.running, locks),
+                type=running.op_type or None,
+                name=running.name or None,
+                stalled=operation_stalled(running, locks),
             ),
             snapshots=[
                 PbmSnapshot(

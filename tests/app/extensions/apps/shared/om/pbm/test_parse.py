@@ -50,6 +50,7 @@ from app.extensions.apps.shared.om.pbm import (
     pbm_refusal,
     PBM_RESTORE_ERRORS,
     PBM_UNRECOGNIZED_ERROR,
+    PBM_UNRECORDED_RESTORE,
     pbm_version,
     PbmBackupErrorCode,
     PbmBackupReplset,
@@ -63,6 +64,7 @@ from app.extensions.apps.shared.om.pbm import (
     read_pbm_json,
     read_pbm_trailing_json,
     storage_not_initialized,
+    unrecorded_restore,
 )
 
 _FIXTURES = Path(__file__).parent / "fixtures"
@@ -1218,3 +1220,40 @@ def test_an_operation_is_not_stalled_without_a_full_reading(
     running = PbmRunningOp(op_type="delete", status=None, name=None, op_id=op_id)
 
     assert operation_stalled(running, reading) is False
+
+
+def test_the_error_of_a_restore_without_a_record_is_the_recorded_one() -> None:
+    """Read the very text and line the host compares from what PBM printed."""
+    release, filename = "2.18.0", "30-unrecorded-restore-status.json"
+    stderr = _stderr(release, filename)
+
+    result = read_pbm_json(
+        _exit_code(release, filename), _read(release, filename), stderr
+    )
+
+    assert isinstance(result, PbmError)
+    assert result.message == PBM_UNRECORDED_RESTORE
+    assert stderr == f"Error: {PBM_UNRECORDED_RESTORE}\n"
+
+
+@pytest.mark.parametrize(
+    ("locks", "op_id"),
+    [
+        ([_lock(_DEAD, kind="restore")], _OP_ID),
+        ([_lock(_DEAD, kind="restore"), _lock(_ALIVE, kind="restore")], _OP_ID),
+        ([_lock(_DEAD, kind="restore"), _lock(_DEAD, "other", "restore")], None),
+        ([_lock(_DEAD, kind="backup")], None),
+        ([], None),
+        (None, None),
+    ],
+    ids=["one", "two-shards", "two-restores", "another-kind", "no-lock", "not-read"],
+)
+def test_a_restore_without_a_record_is_known_by_its_lock(
+    locks: Any, op_id: str | None
+) -> None:
+    """Return a restore without a name, and its id only when that is certain."""
+    running = unrecorded_restore({"cluster_time": _NOW, "locks": locks})
+
+    assert running == PbmRunningOp(
+        op_type="restore", status=None, name=None, op_id=op_id
+    )

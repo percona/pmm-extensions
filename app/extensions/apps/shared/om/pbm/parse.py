@@ -48,6 +48,7 @@ __all__ = [
     "PBM_KNOWN_ERRORS",
     "PBM_RESTORE_ERRORS",
     "PBM_UNRECOGNIZED_ERROR",
+    "PBM_UNRECORDED_RESTORE",
     "RESYNC_INIT_FAILED",
     "RESYNC_SUCCEEDED",
     "PbmAgent",
@@ -82,6 +83,7 @@ __all__ = [
     "read_pbm_json",
     "read_pbm_trailing_json",
     "storage_not_initialized",
+    "unrecorded_restore",
 ]
 
 #: The oldest PBM release the parser is tested against; older output is unsupported.
@@ -112,6 +114,10 @@ _MISSING_CONFIG = re.compile(
 PBM_BUSY_TEXT = "another operation in progress"
 #: After how many seconds without a heartbeat PBM takes an agent or a lock as stale.
 PBM_HEARTBEAT_MAX_S = 30
+#: How ``pbm status`` fails while a restore holds its lock and has no record yet.
+PBM_UNRECORDED_RESTORE = "get status of running: get restore info: not found"
+#: The type of the lock a restore holds.
+_RESTORE_LOCK = "restore"
 #: The type of the lock point-in-time recovery holds beside any other operation's.
 _PITR_LOCK = "pitr"
 #: The seconds of the placeholder PBM keeps as a backup's last write until it is known.
@@ -1112,6 +1118,22 @@ def _parse_running(running: Mapping[str, Any]) -> PbmRunningOp | None:
         status=_as_optional_str(running.get("status")),
         name=_as_optional_str(running.get("name")) or None,
         op_id=_as_optional_str(running.get("opID")) or None,
+    )
+
+
+def unrecorded_restore(reading: Any) -> PbmRunningOp:
+    """Return the restore ``pbm status`` failed on with :data:`PBM_UNRECORDED_RESTORE`.
+
+    :param reading: The locks, as :func:`operation_stalled` takes them.
+    :return: The restore, with its id when the locks of exactly one were read.
+    """
+    locks = map(_as_mapping, _as_sequence(_as_mapping(reading).get("locks")))
+    ids = {lock.get("id") for lock in locks if lock.get("type") == _RESTORE_LOCK}
+    return PbmRunningOp(
+        op_type=_RESTORE_LOCK,
+        status=None,
+        name=None,
+        op_id=_as_optional_str(ids.pop()) if len(ids) == 1 else None,
     )
 
 
