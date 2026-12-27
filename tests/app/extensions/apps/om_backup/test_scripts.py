@@ -5205,6 +5205,9 @@ const evaluate = (entry, expression) => {
   if (operator === "$cond") {
     return evaluate(entry, evaluate(entry, argument[0]) ? argument[1] : argument[2]);
   }
+  if (operator === "$literal") return argument;
+  if (operator === "$not") return !evaluate(entry, argument[0]);
+  if (operator === "$or") return argument.some((one) => evaluate(entry, one));
   if (operator.startsWith("$")) throw new Error(operator);
   return shape(entry, expression);
 };
@@ -6503,6 +6506,7 @@ def connection(app: str | None, user: str | None, **change: Any) -> dict[str, An
         "client": "10.0.0.1:4000",
         "active": False,
         "command": {"find": "orders", "filter": {"name": "a-literal"}},
+        "clientMetadata": {"driver": {"name": "a-literal"}},
     }
     if app is not None:
         entry["appName"] = app
@@ -6510,6 +6514,16 @@ def connection(app: str | None, user: str | None, **change: Any) -> dict[str, An
         database, _, name = user.partition(".")
         entry["effectiveUsers"] = [{"user": name, "db": database}]
     return entry | change
+
+
+def silent_connection() -> dict[str, Any]:
+    """Return a connection that told the server nothing of itself yet.
+
+    :return: The entry.
+    """
+    entry = connection(None, None)
+    del entry["clientMetadata"]
+    return entry
 
 
 def run_inventory_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, Any]:
@@ -6645,7 +6659,8 @@ class TestInventoryQuery:
         assert document["client_connections"] == sum((3, 2, 1))
         assert "a-literal" not in json.dumps(document)
         fields = (
-            '{$project: {appName: 1, active: 1, user: {$first: "$effectiveUsers"}}}'
+            "{$project: {appName: 1, active: 1, silent: silent,\n"
+            '      user: {$first: "$effectiveUsers"}}}'
         )
         assert _INVENTORY_QUERY.count("$project") == _INVENTORY_QUERY.count(fields) == 1
 
@@ -6669,6 +6684,10 @@ class TestInventoryQuery:
                 connection("pbm-agent", "shop.app"),
                 connection("pmm-cluster-inventory", "shop.om_pbm"),
                 connection("mongorestore", None),
+                connection("sdk", None),
+                connection("sdk", "admin.om_pbm"),
+                connection("sdk", "shop.app"),
+                connection("sdk-orders", None),
             ]
         )
 
@@ -6680,6 +6699,8 @@ class TestInventoryQuery:
             ("mongosh", "admin.pmm"),
             ("pbm-agent", "shop.app"),
             ("pmm-cluster-inventory", "shop.om_pbm"),
+            ("sdk", "shop.app"),
+            ("sdk-orders", None),
             ("shell", "shop.__system"),
         ]
         assert [
@@ -6690,6 +6711,22 @@ class TestInventoryQuery:
         assert document["connections_left_out"] == (
             len(world["operations"]) - len(listed) - members
         )
+
+    def test_a_client_that_did_not_log_in_is_listed(self, tmp_path: Path) -> None:
+        """List a connection that only watches, and those without a name as one."""
+        operations = [
+            connection("orders", None, active=True),
+            connection(None, None),
+            silent_connection(),
+        ]
+
+        document = run_inventory_query(tmp_path, cluster(operations=operations))
+
+        assert [
+            (client["application"], client["user"], client["connections"])
+            for client in document["clients"]
+        ] == [(None, None, 2), ("orders", None, 1)]
+        assert document["connections_left_out"] == 0
 
     def test_a_client_name_that_is_not_utf8_hides_no_client(
         self, tmp_path: Path
@@ -7718,6 +7755,7 @@ class TestRestoreStateQuery:
             connection("mongorestore", None, client="127.0.0.1:4000", active=True),
             connection("mongorestore", "admin.om_pbm", client="127.0.0.1:4001"),
             connection("pbm-agent", None, client="127.0.0.1:4002"),
+            connection("sdk", None, client="127.0.0.1:4003", active=True),
         ]
 
         state = self._state(tmp_path, _pbm_world() | {"operations": operations})
@@ -7725,6 +7763,26 @@ class TestRestoreStateQuery:
         assert state.clients == []
         assert state.client_connections == 0
         assert state.connections_left_out == len(operations)
+
+    def test_a_client_that_did_not_log_in_is_listed(self, tmp_path: Path) -> None:
+        """List a connection that only watches, but none that said nothing of itself."""
+        operations = [
+            connection("orders", None, active=True),
+            connection(None, None),
+            silent_connection(),
+            connection("sdk", "shop.app"),
+        ]
+
+        state = self._state(tmp_path, _pbm_world() | {"operations": operations})
+
+        assert state.clients is not None
+        assert {(client.application, client.user) for client in state.clients} == {
+            ("orders", None),
+            (None, None),
+            ("sdk", "shop.app"),
+        }
+        assert state.client_connections == len(state.clients)
+        assert state.connections_left_out == 1
 
     def test_a_mongorestore_of_another_user_is_a_client(self, tmp_path: Path) -> None:
         """List one run by hand on PBM's own host, beside PBM's."""
