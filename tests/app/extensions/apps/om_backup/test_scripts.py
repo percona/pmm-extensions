@@ -7223,17 +7223,20 @@ class TestRestoreStepsRun:
         assert not any(form in printed for form in secret_forms())
 
     def test_the_same_start_run_again_sends_nothing(self, tmp_path: Path) -> None:
-        """Send one restore from one script, however often and at once it runs."""
+        """Send one restore, and report the time recorded before it was sent."""
+        before = int(time.time())
         run = self._start(tmp_path)
-        sent_at = start_record(tmp_path).read_text(encoding="utf-8")
-        assert sent_at == f"{read_command_times(_NONCE, run.stdout).started_at}\n"
+        sent_at = int(start_record(tmp_path).read_text(encoding="utf-8"))
+        started_at = read_command_times(_NONCE, run.stdout).started_at
+        assert started_at is not None
+        assert before <= sent_at <= started_at
 
         again = self._run_again(run)
 
         assert self._sent(tmp_path) == 1
-        outcome = read_outcome(
-            BackupStepKind.PBM_RESTORE_START, _NONCE, again.communicate()[0]
-        )
+        stdout = again.communicate()[0]
+        assert read_command_times(_NONCE, stdout) == (sent_at, None)
+        outcome = read_outcome(BackupStepKind.PBM_RESTORE_START, _NONCE, stdout)
         assert outcome is not None
         assert outcome.reason is HostStepReason.START_UNCONFIRMED
         assert outcome.summary == PbmRestoreStartResult(
