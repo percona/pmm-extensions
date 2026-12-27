@@ -671,6 +671,9 @@ _INVENTORY_APP_NAME = "pmm-cluster-inventory"
 #: How the connections of PBM and PMM's monitoring name themselves.
 _PBM_APP_NAMES = "^pbm"
 _MONITORING_APP_NAMES = "^(mongodb_exporter|QAN-mongodb-|rta-mongodb-)"
+#: How PBM's connections name themselves while it restores: the driver that loads the data
+#: keeps one that never logs in, to watch the server.
+_PBM_RESTORE_APP_NAMES = "^(pbm|mongorestore$)"
 #: The most characters of an application's name the inventory keeps, as many as MongoDB
 #: itself accepts in bytes.
 _APP_NAME_MAX = 128
@@ -735,7 +738,8 @@ _MEMBERS_QUERY = (
 )
 #: The part of a query that counts who is connected to ``admin``'s server. Of a client's
 #: operation only its application, user and activity leave the server, never its command. A
-#: name that is not UTF-8 is read with replacement characters.
+#: name that is not UTF-8 is read with replacement characters. ``pbmNames`` is what PBM's
+#: connections that are not logged in are known by.
 _CLIENTS_QUERY = (
     "const cut = (value, length) => {\n"
     "  const points = Array.from(value);\n"
@@ -746,7 +750,7 @@ _CLIENTS_QUERY = (
     f'  user === "admin.{PBM_USER}"\n'
     f'    || ((user === "" || user === "admin.{_MONITORING_USER}")\n'
     f"      && /{_MONITORING_APP_NAMES}/.test(application))\n"
-    f'    || (user === "" && (/{_PBM_APP_NAMES}/.test(application)\n'
+    f'    || (user === "" && (pbmNames.test(application)\n'
     f'      || application === "{_INVENTORY_APP_NAME}"));\n'
     "const sum = (groups) => groups.reduce((all, group) => all + group.connections, 0);\n"
     "let clients = null;\n"
@@ -813,6 +817,7 @@ _INVENTORY_QUERY = (
     "const changed = skipped + [...seen].filter((one) => !again.has(one)).length\n"
     "  + [...again].filter((one) => !seen.has(one)).length;\n"
     f"{_MEMBERS_QUERY}"
+    f"const pbmNames = /{_PBM_APP_NAMES}/;\n"
     f"{_CLIENTS_QUERY}"
     "const user = {$not: /^(config[.]|local[.]|admin[.](pbm|[$]cmd$))/};\n"
     "const notOwn = /^(?!pbm|system[.])/;\n"
@@ -1280,6 +1285,7 @@ _RESTORE_STATE_QUERY = (
     "  const records = recordsOf(admin);\n"
     "  const locks = locksOf(admin);\n"
     f"{_MEMBERS_QUERY}"
+    f"  const pbmNames = /{_PBM_RESTORE_APP_NAMES}/;\n"
     f"{_CLIENTS_QUERY}"
     "  const mode = known(modeOf(admin));\n"
     "  const after = helloOf(conn);\n"
@@ -3064,6 +3070,10 @@ def build_restore_start_script(
 
 def build_restore_state_script(*, nonce: str, name: str | None) -> str:
     """Render the ``restore_state`` step's body, which only reads, from the primary.
+
+    Clients are counted as in :func:`build_cluster_inventory_script`, except that a
+    connection of nobody named ``mongorestore`` counts as PBM's. One that is logged in as
+    another user than PBM's is listed.
 
     :param nonce: The dispatch's nonce.
     :param name: The restore to report however old it is, or ``None``.

@@ -6668,6 +6668,7 @@ class TestInventoryQuery:
                 connection("mongosh", "admin.pmm"),
                 connection("pbm-agent", "shop.app"),
                 connection("pmm-cluster-inventory", "shop.om_pbm"),
+                connection("mongorestore", None),
             ]
         )
 
@@ -6675,6 +6676,7 @@ class TestInventoryQuery:
 
         listed = [
             ("mongodb_exporter", "shop.pmm"),
+            ("mongorestore", None),
             ("mongosh", "admin.pmm"),
             ("pbm-agent", "shop.app"),
             ("pmm-cluster-inventory", "shop.om_pbm"),
@@ -7709,6 +7711,39 @@ class TestRestoreStateQuery:
         world = _pbm_world() | {"modes": [0, 0, 2]}
 
         assert self._state(tmp_path, world).write_block_mode == _WRITES_BLOCKED
+
+    def test_pbms_own_loading_connections_are_no_clients(self, tmp_path: Path) -> None:
+        """Count PBM's connections that load the data, also the one that never logs in."""
+        operations = [
+            connection("mongorestore", None, client="127.0.0.1:4000", active=True),
+            connection("mongorestore", "admin.om_pbm", client="127.0.0.1:4001"),
+            connection("pbm-agent", None, client="127.0.0.1:4002"),
+        ]
+
+        state = self._state(tmp_path, _pbm_world() | {"operations": operations})
+
+        assert state.clients == []
+        assert state.client_connections == 0
+        assert state.connections_left_out == len(operations)
+
+    def test_a_mongorestore_of_another_user_is_a_client(self, tmp_path: Path) -> None:
+        """List one run by hand on PBM's own host, beside PBM's."""
+        operations = [
+            connection("mongorestore", None, client="127.0.0.1:4000", active=True),
+            connection("mongorestore", "admin.om_pbm", client="127.0.0.1:4001"),
+            connection("mongorestore", None, client="127.0.0.1:4002", active=True),
+            connection("mongorestore", "admin.root", client="127.0.0.1:4003"),
+            connection("mongorestore2", None),
+        ]
+
+        state = self._state(tmp_path, _pbm_world() | {"operations": operations})
+
+        assert state.clients is not None
+        assert [(client.application, client.user) for client in state.clients] == [
+            ("mongorestore", "admin.root"),
+            ("mongorestore2", None),
+        ]
+        assert state.connections_left_out == len(operations) - len(state.clients)
 
     def test_commands_records_and_locks_join_by_id(self, tmp_path: Path) -> None:
         """Report a running restore with every part under the command's id."""
