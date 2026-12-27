@@ -13,13 +13,21 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Assert HostBootstrapState derives its status from its steps, not a stored field."""
+"""Assert HostBootstrapState's derived status and BootstrapSpec's path shape.
+
+A host's status comes from its steps, not a stored field; a spec refuses a data or
+log path that rollback could misread.
+"""
+
+import pytest
+from pydantic import ValidationError
 
 from app.extensions.apps.om_bootstrap.strategy import (
     HostBootstrapState,
     StepRecord,
     StepStatus,
 )
+from tests.app.extensions.apps.om_bootstrap.factories import BootstrapSpecFactory
 
 
 def _state(*statuses: StepStatus) -> HostBootstrapState:
@@ -92,3 +100,14 @@ class TestHostBootstrapStateStatus:
         )
 
         assert state.status == StepStatus.SUCCEEDED
+
+
+class TestBootstrapSpecPaths:
+    """Hold a spec rebuilt from a stored run to the shape a new run's request has."""
+
+    @pytest.mark.parametrize("field", ["data_path", "log_path"])
+    @pytest.mark.parametrize("path", ["/var", "/srv/db/..", "/var/lib/./mongo"])
+    def test_rejects_a_path_rollback_could_misread(self, field: str, path: str) -> None:
+        """Refuse a path of one segment, or one with a ``.`` or ``..`` segment."""
+        with pytest.raises(ValidationError, match=field):
+            BootstrapSpecFactory.build(**{field: path})
