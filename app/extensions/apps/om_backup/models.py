@@ -1935,7 +1935,8 @@ class _ClientsReading(BaseModel):
         ``None`` as ``clients``.
     :param connections_left_out: How many connections of PBM, PMM's monitoring and the
         step itself are not in ``clients``, or ``None`` as ``clients``. One that is not
-        logged in counts by the name it gives itself.
+        logged in counts by the name it gives itself. In ``restore_state`` those that have
+        not introduced themselves to the server yet are counted too.
     """
 
     model_config = ConfigDict(extra="forbid")
