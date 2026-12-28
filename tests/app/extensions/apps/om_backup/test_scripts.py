@@ -442,6 +442,8 @@ _STUBS = {
         '    cp -r -- "$STUB_MARKER_FROM" "$STUB_MARKER_TO"\n'
         "  fi\n"
         "fi\n"
+        # A wait that takes no time ends before a stub it waits for on a busy machine.
+        "exec /usr/bin/sleep 0.02\n"
     ),
     "stat": (
         'if [ "$1" = -f ]; then printf "%s\\n" "${STUB_FS_TYPE:-tmpfs}"; exit 0; fi\n'
