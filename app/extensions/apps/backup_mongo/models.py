@@ -74,9 +74,9 @@ class MongoPitrSetting(BaseSQLModel, table=True):
     :param oplog_span_min: The PITR oplog chunk span in minutes; ``None`` leaves
         PBM's value unchanged.
     :param compression: The PITR chunk compression algorithm.
-    :param service_id: The inventory service the setting was last saved from; the
-        apply task runs with this service's PBM credentials.
-    :param hostname: The executor host the apply task runs on.
+    :param service_id: The inventory service the setting was last saved from.
+    :param hostname: The executor host the apply task runs on. Its MongoDB URI, not
+        :attr:`service_id`, decides which cluster the apply changes.
     :param credentials_path: Optional MongoDB URI credentials path on the host.
     :param apply_task_history_id: The task-history id of the latest apply run.
     :param apply_error: Why the latest apply could not be dispatched, if it could not.

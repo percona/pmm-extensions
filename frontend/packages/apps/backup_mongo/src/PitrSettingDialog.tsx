@@ -198,7 +198,8 @@ export function PitrSettingDialog({ scope, onClose }: PitrSettingDialogProps) {
         <Stack spacing={2} sx={{ mt: 1 }}>
           <Alert severity="info">
             This setting applies to every service listed for this cluster. Saving runs{' '}
-            <code>pbm config --set pitr.*</code> on the executor host right away.
+            <code>pbm config --set pitr.*</code> on the executor host right away. It changes the
+            cluster that the host&apos;s MongoDB URI connects to, so check that it is this one.
           </Alert>
           {save.isError && (
             <Alert severity="error" data-testid="pitr-save-error">
@@ -245,7 +246,7 @@ export function PitrSettingDialog({ scope, onClose }: PitrSettingDialogProps) {
               label="Apply through service"
               value={serviceId}
               onChange={(event) => setServiceId(Number(event.target.value))}
-              helperText="The apply uses this service's PBM connection."
+              helperText="Sets the default executor host to this service's node."
             >
               {members.map((member) => (
                 <MenuItem key={member.id} value={member.id}>

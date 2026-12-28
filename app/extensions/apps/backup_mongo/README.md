@@ -22,11 +22,19 @@ MongoDB Backups app: enabled, oplog span in minutes, and compression.
   reads the config back, and fails if the cluster no longer holds the setting (for
   example because a backup starting at the same moment wrote back the old `pitr`
   section). If that happens, save again.
+- **The executor host decides which cluster changes.** The apply connects with the
+  MongoDB URI file on the executor host, like the backup tasks do. PMM Extensions
+  does not check that the URI belongs to the cluster you selected, so a wrong host or
+  credentials path changes another cluster and still shows as applied here.
 - **One save at a time per cluster.** While a cluster's apply is starting or
   running, or its state cannot be confirmed, a new save is refused with 409. Two
   saves racing on the same cluster cannot both apply: the one that loses also gets
   409. A save also gets 409 if its service moved to another cluster after the page
   loaded.
+- **An apply expires.** An apply writes to PBM within 5 minutes of its save or not at
+  all, so a run that starts late, or that someone executes again from the Tasks API,
+  cannot undo a newer save. If Tasks loses track of a run, a new save is accepted
+  after 6 minutes. The executor host's clock must be right to within a minute.
 - **Backups never change PITR.** Before each backup, PMM Extensions applies the
   task's storage and backup options with `pbm config --file`. It first reads the
   cluster's current `pitr` section and writes it back unchanged, so no backup run
@@ -42,6 +50,11 @@ MongoDB Backups app: enabled, oplog span in minutes, and compression.
   read and save the setting of a service's cluster. The backup create and update
   bodies no longer accept `pitr_enabled`, `pitr_oplog_span_min` or
   `pitr_compression`, and reject them with a 422 that points here.
+- **Rolling back.** An older image cannot start on this app's `mongo_pitr_setting`
+  schema. Before you switch to a release without the PITR tab, run
+  `alembic --name extensions downgrade backup_mongo@base` in the current image. This
+  deletes the saved settings. It does not touch PBM, so each cluster keeps the PITR
+  state it last had until a backup task from the older release writes its own.
 
 A PITR change made with the PBM CLI is not reflected in the stored setting. Check the
 cluster with `pbm config` and save the setting again to bring them back in line.
