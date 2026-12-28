@@ -146,6 +146,10 @@ from app.extensions.apps.om_backup.scripts import (
     REPORT_PREFIX,
     STARTS_DIR,
     StepReport,
+    STORAGE_CREDENTIAL_PATHS,
+    STORAGE_DROP_IN_PATH,
+    STORAGE_KEY_PREVIOUS_DIR,
+    STORAGE_VARIABLES_PATH,
 )
 from app.extensions.apps.om_inventory.payload import probe
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR, render_script
@@ -1361,6 +1365,14 @@ class TestAgentEnvironmentFiles:
         )
 
 
+#: Every file but the replaced key that a storage key PMM stored may be in.
+_STORAGE_KEY_PATHS = (
+    STORAGE_DROP_IN_PATH,
+    STORAGE_VARIABLES_PATH,
+    *STORAGE_CREDENTIAL_PATHS.values(),
+)
+
+
 class TestUninstallRun:
     """Run the uninstall step for real against stubbed system commands."""
 
@@ -1374,8 +1386,15 @@ class TestUninstallRun:
     def test_everything_the_install_wrote_is_removed(
         self, tmp_path: Path, os_: OperatingSystem, removal: str
     ) -> None:
-        """Stop the agent, remove the drop-in, every connection file and the package."""
-        written = [str(DROP_IN_PATH), *CONNECTION_FILE_PATHS.values()]
+        """Stop the agent and remove the package and every file PMM wrote for it."""
+        written = [
+            str(DROP_IN_PATH),
+            *CONNECTION_FILE_PATHS.values(),
+            *map(str, _STORAGE_KEY_PATHS),
+            *(f"{path}.new" for path in _STORAGE_KEY_PATHS),
+            f"{STORAGE_KEY_PREVIOUS_DIR}/credential",
+            f"{STORAGE_KEY_PREVIOUS_DIR}.new/credential",
+        ]
         for path in written:
             target = tmp_path / "root" / path.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1391,6 +1410,20 @@ class TestUninstallRun:
         assert removal in run.argv
         assert not any((tmp_path / "root" / p.lstrip("/")).exists() for p in written)
         assert not (tmp_path / "root" / str(DROP_IN_PATH.parent).lstrip("/")).exists()
+        assert not list((tmp_path / "root").rglob("storage-key-previous*"))
+
+    def test_the_record_of_sent_restores_stays(self, tmp_path: Path) -> None:
+        """Leave the starts of restores, which share a parent with the replaced key."""
+        starts = tmp_path / "root" / str(STARTS_DIR).lstrip("/")
+        starts.mkdir(parents=True)
+        (starts / "a-start").write_text("x", encoding="utf-8")
+
+        run = run_step(
+            tmp_path, build_uninstall_script(nonce=_NONCE, os_=OperatingSystem.UBUNTU)
+        )
+
+        assert run.returncode == 0
+        assert (starts / "a-start").exists()
 
     @pytest.mark.parametrize("os_", list(OperatingSystem))
     def test_an_admin_storage_key_file_stays(

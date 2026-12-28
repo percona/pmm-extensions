@@ -74,9 +74,12 @@ SYSTEMD_PROPERTIES = ("ActiveState", "SubState", "UnitFileState", "LoadState")
 CLUSTER_READ = "read"
 CLUSTER_NOT_CONFIGURED = "not_configured"
 CLUSTER_UNREADABLE = "unreadable"
-#: The ``pbm_host`` fields that name internal infrastructure and so are admin-only; every
-#: other host fact is public (the user name and the path flag included, per design 8.1).
-_PBM_HOST_SENSITIVE = frozenset({"uri_path"})
+#: The ``pbm_host`` fields that name internal infrastructure, or say which storage key PMM
+#: put on the host, and so are admin-only; every other host fact is public (the user name
+#: and the path flag included, per design 8.1).
+_PBM_HOST_SENSITIVE = frozenset(
+    {"uri_path", "storage_key_items", "storage_key_ref", "storage_key_ref_running"}
+)
 
 
 def parse_systemd_show(output: str) -> dict[str, str]:
@@ -125,8 +128,8 @@ def pbm_host_facts(
     """Return a member's ``pbm.host.*`` facts and classes from its probe record.
 
     Every host fact the payload produced is credential-free. The connection file's path
-    names internal infrastructure and so is admin-only; every other fact, the user name
-    and the path flag included, is public.
+    and which storage key PMM put on the host, in which files, are admin-only; every
+    other fact, the user name and the path flag included, is public.
 
     :param pbm_host: The member's ``pbm_host`` probe record.
     :return: The ``pbm.host.<field>`` facts and the class of each.

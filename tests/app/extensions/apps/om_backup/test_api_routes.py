@@ -282,8 +282,22 @@ class TestDispatch:
             {"secret": CONFIG_DOCUMENT.replace('"pitr"', '"profiles"')},
             {"kind": "pbm.install"},
             {"params": {"os": "ubuntu", "config_version": "v1:unknown"}},
+            {
+                "params": {
+                    "os": "ubuntu",
+                    "config_version": CONFIG_VERSION,
+                    "storage_keys_on_members": True,
+                }
+            },
         ],
-        ids=["masked", "not-json", "unknown-section", "wrong-kind", "bad-version"],
+        ids=[
+            "masked",
+            "not-json",
+            "unknown-section",
+            "wrong-kind",
+            "bad-version",
+            "keys-on-members",
+        ],
     )
     def test_a_refused_apply_echoes_no_document(
         self, admin_user: CasdoorUser, session: AsyncSession, change: dict[str, Any]

@@ -442,7 +442,7 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
             script = build_agents_script(nonce=nonce)
         case PbmConfigApplyStepWrite():
             script = build_config_apply_script(nonce=nonce)
-            params["config_version"] = body.params.config_version
+            params |= body.params.model_dump(exclude={"os"}, exclude_defaults=True)
             secret = body.secret
         case PbmFsCheckStepWrite():
             if body.params.peers:

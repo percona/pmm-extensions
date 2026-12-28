@@ -137,7 +137,11 @@ __all__ = [
     "PBM_USER",
     "REPORT_PREFIX",
     "STARTS_DIR",
+    "STORAGE_CREDENTIAL_PATHS",
+    "STORAGE_DROP_IN_PATH",
     "STORAGE_KEY_FILE",
+    "STORAGE_KEY_PREVIOUS_DIR",
+    "STORAGE_VARIABLES_PATH",
     "StepReport",
     "build_agent_restart_script",
     "build_agents_script",
@@ -173,6 +177,23 @@ PBM_USER = "om_pbm"
 #: The root-only environment file an admin may keep storage keys in, which the drop-in
 #: loads when it exists; neither PMM nor the package writes or removes it.
 STORAGE_KEY_FILE = PurePosixPath("/etc/pbm-agent/storage.env")
+#: Where each form keeps a storage key PMM stores on a member, beside the connection
+#: string of that form and never in PBM's configuration.
+STORAGE_CREDENTIAL_PATHS: Mapping[ConnectionFileForm, PurePosixPath] = {
+    form: PurePosixPath(path).with_name("pbm_storage")
+    for form, path in CONNECTION_FILE_PATHS.items()
+}
+#: The drop-in that loads that key, and the file of the variables that name it, which
+#: hold its path and its id and no secret. systemd reads only ``*.conf`` there itself.
+STORAGE_DROP_IN_PATH = DROP_IN_PATH.with_name("60-pmm-storage.conf")
+STORAGE_VARIABLES_PATH = DROP_IN_PATH.with_name("60-pmm-storage.env")
+#: The root-only directory with the key a change replaces, until that change ends. The
+#: inventory probe names these files too, and a test keeps them equal.
+STORAGE_KEY_PREVIOUS_DIR = PurePosixPath(
+    "/var/lib/pmm-extensions/om-backup/storage-key-previous"
+)
+#: What the name of any of them ends with while it is written.
+_STAGING_SUFFIX = ".new"
 
 #: The root-only directory with a file for each dispatch that sent a restore, and for how
 #: many days one is kept. It outlives a reboot and the removal of PBM.
@@ -1837,16 +1858,32 @@ def build_install_script(*, nonce: str, os_: OperatingSystem, pbm_version: str) 
     )
 
 
+def _storage_key_leftovers() -> str:
+    """Return the bash that removes every file a storage key PMM stored may be in.
+
+    :return: Bash removing the key in each form, the drop-in, its variables, the
+        replaced key and whatever an interrupted write of them left.
+    """
+    files = [
+        STORAGE_DROP_IN_PATH,
+        STORAGE_VARIABLES_PATH,
+        *STORAGE_CREDENTIAL_PATHS.values(),
+    ]
+    names = " ".join(f"{path} {path}{_STAGING_SUFFIX}" for path in files)
+    previous = STORAGE_KEY_PREVIOUS_DIR
+    return f"rm -f -- {names}\nrm -rf -- {previous} {previous}{_STAGING_SUFFIX}\n"
+
+
 def build_uninstall_script(*, nonce: str, os_: OperatingSystem) -> str:
     """Render the ``pbm_uninstall_member`` step's body.
 
-    Stops and disables the agent, removes the drop-in and every connection file the
-    install may have written, removes the package, purging it on Ubuntu so dpkg keeps
-    none of its configuration files, and removes the agent's environment file if one
-    is left. What is already absent is skipped, so a repeat converges, and a package
-    an earlier removal left in dpkg's configuration-files state is purged. The
-    repository stays enabled, and an admin's :data:`STORAGE_KEY_FILE` stays in place
-    with its directory.
+    Stops and disables the agent, removes the drop-ins, every connection file the
+    install may have written and every file a storage key PMM stored may be in, removes
+    the package, purging it on Ubuntu so dpkg keeps none of its configuration files, and
+    removes the agent's environment file if one is left. What is already absent is
+    skipped, so a repeat converges, and a package an earlier removal left in dpkg's
+    configuration-files state is purged. The repository stays enabled, and an admin's
+    :data:`STORAGE_KEY_FILE` stays in place with its directory.
 
     :param nonce: The dispatch's nonce.
     :param os_: The member's OS.
@@ -1874,6 +1911,7 @@ def build_uninstall_script(*, nonce: str, os_: OperatingSystem) -> str:
         f"  systemctl disable --now {AGENT_UNIT}\n"
         "fi\n"
         f"rm -f -- {DROP_IN_PATH} {files}\n"
+        f"{_storage_key_leftovers()}"
         f"for dir in {DROP_IN_PATH.parent} {group_dir.parent}; do\n"
         '  if [ -d "$dir" ]; then rmdir --ignore-fail-on-non-empty -- "$dir"; fi\n'
         "done\n"

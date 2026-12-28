@@ -235,6 +235,22 @@ class TestPlanStep:
         recorded = repr(plan.request.model_dump())
         assert not any(leak in recorded for leak in (KEY_ID, SECRET_KEY))
 
+    def test_an_apply_records_that_the_members_keep_the_keys_only_when_set(
+        self,
+    ) -> None:
+        """Leave an older caller's dispatch as it was recorded before the field."""
+        params = configure_body()["params"] | {"storage_keys_on_members": True}
+        document = '{"storage":{"type":"s3"}}'
+
+        without = plan_step(_ADAPTER.validate_python(configure_body()), "n0")
+        with_it = plan_step(
+            _ADAPTER.validate_python(configure_body(params=params, secret=document)),
+            "n0",
+        )
+
+        assert "storage_keys_on_members" not in without.request.params
+        assert with_it.request.params["storage_keys_on_members"] is True
+
     @pytest.mark.parametrize(
         ("overrides", "matches"),
         [

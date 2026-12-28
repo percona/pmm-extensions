@@ -43,6 +43,7 @@ from app.extensions.apps.om_backup.models import (
     RestoreStateStepWrite,
     RolesMode,
     STEPS_BY_KIND,
+    StorageKey,
     UserLoginStepWrite,
     UsersUpsertStepWrite,
     WriteBlockAction,
@@ -204,6 +205,18 @@ def _with_storage(**s3: Any) -> str:
     return json.dumps(document)
 
 
+def _without_keys(**s3: Any) -> str:
+    """Return the test configuration without its keys and with other S3 fields.
+
+    :param s3: The fields to add or replace.
+    :return: The document.
+    """
+    document = json.loads(CONFIG_DOCUMENT)
+    del document["storage"]["s3"]["credentials"]
+    document["storage"]["s3"] |= s3
+    return json.dumps(document)
+
+
 class TestConfigApplyStepWrite:
     """Assert a configure body admits a configuration PBM can store, and no other."""
 
@@ -343,6 +356,91 @@ class TestConfigApplyStepWrite:
         """
         with pytest.raises(ValidationError, match=message):
             _ADAPTER.validate_python(configure_body(secret=document))
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            CONFIG_DOCUMENT,
+            _with_storage(credentials=None),
+            _with_storage(credentials={}),
+            _without_keys(Credentials={"access-key-id": KEY_ID}),
+            _without_keys(serverSideEncryption={"sseCustomerKey": KEY_ID}),
+            _without_keys(region=[{"credentials": KEY_ID}]),
+            _without_keys(**{"region.x": KEY_ID}),
+            json.dumps(
+                {"storage": {"type": "azure", "azure": {"credentials": {"key": "k"}}}}
+            ),
+            json.dumps(
+                {
+                    "storage": {"type": "filesystem"},
+                    "backup": {"a": [{"CREDENTIALS": 1}]},
+                }
+            ),
+        ],
+        ids=[
+            "keys",
+            "null",
+            "empty",
+            "other-case",
+            "customer-key",
+            "in-a-list",
+            "dotted-key",
+            "azure",
+            "outside-the-storage",
+        ],
+    )
+    def test_what_may_be_a_secret_is_refused_only_when_the_members_keep_the_keys(
+        self, document: str
+    ) -> None:
+        """Refuse a key not known as harmless when asked to, not from an older caller."""
+        params = {"os": "ubuntu", "config_version": CONFIG_VERSION}
+        asked = configure_body(
+            secret=document, params=params | {"storage_keys_on_members": True}
+        )
+
+        accepted = _ADAPTER.validate_python(configure_body(secret=document))
+        with pytest.raises(ValidationError, match="may hold a secret") as no:
+            _ADAPTER.validate_python(asked)
+
+        assert accepted.params.storage_keys_on_members is False
+        assert KEY_ID not in " ".join(str(error["msg"]) for error in no.value.errors())
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            {
+                "storage": {
+                    "type": "s3",
+                    "s3": {
+                        "region": "us-east-1",
+                        "bucket": "b",
+                        "prefix": "credentials",
+                        "endpointUrl": "https://s3.example.com",
+                        "forcePathStyle": True,
+                    },
+                },
+                "pitr": {"enabled": False},
+                "backup": {"oplogSpanMin": 0},
+            },
+            {"storage": {"type": "filesystem", "filesystem": {"path": "/backups"}}},
+        ],
+        ids=["s3", "filesystem"],
+    )
+    def test_a_document_without_secrets_is_accepted_when_the_members_keep_the_keys(
+        self, document: dict[str, Any]
+    ) -> None:
+        """Take every key PMM renders, whatever word a value holds."""
+        params = {
+            "os": "ubuntu",
+            "config_version": CONFIG_VERSION,
+            "storage_keys_on_members": True,
+        }
+
+        body = _ADAPTER.validate_python(
+            configure_body(secret=json.dumps(document), params=params)
+        )
+
+        assert body.params.storage_keys_on_members is True
 
     def test_a_refusal_names_no_value(self) -> None:
         """Keep the document's values out of a refusal's messages."""
@@ -965,3 +1063,73 @@ class TestBackupStepResult:
             HostStepObservation.model_validate(
                 {"status": "ok", "detail": None, "task_history_id": 1, "result": result}
             )
+
+
+class TestStorageKey:
+    """Assert a storage key is one a credentials file gives back unchanged."""
+
+    @pytest.mark.parametrize(
+        "secret",
+        [SECRET_KEY, "#a;b=c%d$e[f]!g~", "k", "k" * 1024],
+        ids=["quote-inside", "awkward", "shortest", "longest"],
+    )
+    def test_a_printable_key_is_accepted(self, secret: str) -> None:
+        """Accept what providers hand out, masked wherever it is printed."""
+        key = StorageKey.model_validate(
+            {"access_key_id": KEY_ID, "secret_access_key": secret}
+        )
+
+        assert key.access_key_id.get_secret_value() == KEY_ID
+        assert key.secret_access_key.get_secret_value() == secret
+        assert KEY_ID not in repr(key)
+
+    @pytest.mark.parametrize("field", ["access_key_id", "secret_access_key"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "",
+            "canary\ncredential_process=/bin/sh",
+            "canary\n",
+            "canary\rx",
+            "canary\x00",
+            "canary x",
+            "canary\tx",
+            "canary\x7f",
+            "canary\u2028x",
+            "canary\u00e9",
+            'canary"',
+            "canary\\x",
+            "'canary'",
+            "canary" + "k" * 1024,
+        ],
+        ids=[
+            "empty",
+            "another-setting",
+            "final-newline",
+            "carriage-return",
+            "nul",
+            "space",
+            "tab",
+            "delete",
+            "line-separator",
+            "not-ascii",
+            "double-quote",
+            "backslash",
+            "quoted",
+            "too-long",
+        ],
+    )
+    def test_a_key_that_could_change_the_file_is_refused(
+        self, field: str, value: str
+    ) -> None:
+        """Refuse either half with a text that does not say what was in it."""
+        body = {"access_key_id": KEY_ID, "secret_access_key": SECRET_KEY}
+
+        with pytest.raises(ValidationError) as refused:
+            StorageKey.model_validate(body | {field: value})
+
+        (error,) = refused.value.errors()
+        assert error["loc"] == (field,)
+        assert error["msg"] == (
+            "Value error, a credentials file would not take the storage key"
+        )

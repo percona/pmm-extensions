@@ -143,6 +143,25 @@ PBM_URI_ENV = "PBM_MONGODB_URI"
 #: The environment file an admin may keep PBM's storage keys in, which PMM's pbm-agent
 #: drop-in loads when it exists. Only its status is read, never its contents.
 PBM_STORAGE_KEY_FILE = "/etc/pbm-agent/storage.env"
+#: The files PMM keeps a storage key it stores on the member in, by the name the host facts
+#: report each under. All but the variables, which hold no secret, are only looked for.
+PBM_STORAGE_KEY_ITEMS = {
+    "credential": (
+        "/etc/credstore.encrypted/pbm_storage",
+        "/etc/credstore/pbm_storage",
+        "/etc/pbm-agent/pbm_storage",
+    ),
+    "drop_in": ("/etc/systemd/system/pbm-agent.service.d/60-pmm-storage.conf",),
+    "variables": ("/etc/systemd/system/pbm-agent.service.d/60-pmm-storage.env",),
+    "previous": ("/var/lib/pmm-extensions/om-backup/storage-key-previous",),
+}
+#: What the name of any of them ends with while it is written.
+PBM_STAGING_SUFFIX = ".new"
+#: The variable that names the key by its id in PMM, a UUID that says nothing of the key.
+PBM_STORAGE_KEY_REF_ENV = b"PMM_STORAGE_KEY_REF"
+#: The words reported in place of an id: there is no such variable, or it is no UUID.
+PBM_KEY_REF_ABSENT = "absent"
+PBM_KEY_REF_INVALID = "invalid"
 #: The states the storage key file is reported in: absent when ``/etc/pbm-agent`` is
 #: missing, or when it is a directory root owns that no group or other user can write
 #: and holds no file; ok when that directory holds a regular file root owns with no group
@@ -1642,6 +1661,76 @@ def _storage_key_file_state():
     return PBM_KEY_FILE_TOO_OPEN
 
 
+def _storage_key_items():
+    """Return which of the files of a storage key PMM stores on the member are there.
+
+    A key in more than one form, as after an upgrade of systemd, is a former one too.
+
+    :return: The sorted names of :data:`PBM_STORAGE_KEY_ITEMS` with a file, one half
+        written included, with ``previous`` also for a second form of the credential, or
+        ``None`` when that cannot be told for every file.
+    """
+    found = {}
+    for item, paths in PBM_STORAGE_KEY_ITEMS.items():
+        for path in paths:
+            for name in (path, path + PBM_STAGING_SUFFIX):
+                try:
+                    os.lstat(name)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError:
+                    return None
+                found.setdefault(item, set()).add(path)
+    if len(found.get("credential", ())) > 1:
+        found.setdefault("previous", set())
+    return sorted(found)
+
+
+def _storage_key_ref(entries):
+    """Return the id of the storage key among environment entries, and nothing else.
+
+    :param entries: The ``NAME=value`` entries, as bytes.
+    :return: The id, a lower-case UUID, :data:`PBM_KEY_REF_ABSENT` when no entry names
+        one, or :data:`PBM_KEY_REF_INVALID` for anything that is not one UUID.
+    """
+    prefix = PBM_STORAGE_KEY_REF_ENV + b"="
+    values = [entry[len(prefix):] for entry in entries if entry.startswith(prefix)]
+    if not values:
+        return PBM_KEY_REF_ABSENT
+    uuid = rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    if len(values) == 1 and re.fullmatch(uuid, values[0]):
+        return values[0].decode("ascii")
+    return PBM_KEY_REF_INVALID
+
+
+def _storage_key_refs(unit):
+    """Return the id of the storage key PMM stored, and of the one the agent runs with.
+
+    Only :data:`PBM_STORAGE_KEY_REF_ENV` is taken from either place.
+
+    :param unit: The pbm-agent unit properties from :func:`_systemd_show`.
+    :return: A ``(stored, running)`` pair, each as :func:`_storage_key_ref` returns it, or
+        ``None`` when it cannot be read or, for the second, no agent runs.
+    """
+    stored = running = None
+    try:
+        with open(PBM_STORAGE_KEY_ITEMS["variables"][0], "rb") as handle:
+            stored = _storage_key_ref(handle.read(MAX_COMMAND_OUTPUT).splitlines())
+    except FileNotFoundError:
+        stored = PBM_KEY_REF_ABSENT
+    except OSError:
+        stored = None
+    main_pid = unit.get("MainPID") or ""
+    if main_pid.isdigit() and int(main_pid) > 0:
+        try:
+            environ = _read_proc_bytes(int(main_pid), "environ")
+        except PermissionError:
+            environ = None
+        if environ:
+            running = _storage_key_ref(environ.split(b"\0"))
+    return stored, running
+
+
 def _resolve_pbm_connection(unit):
     """Resolve the connection string the running PBM agent uses, without recording it.
 
@@ -1789,8 +1878,9 @@ def collect_pbm_host_facts():
     """Return the host's PBM facts and the agent's connection string.
 
     Credential-free in the record: the package and CLI versions, the unit state, the
-    connection source as a form, path, owner and mode, never the string's value, and the
-    state of the storage key file, never its contents. The resolved string is returned
+    connection source as a form, path, owner and mode, never the string's value, the
+    state of the storage key file, never its contents, and which files of a storage key
+    PMM stored are there, with the key's id in PMM. The resolved string is returned
     separately for the cluster read and is kept out of the record, logs and arguments.
 
     :return: A ``(facts, uri)`` pair. ``facts`` is the ``pbm_host`` record; ``uri`` is the
@@ -1801,6 +1891,7 @@ def collect_pbm_host_facts():
     installed = bool(package_version) or bool(unit)
     env_files = unit.get("EnvironmentFiles") or []
     uri, connection = _resolve_pbm_connection(unit)
+    key_ref, running_key_ref = _storage_key_refs(unit)
     facts: dict[str, Any] = {
         "installed": installed,
         "package_version": package_version,
@@ -1815,6 +1906,9 @@ def collect_pbm_host_facts():
         "unit_dropins": unit.get("DropInPaths") or None,
         "env_file_sets_uri": _env_file_sets_uri(env_files),
         "storage_key_file": _storage_key_file_state(),
+        "storage_key_items": _storage_key_items(),
+        "storage_key_ref": key_ref,
+        "storage_key_ref_running": running_key_ref,
     }
     facts.update(connection)
     return facts, uri

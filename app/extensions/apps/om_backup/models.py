@@ -41,12 +41,14 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    field_validator,
     JsonValue,
     model_validator,
     NonNegativeInt,
     PositiveInt,
     SecretStr,
     StringConstraints,
+    ValidationInfo,
 )
 from sqlalchemy import Column, Text
 from sqlalchemy import Enum as EnumField
@@ -157,6 +159,7 @@ __all__ = [
     "RestoreStateStepWrite",
     "RoleGrant",
     "RolesMode",
+    "StorageKey",
     "UserLoginParams",
     "UserLoginResult",
     "UserLoginStepWrite",
@@ -190,6 +193,22 @@ MAX_SETTLED_COMMANDS = 4000
 PBM_MASK = "***"
 #: The top-level sections of PBM's configuration a configure step may set.
 CONFIG_SECTIONS = frozenset({"storage", "pitr", "backup"})
+#: The only keys a configuration may set when the members keep the storage keys. None of
+#: them is one PBM masks as a secret.
+_SECRET_FREE_PATHS = frozenset(
+    tuple(path.split("."))
+    for path in (
+        "storage.type",
+        "storage.s3.region",
+        "storage.s3.bucket",
+        "storage.s3.prefix",
+        "storage.s3.endpointUrl",
+        "storage.s3.forcePathStyle",
+        "storage.filesystem.path",
+        "pitr.enabled",
+        "backup.oplogSpanMin",
+    )
+)
 #: The shortest and longest configuration document a configure step accepts.
 _MIN_CONFIG_LENGTH = 2
 _MAX_CONFIG_LENGTH = 16384
@@ -434,6 +453,22 @@ def _string_leaves(document: Mapping[str, Any]) -> Iterator[str]:
             yield value
 
 
+def _config_paths(document: Mapping[str, Any]) -> Iterator[tuple[str, ...]]:
+    """Yield the path of every value a JSON object holds, down to its innermost objects.
+
+    :param document: The object.
+    :return: Each path as its keys; an empty object and a list count as one value, a
+        list's path ending in ``[]``.
+    """
+    pending: list[tuple[tuple[str, ...], Any]] = [((), document)]
+    while pending:
+        path, value = pending.pop()
+        if isinstance(value, dict) and value:
+            pending.extend(((*path, key), nested) for key, nested in value.items())
+        else:
+            yield (*path, "[]") if isinstance(value, list) else path
+
+
 def _applicable_config(document: SecretStr) -> SecretStr:
     """Accept a PBM configuration document a configure step may apply.
 
@@ -501,9 +536,15 @@ class PbmConfigApplyParams(PbmStepParams):
         pmm-managed computed it from the document's non-secret content and the ids of
         the keys it references: ``v1:`` and a SHA-256 in lower-case hex. A repeated
         dispatch must carry the same.
+    :param storage_keys_on_members: Whether PMM stores the storage keys it holds on
+        the members, so that a configuration is refused when it sets anything but the
+        storage's type, place and region, ``pitr.enabled`` and
+        ``backup.oplogSpanMin``. ``false`` when absent, which takes keys in the
+        configuration.
     """
 
     config_version: Annotated[str, StringConstraints(pattern=r"^v1:[0-9a-f]{64}$")]
+    storage_keys_on_members: bool = False
 
 
 #: A shared-directory check's id or token: 128 random bits in lower-case hex.
@@ -657,6 +698,46 @@ def _storable_password(password: SecretStr) -> SecretStr:
 
 #: The password of a user that PMM did not choose, so of any length MongoDB takes.
 _UserPassword = Annotated[SecretStr, AfterValidator(_storable_password)]
+
+
+#: What a storage key may hold: printable ASCII but for a space, ``"`` and ``\\``, and no
+#: ``'`` first, so that a line of an AWS credentials file gives back the same text.
+_STORAGE_KEY = re.compile(r"(?!')[!#-\[\]-~]+")
+_MAX_ACCESS_KEY_ID = 128
+_MAX_SECRET_ACCESS_KEY = 1024
+
+
+def _credentials_file_value(limit: int) -> AfterValidator:
+    """Return the check of one half of a storage key.
+
+    :param limit: The most characters it may have.
+    :return: A validator whose refusal is the same for every value, so it tells nothing
+        of the value.
+    """
+
+    def check(value: SecretStr) -> SecretStr:
+        text = value.get_secret_value()
+        if len(text) > limit or not _STORAGE_KEY.fullmatch(text):
+            raise ValueError("a credentials file would not take the storage key")
+        return value
+
+    return AfterValidator(check)
+
+
+class StorageKey(BaseModel):
+    """Carry the key PBM reaches an S3-compatible storage with.
+
+    :param access_key_id: The key's id: at most 128 printable ASCII characters, without
+        spaces, ``"`` and backslashes, and not starting with ``'``.
+    :param secret_access_key: The key's secret, at most 1024 of the same characters.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    access_key_id: Annotated[SecretStr, _credentials_file_value(_MAX_ACCESS_KEY_ID)]
+    secret_access_key: Annotated[
+        SecretStr, _credentials_file_value(_MAX_SECRET_ACCESS_KEY)
+    ]
 
 
 class PbmRestoreStartParams(PbmBackupParams):
@@ -885,13 +966,38 @@ class PbmConfigApplyStepWrite(HostStepBase):
     :param params: The member's OS and the configuration's version.
     :param secret: The whole configuration PBM is to hold, as JSON: a ``storage``
         section naming its ``type``, optionally ``pitr`` and ``backup``, with any
-        storage keys PMM holds filled in. Never echoed, logged or stored, and refused
-        when it holds a value ``pbm config`` prints masked.
+        storage keys PMM holds filled in unless ``storage_keys_on_members`` is set.
+        Never echoed, logged or stored, and refused when it holds a value ``pbm
+        config`` prints masked.
     """
 
     step_kind: Literal[BackupStepKind.PBM_CONFIG_APPLY]
     params: PbmConfigApplyParams
     secret: ConfigDocument
+
+    @field_validator("secret")
+    @classmethod
+    def _keep_keys_off_the_configuration(
+        cls, document: SecretStr, info: ValidationInfo
+    ) -> SecretStr:
+        """Refuse what may be a secret in the document when the members hold the keys.
+
+        :param document: The validated document.
+        :param info: The fields validated before it, ``params`` among them.
+        :return: The document, unchanged.
+        :raises ValueError: When it then sets a key outside
+            :data:`_SECRET_FREE_PATHS`.
+        """
+        params = info.data.get("params")
+        if (
+            params is not None
+            and params.storage_keys_on_members
+            and not _SECRET_FREE_PATHS.issuperset(
+                _config_paths(_parsed_object(document.get_secret_value()) or {})
+            )
+        ):
+            raise ValueError("the configuration sets a key that may hold a secret")
+        return document
 
 
 class PbmFsCheckStepWrite(HostStepBase):
