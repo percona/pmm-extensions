@@ -28,10 +28,13 @@ rather than the caller's.
 Request validation errors are reported without the values that failed
 (:class:`~app.extensions.apps.shared.om.secret_route.SecretBodyRoute`), since an
 install body carries a password and a configure body a configuration that may hold
-storage keys.
+storage keys. An error of a dispatch that stores a storage key passes on without either
+half of it, and one of a clean-up of PBM's records without the login's password
+(:func:`~app.extensions.apps.shared.om.scrub.scrubbed_errors`).
 """
 
 import secrets
+from datetime import datetime, UTC
 from typing import Annotated
 
 from fastapi import APIRouter, Request
@@ -43,6 +46,7 @@ from app.api.deps import admit_service_principal, require_minimum_role
 from app.core.auth.models import UserRole
 from app.core.exceptions import HTTPConflictException
 from app.core.security import get_internal_token
+from app.core.utils.date_time import make_datetime_utc
 from app.extensions.apps.framework.api import schema_endpoint
 from app.extensions.apps.om_backup.crud import BackupHostStepManager
 from app.extensions.apps.om_backup.deps import IsAdminOrServicePrincipal
@@ -74,6 +78,7 @@ from app.extensions.apps.shared.om.host_step import (
     HostStepStatus,
     REFUSED_DISPATCH_DETAIL,
 )
+from app.extensions.apps.shared.om.scrub import scrubbed_errors
 from app.extensions.apps.shared.om.secret_route import SecretBodyRoute
 from app.extensions.apps.shared.om.step_contract import StepResult, StepResultKind
 from app.extensions.deps import SessionDep, TasksClient
@@ -111,6 +116,8 @@ async def _recorded_step(session: SessionDep, body: HostStepWrite) -> BackupHost
             run_id=body.run_id,
             step_kind=body.step_kind,
             nonce=secrets.token_hex(16),
+            # The default has whole seconds, and the member orders two steps by this time.
+            created_at=datetime.now(UTC),
         )
         return await BackupHostStepManager.save(session, step)
     if step.step_kind is not body.step_kind or step.run_id != body.run_id:
@@ -164,7 +171,8 @@ async def dispatch_backup_host_step(
     :return: The accepted submission to observe, or the refusal.
     """
     step = await _recorded_step(session, body)
-    plan = plan_step(body, step.nonce)
+    recorded_at = int(make_datetime_utc(step.created_at).timestamp() * 1000)
+    plan = plan_step(body, step.nonce, recorded_at)
     runner = ExecArtifactRunner(
         session,
         tasks_client,
@@ -174,7 +182,10 @@ async def dispatch_backup_host_step(
         secret=plan.secret,
     )
     try:
-        with tasks_client.auth(get_internal_token()):
+        with (
+            scrubbed_errors(plan.scrubbed),
+            tasks_client.auth(get_internal_token()),
+        ):
             await ensure_run(
                 session,
                 body.run_id,

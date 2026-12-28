@@ -48,6 +48,7 @@ from app.extensions.apps.om_backup.models import (
     PbmSnapshot,
     PbmStatusAgent,
     PbmStatusResult,
+    PbmStorageKeyResult,
 )
 from app.extensions.apps.om_backup.outcome import (
     read_command_times,
@@ -69,6 +70,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     BACKUP_PARAMS,
     COMMAND_ID,
     FS_CHECK_STEPS,
+    KEY_REF,
     LAST_WRITE_TS,
     RESTORE_NAME,
     START_TS,
@@ -412,6 +414,63 @@ class TestReadOutcome:
         assert printed not in outcome.result.detail
         assert outcome.summary is None
         assert outcome.reason is reason
+
+    @pytest.mark.parametrize(
+        ("failure", "result"),
+        [
+            (
+                None,
+                {
+                    "result": "removed",
+                    "key_ref": None,
+                    "previous": "none",
+                    "no_key_files": True,
+                },
+            ),
+            (
+                StepReport.PUT_BACK_FAILED,
+                {
+                    "result": None,
+                    "key_ref": KEY_REF,
+                    "previous": "not_restored",
+                    "no_key_files": False,
+                },
+            ),
+        ],
+        ids=["succeeded", "failed"],
+    )
+    def test_a_storage_key_step_says_which_key_the_member_has(
+        self, failure: StepReport | None, result: dict[str, str | None]
+    ) -> None:
+        """Keep the result of a step that failed beside its reason."""
+        lines = [
+            report(StepReport.RESULT_BEGIN),
+            json.dumps(result),
+            report(StepReport.RESULT_END),
+            *([] if failure is None else [report(failure)]),
+        ]
+
+        outcome = read_outcome(BackupStepKind.PBM_STORAGE_KEY, _NONCE, "\n".join(lines))
+
+        assert outcome is not None
+        assert isinstance(outcome.summary, PbmStorageKeyResult)
+        assert outcome.summary.model_dump(mode="json", exclude={"kind"}) == result
+        assert outcome.reason == (failure and HostStepReason(failure.value))
+
+    def test_a_storage_key_result_that_cannot_be_read_hides_no_failure(self) -> None:
+        """Report the failure alone when the document beside it is not a result."""
+        lines = [
+            report(StepReport.RESULT_BEGIN),
+            '{"result": "stored", "secret": "x"}',
+            report(StepReport.RESULT_END),
+            report(StepReport.STORAGE_KEY_REFUSED),
+        ]
+
+        outcome = read_outcome(BackupStepKind.PBM_STORAGE_KEY, _NONCE, "\n".join(lines))
+
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.STORAGE_KEY_REFUSED
+        assert outcome.summary is None
 
     @pytest.mark.parametrize(
         ("value", "members"),

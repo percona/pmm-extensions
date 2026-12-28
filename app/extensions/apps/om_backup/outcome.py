@@ -117,7 +117,8 @@ class StepOutcome(NamedTuple):
     :param result: The typed result, whose detail is fixed text.
     :param summary: For a finished install, agents, inventory or backup step, its
         summary; for a check's clean-up that could not write in other members'
-        directories, those members; otherwise ``None``.
+        directories, those members; for a storage key step that failed after it began to
+        change something, which key the member holds; otherwise ``None``.
     :param reason: Why the step ended without its effect, or ``None``.
     """
 
@@ -179,10 +180,7 @@ _FAILURES: Mapping[StepReport, tuple[StepResultKind, str]] = {
     ),
     StepReport.PBM_BUSY: (
         StepResultKind.FAILED,
-        (
-            "PBM was running another operation and refused the configuration or "
-            "the storage resync after it"
-        ),
+        ("PBM was running another operation, which the step's change has to wait for"),
     ),
     StepReport.CONFIG_REFUSED: (
         StepResultKind.FAILED,
@@ -365,6 +363,50 @@ _FAILURES: Mapping[StepReport, tuple[StepResultKind, str]] = {
     StepReport.USERS_NOT_RESTORED: (
         StepResultKind.FAILED,
         "the user was not created or changed, or cannot log in with its password",
+    ),
+    StepReport.SYSTEMD_TOO_OLD: (
+        StepResultKind.BLOCKED,
+        "the member's systemd is older than 247 and cannot give a unit a storage key",
+    ),
+    StepReport.WRITE_FAILED: (
+        StepResultKind.FAILED,
+        "a file of the storage key could not be written or put in place",
+    ),
+    StepReport.STORAGE_KEY_REFUSED: (
+        StepResultKind.FAILED,
+        "the storage refused the key pbm-agent used",
+    ),
+    StepReport.STORAGE_UNREACHABLE: (
+        StepResultKind.FAILED,
+        "pbm-agent did not report a working storage in time",
+    ),
+    StepReport.STORAGE_KEY_OVERRIDDEN: (
+        StepResultKind.FAILED,
+        "pbm-agent does not use the storage key setting that the step made",
+    ),
+    StepReport.STORAGE_KEY_UNPROVEN: (
+        StepResultKind.FAILED,
+        "pbm-agent does not use the stored key, and there is none to put back",
+    ),
+    StepReport.STORAGE_KEY_UNDECIDED: (
+        StepResultKind.FAILED,
+        "the member holds two storage keys, and it is not known which one works",
+    ),
+    StepReport.STORAGE_KEY_LEFTOVER: (
+        StepResultKind.FAILED,
+        "the step had its effect, but a file of another storage key is left",
+    ),
+    StepReport.PUT_BACK_FAILED: (
+        StepResultKind.FAILED,
+        "the change failed, and so did putting the former storage key back",
+    ),
+    StepReport.STEP_RUNNING: (
+        StepResultKind.FAILED,
+        "another step still works on the member's storage key, so this one did nothing",
+    ),
+    StepReport.SUPERSEDED: (
+        StepResultKind.FAILED,
+        "a later step already worked on the storage key, or PMM's clock was set back",
     ),
 }
 #: The details of the reasons read from what ``pbm`` answered a backup step.
@@ -650,8 +692,11 @@ _ANSWERED_STEPS = frozenset(
         BackupStepKind.WRITE_BLOCK,
         BackupStepKind.USERS_UPSERT,
         BackupStepKind.USER_LOGIN,
+        BackupStepKind.PBM_STORAGE_KEY,
     }
 )
+#: Those of them that also write it when they fail after they began to change something.
+_PARTLY_DONE_STEPS = frozenset({BackupStepKind.PBM_STORAGE_KEY})
 #: What reads the one line of a step that runs a query and no ``pbm``.
 _QUERY_OUTCOMES: Mapping[
     BackupStepKind, Callable[[str, str, list[str]], StepOutcome | None]
@@ -1297,8 +1342,8 @@ def read_outcome(
     :param stdout: The script's stdout, whole.
     :return: The typed result, for an install, agents, inventory or backup step that
         finished its summary, and for a step that ended without its effect its reason and
-        the members it names; ``None`` when the step reported no outcome, so it crashed
-        first.
+        the members it names, or, for one of :data:`_PARTLY_DONE_STEPS`, the summary it
+        wrote; ``None`` when the step reported no outcome, so it crashed first.
     """
     reports = _reports(stdout, nonce)
     for report in reversed(reports):
@@ -1306,9 +1351,16 @@ def read_outcome(
         if head in _FAILURES:
             failure = StepReport(head)
             kind, detail = _FAILURES[failure]
+            partial_outcome = (
+                _answered(step_kind, stdout, nonce, reports)
+                if step_kind in _PARTLY_DONE_STEPS
+                else None
+            )
             return StepOutcome(
                 StepResult.redacted(kind, detail),
-                _barred_members(report),
+                partial_outcome.summary
+                if partial_outcome is not None
+                else _barred_members(report),
                 HostStepReason(failure),
             )
     if step_kind is BackupStepKind.PBM_INSTALL_MEMBER:

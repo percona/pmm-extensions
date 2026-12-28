@@ -39,11 +39,13 @@ from app.extensions.apps.om_backup.models import (
     PbmRestoreStartStepWrite,
     PbmRestoreWithdrawStepWrite,
     PbmStatusStepWrite,
+    PbmStorageKeyStepWrite,
     PbmUninstallStepWrite,
     RestoreStateStepWrite,
     RolesMode,
     STEPS_BY_KIND,
     StorageKey,
+    StorageKeyAction,
     UserLoginStepWrite,
     UsersUpsertStepWrite,
     WriteBlockAction,
@@ -64,12 +66,15 @@ from tests.app.extensions.apps.om_backup.conftest import (
     FS_CHECK_STEPS,
     install_body,
     KEY_ID,
+    KEY_REF,
     PASSWORD,
     plain_body,
     restore_body,
     RESTORE_NAME,
     RESTORE_PARAMS,
     SECRET_KEY,
+    storage_key_body,
+    STORAGE_KEY_DOCUMENT,
     STORAGE_PATH,
     USER_STEPS,
 )
@@ -1032,6 +1037,12 @@ class TestBackupStepResult:
         },
         "pbm_backup_start": {"name": BACKUP_NAME},
         "pbm_delete_backup": {"absent": True},
+        "pbm_storage_key": {
+            "result": None,
+            "key_ref": KEY_REF,
+            "previous": "restored",
+            "no_key_files": False,
+        },
     }
 
     @pytest.mark.parametrize("kind", list(RESULTS))
@@ -1063,6 +1074,93 @@ class TestBackupStepResult:
             HostStepObservation.model_validate(
                 {"status": "ok", "detail": None, "task_history_id": 1, "result": result}
             )
+
+
+class TestStorageKeyStepWrite:
+    """Assert the storage key step's body admits exactly its own shape."""
+
+    @pytest.mark.parametrize(
+        ("kind", "action"),
+        [
+            *((PbmOperationKind.INSTALL, action) for action in StorageKeyAction),
+            *((PbmOperationKind.CONFIGURE, action) for action in StorageKeyAction),
+            (PbmOperationKind.RELEASE, StorageKeyAction.REMOVE),
+            (PbmOperationKind.RELEASE, StorageKeyAction.TIDY),
+        ],
+    )
+    def test_each_kind_takes_the_actions_it_may_run(
+        self, kind: PbmOperationKind, action: StorageKeyAction
+    ) -> None:
+        """Admit every action, and at a release every one that stores nothing."""
+        body = storage_key_body(action=action.value) | {"kind": kind.value}
+
+        step = _ADAPTER.validate_python(body)
+
+        assert isinstance(step, PbmStorageKeyStepWrite)
+        assert step.params.action is action
+        assert KEY_ID not in repr(step)
+
+    def test_a_release_stores_no_key(self) -> None:
+        """Refuse a new key for a cluster that PMM lets go."""
+        body = storage_key_body() | {"kind": PbmOperationKind.RELEASE.value}
+
+        with pytest.raises(ValidationError, match="stores no storage key"):
+            _ADAPTER.validate_python(body)
+
+    def test_the_kinds_that_run_the_step_are_pinned(self) -> None:
+        """Run it where a key is set, moved in or released, and nowhere else."""
+        kinds = {
+            kind
+            for kind, steps in STEPS_BY_KIND.items()
+            if BackupStepKind.PBM_STORAGE_KEY in steps
+        }
+
+        assert kinds == {
+            PbmOperationKind.INSTALL,
+            PbmOperationKind.CONFIGURE,
+            PbmOperationKind.RELEASE,
+        }
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"key_ref": None}, "key_ref comes with put"),
+            ({"action": "remove", "key_ref": KEY_REF}, "key_ref comes with put"),
+            ({"storage_id": None}, "needs no storage_id"),
+            ({"action": "remove", "storage_id": None}, "needs no storage_id"),
+            ({"action": "tidy", "storage_id": None}, "needs no storage_id"),
+            ({"storage_id": "AB" * 32}, "storage_id"),
+            ({"key_ref": "$(id)"}, "key_ref"),
+            ({"operation_id": None}, "operation_id"),
+            ({"action": "rotate"}, "action"),
+        ],
+    )
+    def test_parameters_that_do_not_fit_the_action_are_refused(
+        self, change: dict[str, Any], message: str
+    ) -> None:
+        """Refuse a field that is missing, not in its form or of another action."""
+        with pytest.raises(ValidationError, match=message):
+            _ADAPTER.validate_python(storage_key_body(**change))
+
+    def test_a_remove_without_a_check_needs_no_storage(self) -> None:
+        """Admit the removal of a key whose storage PMM no longer knows."""
+        body = storage_key_body(action="remove", storage_id=None, check=False)
+
+        assert _ADAPTER.validate_python(body).params.storage_id is None
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            storage_key_body() | {"secret": None},
+            storage_key_body(action="remove", secret=STORAGE_KEY_DOCUMENT),
+            storage_key_body(action="tidy", secret=STORAGE_KEY_DOCUMENT),
+        ],
+        ids=["put-without", "remove-with", "tidy-with"],
+    )
+    def test_the_key_comes_with_put_alone(self, body: dict[str, Any]) -> None:
+        """Refuse to store nothing, and a key no part of the step reads."""
+        with pytest.raises(ValidationError, match="the storage key comes with put"):
+            _ADAPTER.validate_python(body)
 
 
 class TestStorageKey:

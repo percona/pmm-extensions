@@ -22,15 +22,19 @@ observation or its cancellation answers with its own text, which may quote the r
 import base64
 import json
 import shlex
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from typing import Any
 from urllib.parse import quote, quote_plus
 
 from pydantic import SecretStr
 
-__all__ = ["SCRUBBED", "scrub_secrets"]
+__all__ = ["SCRUBBED", "scrub_secrets", "scrubbed_errors"]
 
 #: What stands in the text where a secret was.
 SCRUBBED = "[redacted]"
+#: The text of the error that stands for one that could not be scrubbed.
+_WITHHELD_ERROR = "an error is withheld, as it may hold a secret of the step"
 #: How many characters of a secret's base64 form it takes to look for that form. Fewer
 #: would also match text that has nothing to do with the secret.
 _MIN_BASE64_LENGTH = 8
@@ -98,3 +102,71 @@ def scrub_secrets(text: str, secrets: Iterable[SecretStr]) -> str:
     for form in sorted(forms, key=len, reverse=True):
         text = text.replace(form, SCRUBBED)
     return text
+
+
+def _scrubbed(value: Any, secrets: Sequence[SecretStr]) -> Any:
+    """Return a value with every secret replaced in each text it holds.
+
+    :param value: A text, or dicts, lists and tuples of texts at any depth, as an error's
+        detail may be. Any other value is returned as it is.
+    :param secrets: The secrets.
+    :return: The value without them.
+    """
+    if isinstance(value, str):
+        return scrub_secrets(value, secrets)
+    if isinstance(value, dict):
+        return {
+            _scrubbed(key, secrets): _scrubbed(item, secrets)
+            for key, item in value.items()
+        }
+    if type(value) in (list, tuple):
+        return type(value)(_scrubbed(item, secrets) for item in value)
+    return value
+
+
+def _scrub_error(error: BaseException, secrets: Sequence[SecretStr]) -> None:
+    """Take secrets out of an error's arguments and attributes, and of its causes.
+
+    :param error: The error, changed in place.
+    :param secrets: The secrets.
+    :raises Exception: Whatever an error raises that does not let its attributes change.
+    """
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        current.args = _scrubbed(current.args, secrets)
+        pending += [current.__cause__, current.__context__]
+        for name, value in list(vars(current).items()):
+            if isinstance(value, BaseException):
+                pending.append(value)
+            else:
+                setattr(current, name, _scrubbed(value, secrets))
+
+
+@contextmanager
+def scrubbed_errors(secrets: Sequence[SecretStr]) -> Iterator[None]:
+    """Take secrets out of every error that leaves the block, and of its causes.
+
+    :param secrets: The secrets the block handles; with none, errors pass unchanged.
+    :return: Nothing; the error itself goes on, its arguments and attributes scrubbed.
+    :raises RuntimeError: In place of an error that does not let itself be scrubbed, with
+        a fixed text and nothing of that error.
+    :raises Exception: Whatever else the block raises.
+    """
+    try:
+        yield
+    except Exception as error:
+        if secrets:
+            try:
+                _scrub_error(error, secrets)
+            except Exception:  # noqa: BLE001 - whatever it is, the error may hold a secret
+                withheld = RuntimeError(_WITHHELD_ERROR)
+                try:
+                    raise withheld from None
+                finally:
+                    withheld.__context__ = None
+        raise

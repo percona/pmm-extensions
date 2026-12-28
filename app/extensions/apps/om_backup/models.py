@@ -48,6 +48,7 @@ from pydantic import (
     PositiveInt,
     SecretStr,
     StringConstraints,
+    ValidationError,
     ValidationInfo,
 )
 from sqlalchemy import Column, Text
@@ -150,7 +151,11 @@ __all__ = [
     "PbmStatusResult",
     "PbmStatusStepWrite",
     "PbmStepParams",
+    "PbmStorageKeyParams",
+    "PbmStorageKeyResult",
+    "PbmStorageKeyStepWrite",
     "PbmUninstallStepWrite",
+    "PreviousStorageKey",
     "RestoreCommand",
     "RestoreLock",
     "RestoreRecord",
@@ -160,6 +165,9 @@ __all__ = [
     "RoleGrant",
     "RolesMode",
     "StorageKey",
+    "StorageKeyAction",
+    "StorageKeyDocument",
+    "StorageKeyOutcome",
     "UserLoginParams",
     "UserLoginResult",
     "UserLoginStepWrite",
@@ -229,6 +237,7 @@ class PbmOperationKind(StrEnum):
     RESTORE_CHECK = "restore.check"
     RESTORE_RUN = "restore.run"
     CLUSTER_ALLOW_WRITES = "cluster.allow_writes"
+    RELEASE = "release"
 
 
 class BackupStepKind(StrEnum):
@@ -275,6 +284,8 @@ class BackupStepKind(StrEnum):
         as PBM's user.
     :cvar USER_LOGIN: Try whether one user can log in with a password, without changing
         anything.
+    :cvar PBM_STORAGE_KEY: Store the storage key that PMM holds on the member, for
+        pbm-agent alone, or remove it, restart the agent and prove which key it uses.
     """
 
     PBM_INSTALL_MEMBER = "pbm_install_member"
@@ -297,13 +308,18 @@ class BackupStepKind(StrEnum):
     WRITE_BLOCK = "write_block"
     USERS_UPSERT = "users_upsert"
     USER_LOGIN = "user_login"
+    PBM_STORAGE_KEY = "pbm_storage_key"
 
 
 #: The steps each operation kind may dispatch; any other pairing is refused. A restore's
-#: check may run ``write_block`` only to read.
+#: check may run ``write_block`` only to read, and a release stores no storage key.
 STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
     PbmOperationKind.INSTALL: frozenset(
-        {BackupStepKind.PBM_INSTALL_MEMBER, BackupStepKind.PBM_AGENTS}
+        {
+            BackupStepKind.PBM_INSTALL_MEMBER,
+            BackupStepKind.PBM_AGENTS,
+            BackupStepKind.PBM_STORAGE_KEY,
+        }
     ),
     PbmOperationKind.UNINSTALL: frozenset({BackupStepKind.PBM_UNINSTALL_MEMBER}),
     PbmOperationKind.CONFIGURE: frozenset(
@@ -313,6 +329,7 @@ STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
             BackupStepKind.PBM_FS_CHECK_READ,
             BackupStepKind.PBM_FS_CHECK_CLEANUP,
             BackupStepKind.PBM_CONFIG_APPLY,
+            BackupStepKind.PBM_STORAGE_KEY,
         }
     ),
     PbmOperationKind.BACKUP_RUN: frozenset(
@@ -352,6 +369,7 @@ STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
         }
     ),
     PbmOperationKind.CLUSTER_ALLOW_WRITES: frozenset({BackupStepKind.WRITE_BLOCK}),
+    PbmOperationKind.RELEASE: frozenset({BackupStepKind.PBM_STORAGE_KEY}),
 }
 
 
@@ -738,6 +756,81 @@ class StorageKey(BaseModel):
     secret_access_key: Annotated[
         SecretStr, _credentials_file_value(_MAX_SECRET_ACCESS_KEY)
     ]
+
+
+def _storable_key(document: SecretStr) -> SecretStr:
+    """Accept the JSON object that holds the two halves of a storage key.
+
+    :param document: The object, as :class:`StorageKey` names its members.
+    :return: The document, unchanged.
+    :raises ValueError: When it is not such an object, or a credentials file would not
+        take one of the halves. The text is the same for each, so it tells nothing of it.
+    """
+    try:
+        StorageKey.model_validate(_parsed_object(document.get_secret_value()))
+    except ValidationError:
+        raise ValueError("a credentials file would not take the storage key") from None
+    return document
+
+
+#: A storage key as one secret: ``{"access_key_id": "...", "secret_access_key": "..."}``.
+StorageKeyDocument = Annotated[SecretStr, AfterValidator(_storable_key)]
+
+
+class StorageKeyAction(StrEnum):
+    """Name what a ``pbm_storage_key`` step does.
+
+    :cvar PUT: Store a key and have pbm-agent use it.
+    :cvar REMOVE: Have pbm-agent use no key of PMM's, and remove every one.
+    :cvar TIDY: Keep the key that works, and remove what a change left beside it.
+    """
+
+    PUT = "put"
+    REMOVE = "remove"
+    TIDY = "tidy"
+
+
+class PbmStorageKeyParams(PbmStepParams):
+    """Carry what a ``pbm_storage_key`` step needs beyond the member's OS.
+
+    :param action: What to do.
+    :param key_ref: The id PMM gave the key to store; with ``put`` alone.
+    :param storage_id: What PMM tells storages apart by, 64 lower-case hex digits.
+        ``remove`` without ``check`` needs none.
+    :param expected_ref: The id of the key PMM last proved on the member, or ``None``. No
+        other key is ever put back.
+    :param operation_id: The operation that asks.
+    :param check: Whether PBM's configuration already names this storage, without keys of
+        its own, so that PBM's check of the storage tells whether the key works.
+    :param settled_commands: The settled restore commands, as for ``pbm_agent_restart``.
+        Any other one without a record refuses the restart of pbm-agent.
+    """
+
+    action: StorageKeyAction
+    key_ref: UUID | None = None
+    storage_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = (
+        None
+    )
+    expected_ref: UUID | None = None
+    operation_id: UUID
+    check: bool = False
+    settled_commands: _SettledCommands = []
+
+    @model_validator(mode="after")
+    def _check_action_has_its_fields(self) -> PbmStorageKeyParams:
+        """Refuse an action without a field it needs, or with a key it does not store.
+
+        :return: The validated parameters.
+        :raises ValueError: When ``key_ref`` is missing for ``put`` or given for another
+            action, or ``storage_id`` is missing where it is needed.
+        """
+        if (self.key_ref is None) is (self.action is StorageKeyAction.PUT):
+            raise ValueError("key_ref comes with put, and with put alone")
+        if self.storage_id is None and (
+            self.check or self.action is not StorageKeyAction.REMOVE
+        ):
+            raise ValueError("only remove without check needs no storage_id")
+        return self
 
 
 class PbmRestoreStartParams(PbmBackupParams):
@@ -1246,6 +1339,37 @@ class UserLoginStepWrite(HostStepBase):
     secret: _UserPassword
 
 
+class PbmStorageKeyStepWrite(HostStepBase):
+    """Request one ``pbm_storage_key`` step.
+
+    :param step_kind: ``pbm_storage_key``.
+    :param params: The member's OS, what to do and which keys and storage it is about.
+        With the kind ``release`` the action must not be ``put``.
+    :param secret: With ``put`` alone, the key as a JSON object in one string, with
+        ``access_key_id`` and ``secret_access_key``, each as an AWS credentials file takes
+        it. Never echoed, logged or stored.
+    """
+
+    step_kind: Literal[BackupStepKind.PBM_STORAGE_KEY]
+    params: PbmStorageKeyParams
+    secret: StorageKeyDocument | None = None
+
+    @model_validator(mode="after")
+    def _check_put_has_its_key(self) -> PbmStorageKeyStepWrite:
+        """Refuse to store no key, to take one that is not stored, or to store at a release.
+
+        :return: The validated request.
+        :raises ValueError: When the key does not come with ``put`` alone, or a release
+            stores one.
+        """
+        put = self.params.action is StorageKeyAction.PUT
+        if put is (self.secret is None):
+            raise ValueError("the storage key comes with put, and with put alone")
+        if put and self.kind is PbmOperationKind.RELEASE:
+            raise ValueError(f"{self.kind} stores no storage key")
+        return self
+
+
 #: One PBM host step request, told apart by ``step_kind``.
 HostStepWrite = Annotated[
     PbmInstallStepWrite
@@ -1265,7 +1389,8 @@ HostStepWrite = Annotated[
     | PbmAgentRestartStepWrite
     | WriteBlockStepWrite
     | UsersUpsertStepWrite
-    | UserLoginStepWrite,
+    | UserLoginStepWrite
+    | PbmStorageKeyStepWrite,
     Field(discriminator="step_kind"),
 ]
 
@@ -2368,6 +2493,60 @@ class UserLoginResult(BaseModel):
     primary: bool
 
 
+class StorageKeyOutcome(StrEnum):
+    """Name how a ``pbm_storage_key`` step that had its effect ended.
+
+    :cvar STORED: pbm-agent was restarted and uses the given key.
+    :cvar UNCHANGED: It used the given key already.
+    :cvar REMOVED: It uses no key of PMM's, and none is on the member.
+    :cvar TIDIED: Only the key that works is on the member, if any.
+    """
+
+    STORED = "stored"
+    UNCHANGED = "unchanged"
+    REMOVED = "removed"
+    TIDIED = "tidied"
+
+
+class PreviousStorageKey(StrEnum):
+    """Name what became of the key a ``pbm_storage_key`` step was to replace.
+
+    :cvar NONE: The step did not put one back.
+    :cvar RESTORED: It is in use again.
+    :cvar RESTORED_REFUSED: It is in use again, and the storage refuses it too.
+    :cvar NOT_RESTORED: Putting it back failed, so no key is proven, and it is still kept.
+    """
+
+    NONE = "none"
+    RESTORED = "restored"
+    RESTORED_REFUSED = "restored_refused"
+    NOT_RESTORED = "not_restored"
+
+
+class PbmStorageKeyResult(BaseModel):
+    """Report which storage key of PMM's a member holds.
+
+    A step that failed reports it too, once it had begun to change something.
+
+    :param kind: ``pbm_storage_key``.
+    :param result: How the step ended, or ``None`` for one that failed.
+    :param key_ref: The id in the stored key itself, or ``None`` when the member stores
+        none, or none that can be read.
+    :param previous: What became of the key the step was to replace.
+    :param no_key_files: Whether the step looked for every file of a key, of a former one
+        and of an unfinished change too, and found none. ``false`` when one is left, when
+        nothing is known, or when pbm-agent was not restarted and a process of it runs.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.PBM_STORAGE_KEY]
+    result: StorageKeyOutcome | None
+    key_ref: UUID | None
+    previous: PreviousStorageKey
+    no_key_files: bool = False
+
+
 #: What a backup or restore step that finished reports, told apart by ``kind``.
 BackupStepResult = Annotated[
     PbmStatusResult
@@ -2382,7 +2561,8 @@ BackupStepResult = Annotated[
     | PbmAgentRestartResult
     | WriteBlockResult
     | UsersUpsertResult
-    | UserLoginResult,
+    | UserLoginResult
+    | PbmStorageKeyResult,
     Field(discriminator="kind"),
 ]
 
@@ -2464,6 +2644,27 @@ class HostStepReason(StrEnum):
     :cvar WRITE_BLOCK_FAILED: The switch failed, or did not have its effect.
     :cvar USERS_NOT_RESTORED: The user could not be created or changed, or cannot log in
         with its password after that.
+    :cvar SYSTEMD_TOO_OLD: The member's systemd is older than 247, or its release could not
+        be read, so no unit of its can be given a storage key. Nothing was changed.
+    :cvar WRITE_FAILED: A file could not be written or renamed, as on a full disk.
+    :cvar STORAGE_KEY_REFUSED: The storage answered pbm-agent with 401 or 403.
+    :cvar STORAGE_UNREACHABLE: pbm-agent reported no working storage in time, for any
+        other reason.
+    :cvar STORAGE_KEY_OVERRIDDEN: pbm-agent does not use what the step set, as when
+        another drop-in of its unit wins.
+    :cvar STORAGE_KEY_UNPROVEN: pbm-agent does not use the stored key, and there is none
+        to put back.
+    :cvar STORAGE_KEY_UNDECIDED: The member holds two keys, and it is not known which one
+        works. Both stay.
+    :cvar STORAGE_KEY_LEFTOVER: The step had its effect, but a file of another key is left.
+    :cvar PUT_BACK_FAILED: The change failed, and so did putting the former key back. When
+        that is as the agent does not use the former key either,
+        ``storage_key_overridden`` says so instead, with ``previous`` as ``not_restored``.
+    :cvar STEP_RUNNING: Another step still works on the member's storage key. This one
+        changed nothing.
+    :cvar SUPERSEDED: A step that was requested later already ran on the member's storage
+        key, or removed PBM, so this one changed nothing. It also looks so for a while
+        after PMM's clock was set back.
     :cvar NO_OUTCOME: The script stopped before it reported an outcome.
     :cvar INVALID_RESULT: The script's result did not validate.
     """
@@ -2519,6 +2720,17 @@ class HostStepReason(StrEnum):
     WRITE_BLOCK_UNAVAILABLE = "write_block_unavailable"
     WRITE_BLOCK_FAILED = "write_block_failed"
     USERS_NOT_RESTORED = "users_not_restored"
+    SYSTEMD_TOO_OLD = "systemd_too_old"
+    WRITE_FAILED = "write_failed"
+    STORAGE_KEY_REFUSED = "storage_key_refused"
+    STORAGE_UNREACHABLE = "storage_unreachable"
+    STORAGE_KEY_OVERRIDDEN = "storage_key_overridden"
+    STORAGE_KEY_UNPROVEN = "storage_key_unproven"
+    STORAGE_KEY_UNDECIDED = "storage_key_undecided"
+    STORAGE_KEY_LEFTOVER = "storage_key_leftover"
+    PUT_BACK_FAILED = "put_back_failed"
+    STEP_RUNNING = "step_running"
+    SUPERSEDED = "superseded"
     NO_OUTCOME = "no_outcome"
     INVALID_RESULT = "invalid_result"
 
@@ -2536,9 +2748,9 @@ class HostStepObservation(BaseModel):
         finished ``pbm_install_member`` step, where it stored the connection string;
         for a finished backup, inventory or restore step, what it read or did, named by
         ``kind``, and for a start that failed as ``start_unconfirmed`` the backup or
-        restore ``pbm`` named, if any;
-        for a clean-up that ended with ``storage_owner_mismatch``, the members it
-        names; otherwise ``None``.
+        restore ``pbm`` named, if any; for a ``pbm_storage_key`` step that failed after it
+        began to change something, which key the member holds; for a clean-up that ended
+        with ``storage_owner_mismatch``, the members it names; otherwise ``None``.
     :param command_started_at: For a ``pbm_backup_start`` or ``pbm_restore_start`` step
         that ended, the member's clock just before it ran ``pbm``, as a Unix timestamp.
         PBM names a backup or restore by the same clock. ``None`` when the step's log does

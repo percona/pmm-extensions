@@ -18,13 +18,21 @@
 import base64
 import json
 import shlex
+import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import quote, quote_plus, urlencode
 
 import pytest
 from pydantic import SecretStr
+from sqlalchemy.exc import DBAPIError
 
-from app.extensions.apps.shared.om.scrub import scrub_secrets, SCRUBBED
+from app.core.exceptions import HTTPBadRequestException
+from app.extensions.apps.shared.om.scrub import (
+    scrub_secrets,
+    SCRUBBED,
+    scrubbed_errors,
+)
 
 _KEY_ID = "AKIACANARY0000000001"
 _SECRET_KEY = "canary/se'cret+k%y=0001"
@@ -99,3 +107,70 @@ def test_a_short_secret_does_not_match_unrelated_text() -> None:
 def test_a_text_without_secrets_stays(secrets: list[SecretStr]) -> None:
     """Return the text as it is when there is nothing to look for."""
     assert scrub_secrets("the storage refused", secrets) == "the storage refused"
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        f"refused {_SECRET_KEY}",
+        [{"loc": ("body", _KEY_ID), "input": {"data": f"x {_SECRET_KEY}"}}],
+        {_KEY_ID: [_SECRET_KEY]},
+    ],
+    ids=["text", "nested", "in-a-key"],
+)
+def test_an_error_leaves_without_the_secrets(detail: object) -> None:
+    """Scrub an error's arguments and attributes, whatever its detail is made of."""
+    with pytest.raises(HTTPBadRequestException) as raised, scrubbed_errors(_KEY):
+        raise HTTPBadRequestException(detail)
+
+    shown = repr((raised.value.args, vars(raised.value)))
+    assert SCRUBBED in shown
+    assert "canary" not in shown.lower()
+    assert raised.value.status_code == HTTPBadRequestException("x").status_code
+
+
+def test_the_causes_of_an_error_leave_without_the_secrets() -> None:
+    """Scrub each error a traceback would show, and one kept in an attribute."""
+    cause, context = ValueError(_SECRET_KEY), KeyError(_KEY_ID)
+    cause.__context__ = context
+    context.__context__ = cause
+    driver = OSError(_SECRET_KEY)
+    error = DBAPIError("INSERT", {"argv": _KEY_ID}, driver)
+
+    with pytest.raises(DBAPIError), scrubbed_errors(_KEY):
+        raise error from cause
+
+    assert [cause.args, context.args, driver.args] == [(SCRUBBED,)] * 3
+    assert error.params == {"argv": SCRUBBED}
+    assert "canary" not in str(error).lower()
+
+
+@dataclass(frozen=True)
+class _FrozenError(Exception):
+    """Represent an error whose attributes cannot be changed.
+
+    :param text: What it says.
+    """
+
+    text: str
+
+
+def test_an_error_that_cannot_be_scrubbed_is_withheld() -> None:
+    """Raise a fixed text in place of an error that keeps the secret."""
+    with (
+        pytest.raises(RuntimeError, match="is withheld") as raised,
+        scrubbed_errors(_KEY),
+    ):
+        raise ValueError("failed") from _FrozenError(_SECRET_KEY)
+
+    shown = "".join(traceback.format_exception(raised.value))
+    assert "is withheld" in shown
+    assert "canary" not in shown.lower()
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+def test_an_error_passes_unchanged_without_secrets() -> None:
+    """Leave the error of a dispatch that carries no secret as it is."""
+    with pytest.raises(ValueError, match="bad meta"), scrubbed_errors(()):
+        raise ValueError("bad meta")
