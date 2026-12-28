@@ -48,7 +48,7 @@ from uuid import UUID
 import aiohttp
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi import status as http_status
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, field_validator, StringConstraints
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.deps import admit_service_principal, require_minimum_role
@@ -135,6 +135,15 @@ HostName = Annotated[
 _ABSOLUTE_PATH_PATTERN = r"^(?:/[^/\s\x00]+){2,}$"
 
 
+def _has_dot_segment(path: str) -> bool:
+    """Tell whether ``path`` has a ``.`` or ``..`` segment the OS resolves elsewhere.
+
+    :param path: The data or log path to check.
+    :return: ``True`` when a whole segment is ``.`` or ``..``.
+    """
+    return any(segment in (".", "..") for segment in path.split("/"))
+
+
 class TriggerRunRequest(BaseModel):
     """Request one bootstrap run over a set of hosts, all sharing one spec.
 
@@ -183,6 +192,19 @@ class TriggerRunRequest(BaseModel):
     bind_ip: str = Field(default="127.0.0.1", pattern=NO_CONTROL_CHARS_PATTERN)
     member_configs: dict[str, MemberConfig] = {}
     create_admin_user: bool = False
+
+    @field_validator("data_path", "log_path")
+    @classmethod
+    def _refuse_dot_segments(cls, value: str) -> str:
+        """Refuse a ``.`` or ``..`` segment: the OS resolves it to another directory.
+
+        :param value: The path the caller sent.
+        :return: The path, unchanged, when no segment is ``.`` or ``..``.
+        :raises ValueError: When a segment is ``.`` or ``..``.
+        """
+        if _has_dot_segment(value):
+            raise ValueError("must not contain '.' or '..' path segments")
+        return value
 
 
 class DispatchStepRequest(BaseModel):

@@ -402,6 +402,33 @@ class TestTriggerRunValidation:
 
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
+    @pytest.mark.parametrize(
+        "path",
+        ["/var/lib/new/../other", "/var/lib/./mongo", "/var/lib/.."],
+    )
+    @pytest.mark.parametrize("field", ["data_path", "log_path"])
+    def test_rejects_a_path_with_a_dot_segment(
+        self, regular_user: CasdoorUser, session: AsyncSession, field: str, path: str
+    ) -> None:
+        """Reject a path whose ``.`` or ``..`` segment the OS resolves elsewhere."""
+        response = api_client(regular_user, session).post(
+            f"{BASE}/runs", json=self._payload(**{field: path})
+        )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+        assert response.json()["detail"][0]["loc"][-1] == field
+
+    @pytest.mark.parametrize("field", ["data_path", "log_path"])
+    def test_accepts_a_path_with_dots_in_a_name(
+        self, regular_user: CasdoorUser, session: AsyncSession, field: str
+    ) -> None:
+        """Accept dots inside a segment name: only a whole ``.`` or ``..`` segment is refused."""
+        response = api_client(regular_user, session).post(
+            f"{BASE}/runs", json=self._payload(**{field: "/data/mongo..db"})
+        )
+
+        assert response.status_code == status.HTTP_201_CREATED
+
     def test_accepts_a_full_patch_version(
         self, regular_user: CasdoorUser, session: AsyncSession
     ) -> None:
