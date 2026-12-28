@@ -86,6 +86,9 @@ __all__ = [
     "BackupManifestStepWrite",
     "BackupStepKind",
     "BackupStepResult",
+    "CleanPbmRecordsParams",
+    "CleanPbmRecordsResult",
+    "CleanPbmRecordsStepWrite",
     "ClusterClient",
     "ClusterDatabase",
     "ClusterInventoryResult",
@@ -286,6 +289,8 @@ class BackupStepKind(StrEnum):
         anything.
     :cvar PBM_STORAGE_KEY: Store the storage key that PMM holds on the member, for
         pbm-agent alone, or remove it, restart the agent and prove which key it uses.
+    :cvar CLEAN_PBM_RECORDS: Count the documents of PBM's collections that hold a storage
+        or encryption key, and remove those keys.
     """
 
     PBM_INSTALL_MEMBER = "pbm_install_member"
@@ -309,6 +314,7 @@ class BackupStepKind(StrEnum):
     USERS_UPSERT = "users_upsert"
     USER_LOGIN = "user_login"
     PBM_STORAGE_KEY = "pbm_storage_key"
+    CLEAN_PBM_RECORDS = "clean_pbm_records"
 
 
 #: The steps each operation kind may dispatch; any other pairing is refused. A restore's
@@ -321,7 +327,9 @@ STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
             BackupStepKind.PBM_STORAGE_KEY,
         }
     ),
-    PbmOperationKind.UNINSTALL: frozenset({BackupStepKind.PBM_UNINSTALL_MEMBER}),
+    PbmOperationKind.UNINSTALL: frozenset(
+        {BackupStepKind.PBM_UNINSTALL_MEMBER, BackupStepKind.CLEAN_PBM_RECORDS}
+    ),
     PbmOperationKind.CONFIGURE: frozenset(
         {
             BackupStepKind.PBM_AGENTS,
@@ -903,7 +911,7 @@ class WriteBlockAction(StrEnum):
 
 
 class WriteBlockLogin(BaseModel):
-    """Name the user a ``write_block`` step logs in as in place of PBM's.
+    """Name the user a step logs in as in place of PBM's.
 
     :param username: The user, in ``admin``.
     :param mongod_port: The port the member's mongod listens on.
@@ -923,6 +931,29 @@ class WriteBlockParams(PbmStepParams):
 
     action: WriteBlockAction
     login: WriteBlockLogin | None = None
+
+
+class PbmRecordsAction(StrEnum):
+    """Name what a ``clean_pbm_records`` step does.
+
+    :cvar READ: Count the documents that hold a key, and change nothing.
+    :cvar CLEAN: Remove the keys, and read again whether any is left.
+    """
+
+    READ = "read"
+    CLEAN = "clean"
+
+
+class CleanPbmRecordsParams(PbmStepParams):
+    """Carry what a ``clean_pbm_records`` step needs beyond the member's OS.
+
+    :param action: What to do.
+    :param login: The user to log in as. PBM's own connection string may be what is
+        broken when PBM is uninstalled.
+    """
+
+    action: PbmRecordsAction
+    login: WriteBlockLogin
 
 
 class RoleGrant(BaseModel):
@@ -1370,6 +1401,21 @@ class PbmStorageKeyStepWrite(HostStepBase):
         return self
 
 
+class CleanPbmRecordsStepWrite(HostStepBase):
+    """Request one ``clean_pbm_records`` step.
+
+    :param step_kind: ``clean_pbm_records``.
+    :param params: The member's OS, what to do and the user to log in as. Any member that
+        holds data will do, as the step works on the primary.
+    :param secret: That user's password, as for ``users_upsert``. Never echoed, logged or
+        stored.
+    """
+
+    step_kind: Literal[BackupStepKind.CLEAN_PBM_RECORDS]
+    params: CleanPbmRecordsParams
+    secret: _UserPassword
+
+
 #: One PBM host step request, told apart by ``step_kind``.
 HostStepWrite = Annotated[
     PbmInstallStepWrite
@@ -1390,7 +1436,8 @@ HostStepWrite = Annotated[
     | WriteBlockStepWrite
     | UsersUpsertStepWrite
     | UserLoginStepWrite
-    | PbmStorageKeyStepWrite,
+    | PbmStorageKeyStepWrite
+    | CleanPbmRecordsStepWrite,
     Field(discriminator="step_kind"),
 ]
 
@@ -2547,6 +2594,38 @@ class PbmStorageKeyResult(BaseModel):
     no_key_files: bool = False
 
 
+class PbmCollectionCount(BaseModel):
+    """Count the documents of one of PBM's collections that hold a key.
+
+    :param name: The collection, in ``admin``.
+    :param found: How many held one when the step began.
+    :param changed: How many of them the step changed.
+    :param left: How many still hold one, on the primary or as most members have it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Literal["pbmConfig", "pbmBackups", "pbmCmd"]
+    found: NonNegativeInt
+    changed: NonNegativeInt
+    left: NonNegativeInt
+
+
+class CleanPbmRecordsResult(BaseModel):
+    """Report the keys in PBM's own records, as counts alone.
+
+    A step that failed as ``secrets_left`` reports it too.
+
+    :param kind: ``clean_pbm_records``.
+    :param collections: The counts of each of the three collections.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.CLEAN_PBM_RECORDS]
+    collections: Annotated[list[PbmCollectionCount], Field(min_length=3, max_length=3)]
+
+
 #: What a backup or restore step that finished reports, told apart by ``kind``.
 BackupStepResult = Annotated[
     PbmStatusResult
@@ -2562,7 +2641,8 @@ BackupStepResult = Annotated[
     | WriteBlockResult
     | UsersUpsertResult
     | UserLoginResult
-    | PbmStorageKeyResult,
+    | PbmStorageKeyResult
+    | CleanPbmRecordsResult,
     Field(discriminator="kind"),
 ]
 
@@ -2665,6 +2745,8 @@ class HostStepReason(StrEnum):
     :cvar SUPERSEDED: A step that was requested later already ran on the member's storage
         key, or removed PBM, so this one changed nothing. It also looks so for a while
         after PMM's clock was set back.
+    :cvar SECRETS_LEFT: A document of PBM's collections still holds a storage or
+        encryption key, or most members may still have it. A later try goes on with those.
     :cvar NO_OUTCOME: The script stopped before it reported an outcome.
     :cvar INVALID_RESULT: The script's result did not validate.
     """
@@ -2731,6 +2813,7 @@ class HostStepReason(StrEnum):
     PUT_BACK_FAILED = "put_back_failed"
     STEP_RUNNING = "step_running"
     SUPERSEDED = "superseded"
+    SECRETS_LEFT = "secrets_left"
     NO_OUTCOME = "no_outcome"
     INVALID_RESULT = "invalid_result"
 
@@ -2749,7 +2832,8 @@ class HostStepObservation(BaseModel):
         for a finished backup, inventory or restore step, what it read or did, named by
         ``kind``, and for a start that failed as ``start_unconfirmed`` the backup or
         restore ``pbm`` named, if any; for a ``pbm_storage_key`` step that failed after it
-        began to change something, which key the member holds; for a clean-up that ended
+        began to change something, which key the member holds; for a ``clean_pbm_records``
+        step that failed as ``secrets_left``, its counts; for a check's clean-up that ended
         with ``storage_owner_mismatch``, the members it names; otherwise ``None``.
     :param command_started_at: For a ``pbm_backup_start`` or ``pbm_restore_start`` step
         that ended, the member's clock just before it ran ``pbm``, as a Unix timestamp.

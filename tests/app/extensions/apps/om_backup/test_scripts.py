@@ -57,6 +57,7 @@ from app.extensions.apps.om_backup.dispatch import STEP_TIMEOUTS_S
 from app.extensions.apps.om_backup.models import (
     BackupManifestResult,
     BackupStepKind,
+    CleanPbmRecordsResult,
     ClusterInventoryResult,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
@@ -71,6 +72,7 @@ from app.extensions.apps.om_backup.models import (
     PbmDescribeBackupResult,
     PbmFsCheckResult,
     PbmInstallResult,
+    PbmRecordsAction,
     PbmRestoreStartResult,
     PbmRunningOperation,
     PbmStatusResult,
@@ -93,6 +95,7 @@ from app.extensions.apps.om_backup.scripts import (
     _AGENT_BINARY,
     _AGENT_ENVIRONMENT_FILES,
     _ARCHIVE_READ_WAIT_S,
+    _CLEAN_RECORDS_QUERY,
     _CLOCK_SKEW_MAX_S,
     _FS_CHECK_HEAD,
     _FS_CHECK_PATH,
@@ -121,6 +124,7 @@ from app.extensions.apps.om_backup.scripts import (
     _LOCKS_READ_MAX_S,
     _LOGIN_PAUSE_MS,
     _LOGIN_QUERY,
+    _MAJORITY_WAIT_MS,
     _MANIFEST_QUERY,
     _NAMES_MAX,
     _OUTPUT_MAX,
@@ -140,6 +144,7 @@ from app.extensions.apps.om_backup.scripts import (
     build_agent_restart_script,
     build_agents_script,
     build_backup_start_script,
+    build_clean_records_script,
     build_cluster_inventory_script,
     build_config_apply_script,
     build_delete_backup_script,
@@ -934,6 +939,13 @@ _OWN_LOGIN_BODY = build_write_block_script(
 )
 
 
+#: The body of the step that cleans PBM's records, for each action.
+CLEAN_RECORDS_BODIES: Mapping[PbmRecordsAction, str] = {
+    action: build_clean_records_script(nonce=_NONCE, action=action)
+    for action in PbmRecordsAction
+}
+
+
 #: Two keys, the storage, and the time the first step of a test was recorded at.
 _REF = UUID("11111111-2222-4333-8444-555555555555")
 _OTHER_REF = UUID("66666666-2222-4333-8444-555555555555")
@@ -1002,6 +1014,7 @@ def every_body() -> list[str]:
         _AGENT_READ_BODY,
         _OWN_LOGIN_BODY,
         *STORAGE_KEY_BODIES.values(),
+        *CLEAN_RECORDS_BODIES.values(),
     ]
 
 
@@ -1078,6 +1091,10 @@ class TestEveryStep:
                 (BackupStepKind.PBM_STORAGE_KEY, body)
                 for body in STORAGE_KEY_BODIES.values()
             ),
+            *(
+                (BackupStepKind.CLEAN_PBM_RECORDS, body)
+                for body in CLEAN_RECORDS_BODIES.values()
+            ),
         ],
         ids=[
             "install",
@@ -1089,6 +1106,7 @@ class TestEveryStep:
             *BACKUP_BODIES,
             *RESTORE_BODIES,
             *(f"storage-key-{action}" for action in STORAGE_KEY_BODIES),
+            *(f"records-{action}" for action in CLEAN_RECORDS_BODIES),
         ],
     )
     def test_temporary_files_live_on_the_run_tmpfs_and_go(
@@ -5394,6 +5412,7 @@ const fs = require("fs");
 const world = JSON.parse(fs.readFileSync(process.env.FAKE_WORLD, "utf8"),
   (_, value) => (value?.$t === undefined ? value
     : {t: value.$t, getHighBitsUnsigned: () => value.$t}));
+const committed = JSON.parse(fs.readFileSync(process.env.FAKE_WORLD, "utf8")).pbm;
 const done = (what) => fs.appendFileSync(process.env.FAKE_WORLD + ".done",
   JSON.stringify(what) + "\\n");
 const failed = (code) => Object.assign(new Error("a-literal"), {code: code});
@@ -5474,7 +5493,29 @@ const stored = (name) => {
       .map((entry) => (fields ? project(entry, kept) : entry));
   };
   return {
-    find: (query, fields) => cursor(find(query, fields)),
+    find: (query, fields) => ({...cursor(find(query, fields)),
+      readConcern: (level) => {
+        if (!["local", "majority"].includes(level)) process.exit(9);
+        const late = level === "majority" && world.late_reads-- > 0;
+        return cursor((late ? committed : world.pbm)?.[name] ?? []);
+      }}),
+    updateOne: ({_id}, change, {writeConcern}) => {
+      if (writeConcern.w !== 1) process.exit(9);
+      if (world.update_error) throw failed(world.update_error);
+      if (world.size_fixed === name && change.$unset) throw failed(10003);
+      const entry = world.pbm[name].find((one) => one._id === _id);
+      for (const [operator, fields] of Object.entries(change)) {
+        for (const [path, value] of Object.entries(fields)) {
+          const keys = path.split(".");
+          const last = keys.pop();
+          const parent = keys.reduce((part, key) => part[key], entry);
+          if (operator === "$unset") delete parent[last];
+          else parent[last] = operator === "$mul" ? parent[last] * value : value;
+        }
+      }
+      done(entry);
+      return {modifiedCount: 1};
+    },
     findOne: (query, fields) => find(query, fields)[0] ?? null,
     countDocuments: (query) => find(query).length,
     deleteMany: (query, {writeConcern}) => {
@@ -9351,6 +9392,7 @@ _RESTORE_QUERIES = {
     "restart": (_RESTART_READY_QUERY, {}),
     "withdraw": (_WITHDRAW_QUERY, {"OM_QUERY_NAME": RESTORE_NAME}),
     "write-block": (_WRITE_BLOCK_QUERY, {"OM_QUERY_ACTION": "read"}),
+    "clean-records": (_CLEAN_RECORDS_QUERY, {"OM_QUERY_ACTION": "clean"}),
     "user": (
         _USER_QUERY,
         {
@@ -9396,7 +9438,9 @@ class TestRestoreQueries:
 
         assert line == "login_failed\n"
 
-    @pytest.mark.parametrize("name", ["state", "restart", "withdraw", "write-block"])
+    @pytest.mark.parametrize(
+        "name", ["state", "restart", "withdraw", "write-block", "clean-records"]
+    )
     def test_a_replica_set_without_a_primary_has_its_own_word(
         self, tmp_path: Path, name: str
     ) -> None:
@@ -9996,3 +10040,341 @@ class TestRestoreQueries:
         line = run_query(tmp_path, query, _pbm_world() | change, **variables)
 
         assert line == "users_not_restored\n"
+
+
+#: Every field of a storage that PBM 2.18.0 masks as a secret, by the storage's name in a
+#: configuration: the ``MaskedString`` fields of its types, by their names in BSON.
+_PBM_MASKED_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "s3": (
+        "credentials.access-key-id",
+        "credentials.secret-access-key",
+        "credentials.session-token",
+        "credentials.vault.secret",
+        "credentials.vault.token",
+        "serverSideEncryption.sseCustomerKey",
+    ),
+    "minio": (
+        "credentials.access-key-id",
+        "credentials.secret-access-key",
+        "credentials.session-token",
+    ),
+    "gcs": ("credentials.clientEmail", "credentials.privateKey"),
+    "azure": ("credentials.key",),
+    "oss": (
+        "credentials.accessKeyId",
+        "credentials.accessKeySecret",
+        "credentials.securityToken",
+        "credentials.roleArn",
+        "credentials.sessionName",
+        "serverSideEncryption.encryptionKeyId",
+    ),
+    "oci": (
+        "credentials.userPrincipal.tenancy",
+        "credentials.userPrincipal.user",
+        "credentials.userPrincipal.fingerprint",
+        "credentials.userPrincipal.privateKey",
+        "credentials.userPrincipal.privateKeyPassphrase",
+        "serverSideEncryption.sseCustomerKey",
+    ),
+}
+
+
+def _keyed_storage(name: str, fields: Sequence[str]) -> dict[str, Any]:
+    """Return a storage as PBM stores it, with a canary in each of some fields.
+
+    :param name: The storage's name.
+    :param fields: The fields, with a dot before each nested name.
+    :return: The storage's document.
+    """
+    options: dict[str, Any] = {"bucket": "kept-bucket"}
+    for field_path in fields:
+        *parents, last = field_path.split(".")
+        part = options
+        for parent in parents:
+            part = part.setdefault(parent, {})
+        part[last] = f"canary-ż-{field_path}"
+    return {"type": name, name: options}
+
+
+def _keyed_world(storage: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a made-up replica set whose PBM records all carry a storage.
+
+    :param storage: The storage's document.
+    :return: The replica set, with one record more that carries none.
+    """
+    return _pbm_world(
+        pbmConfig=[
+            {"_id": "main", "storage": storage, "pitr": {"enabled": False}},
+            {"_id": "profile", "name": "second", "profile": True, "storage": storage},
+        ],
+        pbmBackups=[
+            {"_id": "b1", "name": BACKUP_NAME, "store": storage},
+            {"_id": "b2", "name": "old", "store": {"type": "filesystem"}},
+        ],
+        pbmCmd=[
+            {"_id": "c1", "cmd": "addConfigProfile", "profile": {"storage": storage}}
+        ],
+    )
+
+
+def _records_count(found: int, changed: int, left: int) -> dict[str, int]:
+    """Return the counts of one collection.
+
+    :param found: The documents that held a key.
+    :param changed: The changed ones.
+    :param left: Those that still hold one.
+    :return: The counts, without the collection's name.
+    """
+    return {"found": found, "changed": changed, "left": left}
+
+
+class TestCleanRecordsQuery:
+    """Run the query that cleans PBM's records against made-up replica sets."""
+
+    @staticmethod
+    def _counts(
+        tmp_path: Path,
+        world: Mapping[str, Any],
+        *,
+        action: PbmRecordsAction = PbmRecordsAction.CLEAN,
+        query: str = _CLEAN_RECORDS_QUERY,
+    ) -> dict[str, dict[str, int]]:
+        """Run the query and return its counts.
+
+        :param tmp_path: The test's temporary directory.
+        :param world: The replica set.
+        :param action: What to do.
+        :param query: The query.
+        :return: The counts by collection, which the step's reader accepts.
+        """
+        line = run_query(tmp_path, query, world, OM_QUERY_ACTION=action.value)
+        assert "canary" not in line
+        result = CleanPbmRecordsResult.model_validate(
+            {"kind": BackupStepKind.CLEAN_PBM_RECORDS, **json.loads(line)}
+        )
+        return {
+            count.name: count.model_dump(exclude={"name"})
+            for count in result.collections
+        }
+
+    @pytest.mark.parametrize("storage", list(_PBM_MASKED_FIELDS))
+    def test_no_field_that_pbm_masks_stays(self, tmp_path: Path, storage: str) -> None:
+        """Remove every one, wherever a record carries the storage, and keep the rest."""
+        fields = _PBM_MASKED_FIELDS[storage]
+        world = _keyed_world(_keyed_storage(storage, fields))
+
+        counts = self._counts(tmp_path, world)
+
+        assert counts == {
+            "pbmConfig": _records_count(2, 2, 0),
+            "pbmBackups": _records_count(1, 1, 0),
+            "pbmCmd": _records_count(1, 1, 0),
+        }
+        changed = TestRestoreQueries._done(tmp_path)
+        assert [entry["_id"] for entry in changed] == ["main", "profile", "b1", "c1"]
+        assert "canary" not in json.dumps(changed)
+        assert all("kept-bucket" in json.dumps(entry) for entry in changed)
+
+    @pytest.mark.parametrize(
+        "name", ["sseCustomerKey", "SSECUSTOMERKEY", "Credentials"]
+    )
+    def test_a_key_is_found_in_any_case_and_depth(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        """Find a field by its name alone, in a list too."""
+        world = _pbm_world(
+            pbmConfig=[{"_id": "main", "a": {"b": [{"c": 1}, {name: "canary"}]}}]
+        )
+
+        counts = self._counts(tmp_path, world)
+
+        assert counts["pbmConfig"] == _records_count(1, 1, 0)
+        assert "canary" not in json.dumps(TestRestoreQueries._done(tmp_path))
+
+    @pytest.mark.parametrize(
+        "held",
+        [
+            {},
+            None,
+            "",
+            {"access-key-id": "", "vault": {"token": None}},
+            {"key": "xxx", "number": 0},
+            {"insecure": True, "verify": False},
+        ],
+        ids=["empty-block", "null", "empty", "empty-fields", "overwritten", "switch"],
+    )
+    def test_a_field_without_a_key_is_none(self, tmp_path: Path, held: object) -> None:
+        """Count and change nothing where PBM stored an empty field."""
+        world = _pbm_world(pbmConfig=[{"_id": "main", "credentials": held}])
+
+        counts = self._counts(tmp_path, world)
+
+        assert counts["pbmConfig"] == _records_count(0, 0, 0)
+        assert TestRestoreQueries._done(tmp_path) == []
+
+    def test_a_reading_changes_nothing(self, tmp_path: Path) -> None:
+        """Count what a clean-up would find."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+
+        counts = self._counts(tmp_path, world, action=PbmRecordsAction.READ)
+
+        assert counts == {
+            "pbmConfig": _records_count(2, 0, 2),
+            "pbmBackups": _records_count(1, 0, 1),
+            "pbmCmd": _records_count(1, 0, 1),
+        }
+        assert TestRestoreQueries._done(tmp_path) == []
+
+    @pytest.mark.parametrize("action", list(PbmRecordsAction))
+    @pytest.mark.parametrize("collection", ["pbmLock", "pbmLockOp"])
+    def test_a_live_operation_stops_both(
+        self, tmp_path: Path, collection: str, action: PbmRecordsAction
+    ) -> None:
+        """Touch nothing beside an agent that still works."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+        world["pbm"][collection] = [_lock(970, type="resync")]
+
+        line = run_query(
+            tmp_path, _CLEAN_RECORDS_QUERY, world, OM_QUERY_ACTION=action.value
+        )
+
+        assert line == "pbm_busy\n"
+        assert TestRestoreQueries._done(tmp_path) == []
+
+    def test_an_old_lock_stops_nothing(self, tmp_path: Path) -> None:
+        """Clean up after an agent that was killed at its work."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+        world["pbm"]["pbmLock"] = [_lock(969)]
+
+        assert self._counts(tmp_path, world)["pbmConfig"] == _records_count(2, 2, 0)
+
+    def test_a_capped_collection_of_a_fixed_size_is_overwritten(
+        self, tmp_path: Path
+    ) -> None:
+        """Keep each text's length in bytes where the server refuses another size."""
+        storage = _keyed_storage("oci", _PBM_MASKED_FIELDS["oci"])
+        world = _keyed_world(storage) | {"size_fixed": "pbmCmd"}
+
+        counts = self._counts(tmp_path, world)
+
+        assert counts["pbmCmd"] == _records_count(1, 1, 0)
+        command = TestRestoreQueries._done(tmp_path)[-1]
+        options = command["profile"]["storage"]["oci"]
+        key = f"canary-ż-{_PBM_MASKED_FIELDS['oci'][0]}"
+        assert options["credentials"]["userPrincipal"]["tenancy"] == "x" * len(
+            key.encode()
+        )
+        assert "canary" not in json.dumps(command)
+
+    @pytest.mark.parametrize(
+        ("held", "after"),
+        [
+            ({"key": "canary", "number": 7}, {"key": "x" * 6, "number": 0}),
+            ({"number": 7, "insecure": True}, {"number": 0, "insecure": True}),
+        ],
+        ids=["text-and-number", "number"],
+    )
+    def test_a_number_is_overwritten_too(
+        self, tmp_path: Path, held: dict[str, object], after: dict[str, object]
+    ) -> None:
+        """Leave no number of a key, and a switch, which is none, as it is."""
+        world = _pbm_world(pbmCmd=[{"_id": "c1", "credentials": held}])
+
+        counts = self._counts(tmp_path, world | {"size_fixed": "pbmCmd"})
+
+        assert counts["pbmCmd"] == _records_count(1, 1, 0)
+        assert TestRestoreQueries._done(tmp_path)[-1]["credentials"] == after
+
+    def test_a_key_that_is_neither_text_nor_number_cannot_be_overwritten(
+        self, tmp_path: Path
+    ) -> None:
+        """Say that it is left, rather than count a part of the change as all of it."""
+        held = {"key": "canary", "raw": {"_bsontype": "Binary"}}
+        world = _pbm_world(pbmCmd=[{"_id": "c1", "credentials": held}])
+
+        counts = self._counts(tmp_path, world | {"size_fixed": "pbmCmd"})
+
+        assert counts["pbmCmd"] == _records_count(1, 1, 1)
+
+    def test_a_refused_write_leaves_the_key(self, tmp_path: Path) -> None:
+        """Count what a user without the right to write could not change."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+
+        counts = self._counts(tmp_path, world | {"update_error": 13})
+
+        assert counts["pbmConfig"] == _records_count(2, 0, 2)
+
+    @pytest.mark.parametrize(
+        ("late_reads", "wait_ms", "left"), [(9, 30_000, 0), (99, 0, 2)]
+    )
+    def test_a_change_counts_once_most_members_have_it(
+        self, tmp_path: Path, late_reads: int, wait_ms: int, left: int
+    ) -> None:
+        """Read again until they do, and count the rest as left when they do not."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+        query = _CLEAN_RECORDS_QUERY.replace(
+            f"Date.now() + {_MAJORITY_WAIT_MS};", f"Date.now() + {wait_ms};"
+        )
+
+        counts = self._counts(tmp_path, world | {"late_reads": late_reads}, query=query)
+
+        assert f"Date.now() + {wait_ms};" in query
+        assert counts["pbmConfig"] == _records_count(2, 2, left)
+
+
+class TestCleanRecordsRun:
+    """Run the step that cleans PBM's records for real against stubbed host commands."""
+
+    @pytest.mark.parametrize(
+        ("action", "left", "reason"),
+        [
+            (PbmRecordsAction.CLEAN, 0, None),
+            (PbmRecordsAction.CLEAN, 12, HostStepReason.SECRETS_LEFT),
+            (PbmRecordsAction.READ, 12, None),
+        ],
+        ids=["clean", "left", "read"],
+    )
+    def test_only_a_clean_up_fails_for_a_key_that_is_left(
+        self,
+        tmp_path: Path,
+        action: PbmRecordsAction,
+        left: int,
+        reason: HostStepReason | None,
+    ) -> None:
+        """Report the counts either way, on a member that lost the agent's string."""
+        counts = [
+            {"name": name, **_records_count(12, 0, number)}
+            for name, number in (("pbmConfig", 0), ("pbmBackups", left), ("pbmCmd", 0))
+        ]
+
+        run = run_step(
+            tmp_path,
+            CLEAN_RECORDS_BODIES[action],
+            secret=connection_uri(SecretStr(_PASSWORD), _PORT, "pmm automation"),
+            STUB_MONGOSH_WRITES=json.dumps(
+                {"collections": counts}, separators=(",", ":")
+            ),
+        )
+
+        outcome = backup_outcome(run, BackupStepKind.CLEAN_PBM_RECORDS)
+        assert run.returncode == int(reason is not None)
+        assert outcome.reason is reason
+        assert isinstance(outcome.summary, CleanPbmRecordsResult)
+        assert outcome.summary.model_dump()["collections"] == counts
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    def test_a_live_operation_ends_the_step_without_counts(
+        self, tmp_path: Path
+    ) -> None:
+        """Report the word the query wrote."""
+        run = run_step(
+            tmp_path,
+            CLEAN_RECORDS_BODIES[PbmRecordsAction.CLEAN],
+            secret=connection_uri(SecretStr(_PASSWORD), _PORT, "pmm automation"),
+            STUB_MONGOSH_WRITES=HostStepReason.PBM_BUSY.value,
+        )
+
+        outcome = backup_outcome(run, BackupStepKind.CLEAN_PBM_RECORDS)
+        assert run.returncode == 1
+        assert (outcome.reason, outcome.summary) == (HostStepReason.PBM_BUSY, None)

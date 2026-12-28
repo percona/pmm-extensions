@@ -111,6 +111,7 @@ from app.extensions.apps.om_backup.models import (
     PbmAgentAction,
     PbmAgentDocument,
     PbmCheckDocument,
+    PbmRecordsAction,
     PbmStorageKeyParams,
     PreviousStorageKey,
     RoleGrant,
@@ -157,6 +158,7 @@ __all__ = [
     "build_agent_restart_script",
     "build_agents_script",
     "build_backup_start_script",
+    "build_clean_records_script",
     "build_cluster_inventory_script",
     "build_config_apply_script",
     "build_delete_backup_script",
@@ -1151,6 +1153,7 @@ class StepReport(StrEnum):
     :cvar PUT_BACK_FAILED: The former storage key could not be put back.
     :cvar STEP_RUNNING: Another step works on the member's storage key.
     :cvar SUPERSEDED: A step requested later already changed the member's storage key.
+    :cvar SECRETS_LEFT: PBM's collections still hold a key, or most members may.
     """
 
     INSTALLED = "installed"
@@ -1232,6 +1235,7 @@ class StepReport(StrEnum):
     PUT_BACK_FAILED = HostStepReason.PUT_BACK_FAILED.value
     STEP_RUNNING = HostStepReason.STEP_RUNNING.value
     SUPERSEDED = HostStepReason.SUPERSEDED.value
+    SECRETS_LEFT = HostStepReason.SECRETS_LEFT.value
 
 
 #: The variables a restore step's ``mongosh`` reads what it was asked for from: a
@@ -1564,6 +1568,95 @@ _WITHDRAW_QUERY = (
     f'  if (commands.countDocuments(named) > 0) return "{StepReport.WITHDRAW_FAILED}";\n'
     f'  if (records.countDocuments({{name: name}}) > 0) return "{StepReport.RESTORE_STARTED}";\n'
     "  return text({deleted: deleted, id: found.length ? idOf(found[0]._id) : null});\n"
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: PBM's collections that can hold a key, and the fields that are one, in lower case: every
+#: field PBM masks as a secret is one of them or lies in ``credentials``.
+_KEYED_COLLECTIONS = json.dumps(["pbmConfig", "pbmBackups", "pbmCmd"])
+_KEYED_FIELDS = json.dumps(["credentials", "ssecustomerkey", "encryptionkeyid"])
+#: MongoDB's code for a change of a document's size in a capped collection, which older
+#: releases refuse.
+_CAPPED_SIZE_FIXED = 10003
+#: The query the step that cleans PBM's records runs. It assigns each write inside its
+#: ``try``, as ``mongosh`` lets a returned one fail outside it.
+_CLEAN_RECORDS_QUERY = (
+    f"{_PRIMARY_QUERY}"
+    f"{_RESTORES_QUERY}"
+    f"const keyed = new Set({_KEYED_FIELDS});\n"
+    'const isMap = (value) => value !== null && typeof value === "object"\n'
+    "  && !value._bsontype && !(value instanceof Date);\n"
+    "const leavesOf = (value, path) => (isMap(value)\n"
+    "  ? Object.keys(value).flatMap((key) => leavesOf(value[key], path.concat(key)))\n"
+    "  : [[path, value]]);\n"
+    'const isNumber = (value) => typeof value === "number"\n'
+    '  || ["Int32", "Long", "Double", "Decimal128"].includes(value._bsontype);\n'
+    "const isKey = ([, value]) => value !== null && value !== undefined\n"
+    '  && typeof value !== "boolean"\n'
+    '  && !(typeof value === "string" && /^x*$/.test(value))\n'
+    "  && !(isNumber(value) && Number(String(value)) === 0);\n"
+    "const keysIn = (value, path = []) => (isMap(value) ? Object.keys(value) : [])\n"
+    "  .flatMap((key) => (keyed.has(key.toLowerCase())\n"
+    "    ? leavesOf(value[key], path.concat(key)).filter(isKey)\n"
+    "      .map(([leaf, text]) => ({field: path.concat(key), leaf: leaf, text: text}))\n"
+    "    : keysIn(value[key], path.concat(key))));\n"
+    "const holding = (collection, level) => collection.find({}).readConcern(level)\n"
+    "  .toArray().filter((entry) => keysIn(entry).length);\n"
+    "const removeFrom = (collection, entry) => {\n"
+    "  const keys = keysIn(entry);\n"
+    "  const change = (operators) => whole(collection.updateOne({_id: entry._id},\n"
+    "    Object.fromEntries(Object.entries(operators).filter(([, fields]) => fields.length)\n"
+    "      .map(([operator, fields]) => [operator, Object.fromEntries(fields)])),\n"
+    "    {writeConcern: {w: 1}}).modifiedCount);\n"
+    "  let changed = 0;\n"
+    "  let fixed = false;\n"
+    "  try {\n"
+    '    changed = change({$unset: keys.map(({field}) => [field.join("."), ""])});\n'
+    "  } catch (error) {\n"
+    f"    fixed = error.code === {_CAPPED_SIZE_FIXED};\n"
+    "  }\n"
+    "  if (!fixed) return changed;\n"
+    "  try {\n"
+    "    // A product with 0 keeps a number's type, and so its size.\n"
+    '    changed = change({$set: keys.filter(({text}) => typeof text === "string")\n'
+    '        .map(({leaf, text}) => [leaf.join("."), "x".repeat(Buffer.byteLength(text))]),\n'
+    "      $mul: keys.filter(({text}) => isNumber(text))\n"
+    '        .map(({leaf}) => [leaf.join("."), 0])});\n'
+    "  } catch (error) {\n"
+    "    changed = 0;\n"
+    "  }\n"
+    "  return changed;\n"
+    "};\n"
+    "const answer = () => {\n"
+    "  const conn = openPrimary();\n"
+    f'  if (conn === null) return "{_NO_PRIMARY}";\n'
+    '  const admin = conn.getDB("admin");\n'
+    "  const locks = locksOf(admin);\n"
+    "  const now = clusterTimeOf(conn);\n"
+    f"  if (locks.some((lock) => now - lock.heartbeat_at <= {PBM_HEARTBEAT_MAX_S})) {{\n"
+    f'    return "{StepReport.PBM_BUSY}";\n'
+    "  }\n"
+    f"  const counts = {_KEYED_COLLECTIONS}.map((name) => ({{name: name, found: 0,\n"
+    "    changed: 0, left: 0}));\n"
+    "  const readAgain = () => counts.filter((count) => {\n"
+    '    const [here, most] = ["local", "majority"].map((level) =>\n'
+    "      holding(admin.getCollection(count.name), level).map(({_id}) => String(_id)));\n"
+    "    count.left = new Set(here.concat(most)).size;\n"
+    "    return most.some((id) => !here.includes(id));\n"
+    "  }).length > 0;\n"
+    "  readAgain();\n"
+    "  for (const count of counts) count.found = count.left;\n"
+    f'  if (process.env.{_QUERY_ACTION_VAR} === "{PbmRecordsAction.CLEAN}") {{\n'
+    "    for (const count of counts) {\n"
+    "      const collection = admin.getCollection(count.name);\n"
+    '      for (const entry of holding(collection, "local")) {\n'
+    "        count.changed += removeFrom(collection, entry);\n"
+    "      }\n"
+    "    }\n"
+    f"    const end = Date.now() + {_MAJORITY_WAIT_MS};\n"
+    "    while (readAgain() && Date.now() < end) sleep(1000);\n"
+    "  }\n"
+    "  return text({collections: counts});\n"
     "};\n"
     f"{_ANSWER_TAIL}"
 )
@@ -3466,6 +3559,30 @@ def build_write_block_script(
         f"{_require_mongosh()}"
         f"{_ask(_WRITE_BLOCK_QUERY, env=env)}"
         f"{_ANSWER_SECTION}"
+    )
+
+
+def build_clean_records_script(*, nonce: str, action: PbmRecordsAction) -> str:
+    """Render the ``clean_pbm_records`` step's body.
+
+    :param nonce: The dispatch's nonce.
+    :param action: What to do.
+    :return: The body, reading its login's connection string from :data:`CREDENTIAL_VAR`.
+        After a clean-up that left a key it reports :attr:`StepReport.SECRETS_LEFT`,
+        behind the counts.
+    """
+    unfinished = (
+        'if grep -q \'"left":[1-9]\' "$work/restore.json"; then\n'
+        f"  report {StepReport.SECRETS_LEFT}\n"
+        "  exit 1\n"
+        "fi\n"
+    )
+    return (
+        f"{_backup_head(nonce, f'uri=${CREDENTIAL_VAR}\n')}"
+        f"{_require_mongosh()}"
+        f"{_ask(_CLEAN_RECORDS_QUERY, env=f'{_QUERY_ACTION_VAR}={action} ')}"
+        f"{_ANSWER_SECTION}"
+        f"{unfinished if action is PbmRecordsAction.CLEAN else ''}"
     )
 
 

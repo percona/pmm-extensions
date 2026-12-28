@@ -49,6 +49,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     BACKUP_PARAMS,
     CHECK_ID,
     CHECK_TOKEN,
+    clean_records_body,
     CONFIG_DOCUMENT,
     CONFIG_VERSION,
     configure_body,
@@ -59,6 +60,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     LAST_WRITE_TS,
     PASSWORD,
     plain_body,
+    RECORDS_LOGIN,
     restore_body,
     RESTORE_NAME,
     RESTORE_PARAMS,
@@ -85,6 +87,7 @@ _BODIES: Mapping[BackupStepKind, dict[str, Any]] = {
     **{step_kind: backup_body(step_kind) for step_kind in BACKUP_PARAMS},
     **{step_kind: restore_body(step_kind) for step_kind in RESTORE_PARAMS},
     BackupStepKind.PBM_STORAGE_KEY: storage_key_body(),
+    BackupStepKind.CLEAN_PBM_RECORDS: clean_records_body(),
 }
 #: When a step was recorded, in Unix milliseconds.
 _RECORDED_AT = 1798000000000
@@ -628,6 +631,31 @@ class TestPlanStep:
 
         assert script.count(RESTORE_NAME) == 1
         assert f"OM_QUERY_NAME={RESTORE_NAME} OM_QUERY_URI=$uri " in script
+
+    @pytest.mark.parametrize("action", ["read", "clean"])
+    def test_a_clean_up_of_the_records_logs_in_as_the_named_user(
+        self, action: str
+    ) -> None:
+        """Build that user's connection string, and record the rest without the password."""
+        body = _ADAPTER.validate_python(clean_records_body(action))
+        timeout_s = 300
+
+        plan = plan_step(body, "n0", _RECORDED_AT)
+
+        assert plan.secret is not None
+        assert plan.secret.get_secret_value() == (
+            f"mongodb://it%27s%20me:{USER_PASSWORD}@localhost:27018/?authSource=admin"
+        )
+        assert plan.request.params == {
+            "step_kind": "clean_pbm_records",
+            "os": "rocky",
+            "action": action,
+            "login": json.dumps(RECORDS_LOGIN),
+        }
+        assert USER_PASSWORD not in str(plan.request)
+        assert [word.get_secret_value() for word in plan.scrubbed] == [USER_PASSWORD]
+        assert f"OM_QUERY_ACTION={action} " in plan.request.argv[-1]
+        assert plan.timeout_s == timeout_s
 
     def test_a_storage_key_step_records_its_id_and_never_the_key(self) -> None:
         """Hand the two halves over on their own, and record every parameter as text."""

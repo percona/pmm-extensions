@@ -116,6 +116,12 @@ REVISIONS = [
         added=(BackupStepKind.PBM_STORAGE_KEY.name,),
         kept=BackupStepKind.USER_LOGIN.name,
     ),
+    StepKindRevision(
+        revision="c7e19b5a4d38",
+        previous="a4c86f1d2e70",
+        added=(BackupStepKind.CLEAN_PBM_RECORDS.name,),
+        kept=BackupStepKind.PBM_STORAGE_KEY.name,
+    ),
 ]
 
 

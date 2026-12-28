@@ -118,7 +118,8 @@ class StepOutcome(NamedTuple):
     :param summary: For a finished install, agents, inventory or backup step, its
         summary; for a check's clean-up that could not write in other members'
         directories, those members; for a storage key step that failed after it began to
-        change something, which key the member holds; otherwise ``None``.
+        change something, which key the member holds; for a clean-up of PBM's records that
+        left a key, its counts; otherwise ``None``.
     :param reason: Why the step ended without its effect, or ``None``.
     """
 
@@ -408,6 +409,10 @@ _FAILURES: Mapping[StepReport, tuple[StepResultKind, str]] = {
         StepResultKind.FAILED,
         "a later step already worked on the storage key, or PMM's clock was set back",
     ),
+    StepReport.SECRETS_LEFT: (
+        StepResultKind.FAILED,
+        "PBM's collections still hold a storage or encryption key",
+    ),
 }
 #: The details of the reasons read from what ``pbm`` answered a backup step.
 _PBM_FAILURES: Mapping[HostStepReason, str] = {
@@ -693,10 +698,13 @@ _ANSWERED_STEPS = frozenset(
         BackupStepKind.USERS_UPSERT,
         BackupStepKind.USER_LOGIN,
         BackupStepKind.PBM_STORAGE_KEY,
+        BackupStepKind.CLEAN_PBM_RECORDS,
     }
 )
 #: Those of them that also write it when they fail after they began to change something.
-_PARTLY_DONE_STEPS = frozenset({BackupStepKind.PBM_STORAGE_KEY})
+_PARTLY_DONE_STEPS = frozenset(
+    {BackupStepKind.PBM_STORAGE_KEY, BackupStepKind.CLEAN_PBM_RECORDS}
+)
 #: What reads the one line of a step that runs a query and no ``pbm``.
 _QUERY_OUTCOMES: Mapping[
     BackupStepKind, Callable[[str, str, list[str]], StepOutcome | None]

@@ -24,6 +24,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from app.extensions.apps.om_backup.models import (
     BackupManifestStepWrite,
     BackupStepKind,
+    CleanPbmRecordsStepWrite,
     ClusterInventoryStepWrite,
     HostStepObservation,
     HostStepWrite,
@@ -36,6 +37,7 @@ from app.extensions.apps.om_backup.models import (
     PbmFsCheckStepWrite,
     PbmInstallStepWrite,
     PbmOperationKind,
+    PbmRecordsAction,
     PbmRestoreStartStepWrite,
     PbmRestoreWithdrawStepWrite,
     PbmStatusStepWrite,
@@ -58,6 +60,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     BACKUP_PARAMS,
     CHECK_ID,
     CHECK_TOKEN,
+    clean_records_body,
     COMMAND_ID,
     CONFIG_DOCUMENT,
     CONFIG_VERSION,
@@ -69,6 +72,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     KEY_REF,
     PASSWORD,
     plain_body,
+    RECORDS_LOGIN,
     restore_body,
     RESTORE_NAME,
     RESTORE_PARAMS,
@@ -76,6 +80,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     storage_key_body,
     STORAGE_KEY_DOCUMENT,
     STORAGE_PATH,
+    USER_PASSWORD,
     USER_STEPS,
 )
 
@@ -1043,6 +1048,12 @@ class TestBackupStepResult:
             "previous": "restored",
             "no_key_files": False,
         },
+        "clean_pbm_records": {
+            "collections": [
+                {"name": name, "found": 2, "changed": 2, "left": 0}
+                for name in ("pbmConfig", "pbmBackups", "pbmCmd")
+            ]
+        },
     }
 
     @pytest.mark.parametrize("kind", list(RESULTS))
@@ -1161,6 +1172,47 @@ class TestStorageKeyStepWrite:
         """Refuse to store nothing, and a key no part of the step reads."""
         with pytest.raises(ValidationError, match="the storage key comes with put"):
             _ADAPTER.validate_python(body)
+
+
+class TestCleanPbmRecordsStepWrite:
+    """Assert the body of the step that cleans PBM's records admits its own shape."""
+
+    @pytest.mark.parametrize("action", list(PbmRecordsAction))
+    def test_a_body_reads_as_its_step(self, action: PbmRecordsAction) -> None:
+        """Take the login of any user, whose password shows nowhere."""
+        body = _ADAPTER.validate_python(clean_records_body(action.value))
+
+        assert isinstance(body, CleanPbmRecordsStepWrite)
+        assert body.params.action is action
+        assert body.secret.get_secret_value() == USER_PASSWORD
+        assert USER_PASSWORD not in repr(body)
+
+    def test_only_an_uninstall_runs_it(self) -> None:
+        """Take a cluster's keys from PBM's records only when PBM goes."""
+        kinds = {
+            kind
+            for kind, steps in STEPS_BY_KIND.items()
+            if BackupStepKind.CLEAN_PBM_RECORDS in steps
+        }
+
+        assert kinds == {PbmOperationKind.UNINSTALL}
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"secret": None}, "secret"),
+            ({"params": {"os": "rocky", "action": "clean"}}, "login"),
+            ({"params": {"os": "rocky", "login": RECORDS_LOGIN}}, "action"),
+            ({"action": "drop"}, "action"),
+        ],
+        ids=["no-password", "no-login", "no-action", "another-action"],
+    )
+    def test_an_incomplete_body_is_refused(
+        self, change: dict[str, Any], message: str
+    ) -> None:
+        """Refuse a body without its login, its password or one of the two actions."""
+        with pytest.raises(ValidationError, match=message):
+            _ADAPTER.validate_python(clean_records_body(**change))
 
 
 class TestStorageKey:

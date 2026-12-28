@@ -119,6 +119,8 @@ RESTORE_PARAMS: Mapping[BackupStepKind, Mapping[str, Any]] = {
 }
 #: The steps whose secret is the password of a user in MongoDB.
 USER_STEPS = (BackupStepKind.USERS_UPSERT, BackupStepKind.USER_LOGIN)
+#: The user a clean-up of PBM's records logs in as.
+RECORDS_LOGIN: Mapping[str, Any] = {"username": "it's me", "mongod_port": 27018}
 #: The id of the key every body that stores one carries, and its other parameters.
 KEY_REF = "11111111-2222-4333-8444-555555555555"
 STORAGE_KEY_PARAMS: Mapping[str, Any] = {
@@ -277,6 +279,18 @@ def restore_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]:
     if step_kind in USER_STEPS:
         body["secret"] = USER_PASSWORD
     return body | {"kind": PbmOperationKind.RESTORE_RUN.value, **overrides}
+
+
+def clean_records_body(action: str = "clean", **overrides: Any) -> dict[str, Any]:
+    """Build a valid body of the step that cleans PBM's own records.
+
+    :param action: What the step does.
+    :param overrides: Fields to replace.
+    :return: The JSON-shaped body.
+    """
+    params = {"os": "rocky", "action": action, "login": RECORDS_LOGIN}
+    body = plain_body(BackupStepKind.CLEAN_PBM_RECORDS, params=params)
+    return body | {"secret": USER_PASSWORD, **overrides}
 
 
 def storage_key_body(*, secret: str | None = None, **params: Any) -> dict[str, Any]:

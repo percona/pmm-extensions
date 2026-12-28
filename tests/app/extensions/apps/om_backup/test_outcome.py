@@ -24,6 +24,7 @@ import pytest
 from app.extensions.apps.om_backup.models import (
     BackupManifestResult,
     BackupStepKind,
+    CleanPbmRecordsResult,
     ClusterInventoryResult,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
@@ -455,6 +456,31 @@ class TestReadOutcome:
         assert outcome is not None
         assert isinstance(outcome.summary, PbmStorageKeyResult)
         assert outcome.summary.model_dump(mode="json", exclude={"kind"}) == result
+        assert outcome.reason == (failure and HostStepReason(failure.value))
+
+    @pytest.mark.parametrize("failure", [None, StepReport.SECRETS_LEFT])
+    def test_a_clean_up_of_the_records_always_says_what_it_counted(
+        self, failure: StepReport | None
+    ) -> None:
+        """Keep the counts of a clean-up that left a key beside its reason."""
+        counts = [
+            {"name": name, "found": 2, "changed": 1, "left": 1}
+            for name in ("pbmConfig", "pbmBackups", "pbmCmd")
+        ]
+        lines = [
+            report(StepReport.RESULT_BEGIN),
+            json.dumps({"collections": counts}),
+            report(StepReport.RESULT_END),
+            *([] if failure is None else [report(failure)]),
+        ]
+
+        outcome = read_outcome(
+            BackupStepKind.CLEAN_PBM_RECORDS, _NONCE, "\n".join(lines)
+        )
+
+        assert outcome is not None
+        assert isinstance(outcome.summary, CleanPbmRecordsResult)
+        assert outcome.summary.model_dump()["collections"] == counts
         assert outcome.reason == (failure and HostStepReason(failure.value))
 
     def test_a_storage_key_result_that_cannot_be_read_hides_no_failure(self) -> None:
