@@ -94,7 +94,8 @@ CONFIG_PATH = "/etc/mongod.conf"
 OWNERSHIP_MARKER_PATH = "/etc/mongod.om-bootstrap"
 
 #: Where ``configure_repository`` records the host's state before the run changes
-#: it (see :func:`_record_and_claim`); ``remove_data`` deletes it before the marker.
+#: it (see :func:`_record_and_claim`), and where mongosh keeps its home during the
+#: run (see :func:`_mongosh_command`); ``remove_data`` deletes it before the marker.
 RUN_RECORD_PATH = "/var/lib/om-bootstrap"
 
 
@@ -111,6 +112,8 @@ class _RecordEntry(StrEnum):
     PARENTS = "parents"
     #: Written by ``install_package`` once it found the data path empty, before it installs.
     INSTALL_STARTED = "install-started"
+    #: The home :func:`_mongosh_command` gives every mongosh call.
+    MONGOSH_HOME = "mongosh-home"
 
 
 #: Prints the current directory's resolved path, then its device and inode, so another
@@ -688,8 +691,51 @@ def _mongod_config(spec: BootstrapSpec, host: str, *, with_auth: bool) -> str:
     )
 
 
+#: What mongosh's ``config`` file holds when each mongosh call here starts: telemetry
+#: off, as mongosh's own ``disableTelemetry()`` saves it.
+_MONGOSH_CONFIG = '{"enableTelemetry":false}'
+
+
+def _mongosh_command(args: str, *, timeout_s: int | None = None) -> str:
+    """Build a shell command running ``mongosh`` with ``args`` the way every call here runs it.
+
+    ``HOME`` is the ``mongosh-home`` entry of :data:`RUN_RECORD_PATH`, which
+    ``remove_data`` deletes with the record: mongosh writes its log, ``config`` and
+    other files under ``~/.mongodb/mongosh`` on every call, whatever its config file
+    says, and in root's own home they would outlive a rollback.
+
+    Before mongosh starts, the command writes :data:`_MONGOSH_CONFIG` to that home's
+    ``config``, under ``umask 077``: mongosh reads the file before it can send any
+    usage data, and no environment variable or option turns its telemetry off in every
+    release Percona's repositories ship. When the file cannot be written, mongosh does
+    not run and the command fails.
+
+    ``MONGOSH_DISABLE_ATLAS_LOCAL_DEV_CLUSTER_CHECK=1``: mongosh probes
+    ``admin.atlascli`` (Atlas CLI local-deployment detection) as its first command on
+    every connection, before anything it was asked to run. Against a member with
+    authorization enabled and no credentials, that probe is rejected as unauthorized,
+    so every mongosh call sets it and no caller has to reason about whether its member
+    has authorization on yet.
+
+    :param args: mongosh's arguments, already shell-quoted.
+    :param timeout_s: Kill mongosh after this many seconds, through coreutils
+        ``timeout``, which then exits 124 with nothing printed. ``None`` leaves
+        mongosh to the step's own timeout.
+    :return: The command, braced so it can be negated or chained as one.
+    """
+    home = posixpath.join(RUN_RECORD_PATH, _RecordEntry.MONGOSH_HOME)
+    state = shlex.quote(posixpath.join(home, ".mongodb", "mongosh"))
+    bound = "" if timeout_s is None else f"timeout {timeout_s} "
+    return (
+        f"{{ (umask 077 && mkdir -p {state}"
+        f" && printf '%s\\n' {shlex.quote(_MONGOSH_CONFIG)} > {state}/config)"
+        f" && HOME={shlex.quote(home)} MONGOSH_DISABLE_ATLAS_LOCAL_DEV_CLUSTER_CHECK=1"
+        f" {bound}mongosh {args}; }}"
+    )
+
+
 def _mongosh_eval_command(js: str, port: int, *, timeout_s: int | None = None) -> str:
-    """Build one ``mongosh --quiet --eval`` shell fragment.
+    """Build one ``mongosh --quiet --eval`` shell fragment, through :func:`_mongosh_command`.
 
     For JS that carries no secret only: ``--eval``'s argument is visible in
     ``ps`` for as long as mongosh runs. JS that embeds a secret goes through
@@ -698,24 +744,13 @@ def _mongosh_eval_command(js: str, port: int, *, timeout_s: int | None = None) -
     bugs that show up trying to nest a JS string literal inside a shell
     double-quoted one.
 
-    ``MONGOSH_DISABLE_ATLAS_LOCAL_DEV_CLUSTER_CHECK=1``: mongosh probes
-    ``admin.atlascli`` (Atlas CLI local-deployment detection) as its first
-    command on every connection, before anything in ``js`` runs. Against a
-    member with authorization enabled and no credentials, that probe is
-    rejected as unauthorized — set on every mongosh call so no caller has to
-    reason about whether its member has authorization on yet.
-
     :param js: The JavaScript to evaluate.
     :param port: The port mongod listens on.
-    :param timeout_s: Kill mongosh after this many seconds, through coreutils
-        ``timeout``, which then exits 124 with nothing printed. ``None`` leaves
-        mongosh to the step's own timeout.
+    :param timeout_s: Passed to :func:`_mongosh_command`.
     :return: The shell fragment, not yet wrapped in a :class:`StepAction`.
     """
-    bound = "" if timeout_s is None else f"timeout {timeout_s} "
-    return (
-        "MONGOSH_DISABLE_ATLAS_LOCAL_DEV_CLUSTER_CHECK=1 "
-        f"{bound}mongosh --quiet --port {port} --eval {shlex.quote(js)}"
+    return _mongosh_command(
+        f"--quiet --port {port} --eval {shlex.quote(js)}", timeout_s=timeout_s
     )
 
 
@@ -804,7 +839,7 @@ def _replica_set_uri(hosts: list[str], spec: BootstrapSpec) -> str:
 
 
 def _mongosh_file(js: str, port: int, uri: str | None = None) -> StepAction:
-    """Build a ``StepAction`` running ``js`` from a private temp file.
+    """Build a ``StepAction`` running ``js`` from a private temp file, through :func:`_mongosh_command`.
 
     For JS that embeds a secret: ``--eval`` would put it in mongosh's argv,
     visible in ``ps``. The JS is written through a quoted heredoc to a
@@ -823,6 +858,7 @@ def _mongosh_file(js: str, port: int, uri: str | None = None) -> StepAction:
     :return: The step action.
     """
     target = shlex.quote(uri) if uri else f"--port {port}"
+    run = _mongosh_command(f'--quiet {target} --file "$js"')
     body = (
         "umask 077\n"
         "js=$(mktemp)\n"
@@ -830,8 +866,7 @@ def _mongosh_file(js: str, port: int, uri: str | None = None) -> StepAction:
         "cat > \"$js\" <<'OM_BOOTSTRAP_JS'\n"
         f"{js}\n"
         "OM_BOOTSTRAP_JS\n"
-        "MONGOSH_DISABLE_ATLAS_LOCAL_DEV_CLUSTER_CHECK=1 "
-        f'mongosh --quiet {target} --file "$js"\n'
+        f"{run}\n"
     )
     return _shell_step(body, timeout_s=60)
 
@@ -1867,7 +1902,8 @@ class PackagesInstallStrategy:
 
         The reverse of :meth:`plan_steps`, undoing what a host's forward steps
         did rather than mirroring their names one-for-one: there is nothing to
-        undo for ``pre_check``/``verify`` (read-only). ``purge_package``,
+        undo for ``pre_check`` (read-only), and ``verify`` writes only mongosh's
+        home, which goes with the record. ``purge_package``,
         ``restore_repository`` and ``remove_data`` read :data:`RUN_RECORD_PATH` for
         what the run added or changed, so ``percona-release``, the Percona
         repositories and the directories the host already had stay.
@@ -2201,7 +2237,7 @@ class PackagesInstallStrategy:
         return _owned_step(body, run_id, timeout_s=120)
 
     def _rollback_remove_data(self, spec: BootstrapSpec, run_id: str) -> StepAction:
-        """Remove what the run wrote under its directories, then its record and marker.
+        """Remove what the run wrote under its directories, then its record, mongosh's home with it, and marker.
 
         The highest directory on the data path, the log path or the OS's
         :data:`SERVICE_OUTPUT_DIRS` entry that the run created goes whole, and the log
