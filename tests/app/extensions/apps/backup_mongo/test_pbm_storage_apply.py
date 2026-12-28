@@ -25,8 +25,10 @@ matches the one canonical source in ``pbm_creds_common.py``.
 
 import importlib.util
 import pathlib
+import re
 import subprocess
 import sys
+import time
 from typing import Any
 
 import pytest
@@ -497,6 +499,12 @@ class TestLivePitrCarriedThrough:
         pbm_creds_common._apply_pbm_config(config)
         return captured, reads
 
+    @staticmethod
+    def _time_reads(monkeypatch: pytest.MonkeyPatch, seconds: list[int]) -> None:
+        """Make each successive live ``pitr`` read appear to take ``seconds``."""
+        ticks = iter([tick for taken in seconds for tick in (0.0, float(taken))])
+        monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+
     def test_live_pitr_replaces_a_legacy_task_pitr_block(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
     ) -> None:
@@ -659,6 +667,55 @@ class TestLivePitrCarriedThrough:
         assert message in capsys.readouterr().err
         assert captured == []
         assert not (tmp_path / "script_config").exists()
+
+    @pytest.mark.parametrize(
+        ("read_seconds", "expected_reads"),
+        [([31, 1], 2), ([31, 31, 30], 3)],
+        ids=["second-read", "last-attempt"],
+    )
+    def test_a_slow_read_is_repeated_before_writing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        read_seconds: list[int],
+        expected_reads: int,
+    ) -> None:
+        """Write back only a ``pitr`` section that was read recently."""
+        self._time_reads(monkeypatch, read_seconds)
+
+        captured, reads = self._apply(
+            monkeypatch,
+            tmp_path,
+            {"storage": {"type": "s3"}},
+            live_config={"pitr": {"enabled": True}},
+        )
+
+        assert reads == [["pbm", "config"]] * expected_reads
+        assert len(captured) == 1
+
+    def test_reads_that_stay_slow_fail_before_writing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Exit 1, writing nothing, when no read was recent enough."""
+        self._time_reads(monkeypatch, [31, 31, 31])
+
+        with pytest.raises(SystemExit) as exc:
+            self._apply(monkeypatch, tmp_path, {"storage": {"type": "s3"}})
+
+        assert exc.value.code == 1
+        assert "took over 30 seconds 3 times" in capsys.readouterr().err
+        assert not (tmp_path / "script_config").exists()
+
+    def test_an_apply_is_confirmed_after_any_backup_could_overwrite_it(self) -> None:
+        """Wait past a backup's oldest section plus PBM's 30 s connection timeout."""
+        payload = (_APP_DIR / "pbm_pitr_payload").read_text(encoding="utf-8")
+        match = re.search(r"^_VERIFY_DELAY_SECONDS = (\d+)$", payload, re.MULTILINE)
+        assert match is not None
+
+        assert int(match.group(1)) > pbm_creds_common._PITR_MAX_AGE_SECONDS + 30
 
     @_PARAMETRIZE_BACKUP
     def test_backup_run_keeps_cluster_pitr_on(

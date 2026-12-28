@@ -6,6 +6,7 @@ import json
 import subprocess
 import os
 import sys
+import time
 import yaml
 
 
@@ -138,6 +139,11 @@ _PBM_CONFIG_READ_TIMEOUT_SECONDS = 60
 _PBM_NO_CONFIG_MARKERS = ("no documents in result", "config is not set")
 # ``pitr`` keys ``pbm config`` fills in from the backup options when they are unset.
 _PBM_INHERITED_PITR_KEYS = ("compression", "compressionLevel")
+# The oldest live ``pitr`` section a run may write back. ``pbm_pitr_payload`` waits
+# longer than this plus PBM's connection time before it confirms an apply, so a run
+# that read the section before the apply cannot overwrite it after the confirmation.
+_PITR_MAX_AGE_SECONDS = 30
+_PITR_READ_ATTEMPTS = 3
 
 
 def _read_live_pitr() -> dict | None:
@@ -216,6 +222,29 @@ def _read_live_pitr() -> dict | None:
     return _drop_inherited_pitr_keys(live_pitr)
 
 
+def _read_fresh_live_pitr() -> dict | None:
+    """Return the live ``pitr`` section, read recently enough to be written back.
+
+    Reads it again when the read took longer than ``_PITR_MAX_AGE_SECONDS``, and
+    terminates the process (``sys.exit`` non-zero) when every attempt did, so a slow
+    run never puts back a section that a PITR apply has replaced since.
+
+    :return: What :func:`_read_live_pitr` returned.
+    """
+    for _ in range(_PITR_READ_ATTEMPTS):
+        started = time.monotonic()
+        live_pitr = _read_live_pitr()
+        if time.monotonic() - started <= _PITR_MAX_AGE_SECONDS:
+            return live_pitr
+    print(
+        f"Reading the current PBM config took over {_PITR_MAX_AGE_SECONDS} seconds "
+        f"{_PITR_READ_ATTEMPTS} times; the task config was not applied so it cannot "
+        "undo a PITR change made meanwhile.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
 def _drop_inherited_pitr_keys(live_pitr: dict) -> dict:
     """Drop the ``pitr`` keys PBM filled in rather than read from its stored config.
 
@@ -285,7 +314,7 @@ def _apply_pbm_config(config: dict) -> None:
 
     PITR is never taken from the task config: any ``pitr`` key the task carries (task
     groups created before PITR became a cluster-level setting still store one) is
-    dropped, and the cluster's live ``pitr`` section from :func:`_read_live_pitr` is
+    dropped, and the cluster's live section from :func:`_read_fresh_live_pitr` is
     written instead, so the run leaves the cluster's PITR state unchanged.
 
     Terminates the process (``sys.exit`` non-zero) rather than raising when the task
@@ -322,7 +351,7 @@ def _apply_pbm_config(config: dict) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
-    live_pitr = _read_live_pitr()
+    live_pitr = _read_fresh_live_pitr()
     if live_pitr is not None:
         pbm_config["pitr"] = live_pitr
     config_file = f"{task_dir}/script_config"
