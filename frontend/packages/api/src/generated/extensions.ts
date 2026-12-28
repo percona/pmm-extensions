@@ -7346,7 +7346,8 @@ export interface components {
      * PitrSettingWrite
      * @description Represent the request body saving a cluster scope's PITR setting.
      *
-     *     :param hostname: The executor host the apply runs on (it needs ``pbm``).
+     *     :param hostname: The executor host the apply runs on (it needs ``pbm``). The apply
+     *         changes the cluster that host's MongoDB URI connects to.
      *     :param enabled: Whether PBM oplog slicing (PITR) is on.
      *     :param oplog_span_min: The PITR oplog chunk span in minutes; omit to keep
      *         PBM's current value.

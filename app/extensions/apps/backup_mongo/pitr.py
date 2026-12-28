@@ -87,12 +87,18 @@ _TASKS_API_ERRORS: tuple[type[Exception], ...] = (
     ValueError,
 )
 
-#: How long a save that has not yet recorded its apply run blocks another save.
-_DISPATCH_GRACE = timedelta(minutes=2)
+#: How long after a save its apply may still write to PBM. The apply task carries the
+#: resulting deadline and the payload refuses to write past it, so a run that starts
+#: late (accepted after the save gave up on it, placed after Tasks lost track of it, or
+#: re-executed from the generic Tasks API) cannot undo a newer save.
+_APPLY_WINDOW = timedelta(minutes=5)
+
+#: How far the executor host's clock may lag before a payload could write past the
+#: deadline as this service sees it.
+_CLOCK_SKEW_MARGIN = timedelta(minutes=1)
 
 #: The longest a save may spend storing and starting its apply run. Kept well under
-#: :data:`_DISPATCH_GRACE`, so a newer save is only admitted once the older save
-#: can no longer reach ``/execute``.
+#: :data:`_APPLY_WINDOW`, so a run it starts still has time to apply.
 _DISPATCH_TIMEOUT_SECONDS = 60
 
 #: Parses a Tasks API timestamp as an aware UTC datetime.
@@ -129,7 +135,8 @@ class PitrApplyStatus(StrEnum):
 class PitrSettingWrite(BaseModel):
     """Represent the request body saving a cluster scope's PITR setting.
 
-    :param hostname: The executor host the apply runs on (it needs ``pbm``).
+    :param hostname: The executor host the apply runs on (it needs ``pbm``). The apply
+        changes the cluster that host's MongoDB URI connects to.
     :param enabled: Whether PBM oplog slicing (PITR) is on.
     :param oplog_span_min: The PITR oplog chunk span in minutes; omit to keep
         PBM's current value.
@@ -267,7 +274,8 @@ def build_pitr_apply_task(
     """Build the ``run-python`` task that applies a stored PITR setting.
 
     The task's meta is tagged with the setting's revision (``_pitr_revision``), so
-    every run it starts records which save dispatched it.
+    every run it starts records which save dispatched it. Its config carries
+    ``apply_before``, the Unix time past which the payload refuses to write.
 
     :param setting: The stored setting, at the revision this save claimed.
     :param service_name: The inventory name of the service the setting was saved
@@ -282,7 +290,10 @@ def build_pitr_apply_task(
             "compression": setting.compression,
         }
     ).model_dump(by_alias=True, exclude_none=True, mode="json")
-    config: dict[str, Any] = {"pitr": pitr}
+    config: dict[str, Any] = {
+        "pitr": pitr,
+        "apply_before": int(_apply_deadline(setting).timestamp()),
+    }
     if setting.credentials_path:
         config["credentials_path"] = setting.credentials_path
     task = build_run_python_task(
@@ -297,6 +308,21 @@ def build_pitr_apply_task(
     )
     task.data["meta"][REVISION_META_KEY] = setting.revision
     return task
+
+
+def _saved_at(setting: MongoPitrSetting) -> datetime:
+    """Return when the setting was last saved, as an aware UTC datetime."""
+    return make_datetime_utc(setting.updated_at or setting.created_at)
+
+
+def _apply_deadline(setting: MongoPitrSetting) -> datetime:
+    """Return the time past which the setting's apply payload refuses to write."""
+    return _saved_at(setting) + _APPLY_WINDOW
+
+
+def _apply_may_still_write(setting: MongoPitrSetting) -> bool:
+    """Return whether an apply run of the latest save could still write to PBM."""
+    return utc_now() < _apply_deadline(setting) + _CLOCK_SKEW_MARGIN
 
 
 async def list_mongodb_services(inventory_api: InventoryAPI) -> list[dict[str, Any]]:
@@ -372,22 +398,26 @@ def group_services_by_scope(
     return groups
 
 
-def _status_from_history(history: Mapping[str, Any]) -> PitrApplyStatus:
-    """Map an apply run's task-history status onto :class:`PitrApplyStatus`."""
+def _run_status(run: Mapping[str, Any]) -> TaskHistoryStatusEnum | None:
+    """Return a run's task-history status, or ``None`` when it is not recognized."""
     try:
-        status = TaskHistoryStatusEnum(history.get("status"))
+        return TaskHistoryStatusEnum(run.get("status"))
     except ValueError:
-        return PitrApplyStatus.UNKNOWN
-    if status in (TaskHistoryStatusEnum.PENDING, TaskHistoryStatusEnum.RUNNING):
-        return PitrApplyStatus.APPLYING
-    if status is TaskHistoryStatusEnum.SUCCESS:
-        return PitrApplyStatus.APPLIED
-    return PitrApplyStatus.FAILED
+        return None
 
 
-def _saved_at(setting: MongoPitrSetting) -> datetime:
-    """Return when the setting was last saved, as an aware UTC datetime."""
-    return make_datetime_utc(setting.updated_at or setting.created_at)
+def _has_ended(status: TaskHistoryStatusEnum | None) -> bool:
+    """Return whether a run's status proves its payload is no longer running.
+
+    An interrupted run (``lost``, ``stale``, ``stopped``) does not: Tasks stopped
+    tracking it, but withdrawing its Nomad job is best-effort, so it may still start
+    or finish. Neither does a status that is not recognized.
+    """
+    return (
+        status is not None
+        and status.is_terminal()
+        and status not in TaskHistoryStatusEnum.interrupted_statuses()
+    )
 
 
 def _revision_tag(run: Mapping[str, Any]) -> Any:
@@ -458,18 +488,23 @@ _ApplyState = tuple[PitrApplyStatus, str | None, bool]
 
 _NO_RUN_DETAIL = "The setting was saved but no apply run was recorded; save it again."
 _RUN_GONE_DETAIL = "The apply run no longer exists in the task history."
+_UNRECOGNIZED_STATUS_DETAIL = "The apply run reports a status that is not recognized."
 
 
-def _state_from_run(history: Mapping[str, Any]) -> _ApplyState:
-    """Return the apply state of a task-history run."""
-    status = _status_from_history(history)
-    if status is PitrApplyStatus.FAILED:
-        detail = (
-            f"The apply run ended {history.get('status')}; see its logs for PBM's "
-            "error."
-        )
-        return status, detail, False
-    return status, None, status is PitrApplyStatus.APPLYING
+def _state_from_run(
+    setting: MongoPitrSetting, history: Mapping[str, Any]
+) -> _ApplyState:
+    """Return the apply state of a task-history run of the latest save."""
+    status = _run_status(history)
+    if status is TaskHistoryStatusEnum.SUCCESS:
+        return PitrApplyStatus.APPLIED, None, False
+    if status is not None and status.is_active():
+        return PitrApplyStatus.APPLYING, None, True
+    may_still_run = not _has_ended(status) and _apply_may_still_write(setting)
+    if status is None:
+        return PitrApplyStatus.UNKNOWN, _UNRECOGNIZED_STATUS_DETAIL, may_still_run
+    detail = f"The apply run ended {status.value}; see its logs for PBM's error."
+    return PitrApplyStatus.FAILED, detail, may_still_run
 
 
 async def _state_of_unrecorded_run(
@@ -478,9 +513,8 @@ async def _state_of_unrecorded_run(
     """Return the apply state of a save that recorded no run id (yet)."""
     run = await _find_apply_run(setting, tasks_api)
     if run is not None:
-        return _state_from_run(run)
-    saved_at = _saved_at(setting)
-    if utc_now() - saved_at < _DISPATCH_GRACE:
+        return _state_from_run(setting, run)
+    if _apply_may_still_write(setting):
         return PitrApplyStatus.APPLYING, "Starting the apply run.", True
     return PitrApplyStatus.FAILED, _NO_RUN_DETAIL, False
 
@@ -491,8 +525,10 @@ async def _resolve_apply(setting: MongoPitrSetting, tasks_api: TaskAPI) -> _Appl
     :param setting: The stored setting.
     :param tasks_api: The Tasks API client used to read the apply run.
     :return: ``(status, detail, may_still_run)``. ``may_still_run`` is true while
-        the run is queued or running, while a save is still starting it, and while
-        its state cannot be read: a new save must wait in all three cases.
+        the run is queued or running and while its state cannot be read. It is also
+        true, until the apply's deadline has passed, while no run was found for the
+        save and when the run ended without proof that its payload stopped. A new
+        save must wait in all of these cases.
     """
     if setting.apply_error:
         return PitrApplyStatus.FAILED, setting.apply_error, False
@@ -507,7 +543,7 @@ async def _resolve_apply(setting: MongoPitrSetting, tasks_api: TaskAPI) -> _Appl
     except _TASKS_API_ERRORS as exc:
         logger.warning("Could not read the PITR apply run", exc_info=True)
         return PitrApplyStatus.UNKNOWN, str(exc) or type(exc).__name__, True
-    return _state_from_run(history)
+    return _state_from_run(setting, history)
 
 
 async def build_setting_response(
@@ -678,26 +714,67 @@ _CONCURRENT_SAVE_MESSAGE = (
 )
 
 
+async def _has_unfinished_rerun(setting: MongoPitrSetting, tasks_api: TaskAPI) -> bool:
+    """Return whether any recent run of the scope's apply task may still write.
+
+    The apply task is an ordinary task, so the generic Tasks API can execute it again
+    without the setting recording that run. Only a run started inside the apply window
+    matters: the payload refuses to write past it.
+
+    :param setting: The stored setting.
+    :param tasks_api: The Tasks API client.
+    :return: Whether a run of the setting's revision has not provably ended.
+    """
+    if not _apply_may_still_write(setting):
+        return False
+    try:
+        response = as_json_object(
+            await tasks_api.get(
+                task_path(
+                    apply_task_name(setting.scope_kind, setting.scope_value),
+                    "/history/",
+                )
+            )
+        )
+    except HTTPNotFoundException:
+        return False
+    return any(
+        _is_revision(_revision_tag(run), setting.revision)
+        and not _has_ended(_run_status(run))
+        for run in response.get("items") or []
+        if isinstance(run, dict)
+    )
+
+
 async def _reject_if_apply_in_flight(
     setting: MongoPitrSetting, tasks_api: TaskAPI
 ) -> None:
-    """Refuse a save while the scope's previous apply may still be running.
+    """Refuse a save while an apply of the scope may still be running.
 
     Two applies of one scope must never run at once: both run the same apply task,
     so whichever finished last would decide the cluster's state regardless of
-    which save the UI shows. A run whose state cannot be read counts as running.
+    which save the UI shows. A run whose state cannot be read counts as running, and
+    so does a run of the apply task that was started outside a save.
 
     :param setting: The stored setting.
-    :param tasks_api: The Tasks API client used to read the apply run.
-    :raises HTTPConflictException: When the previous apply is queued or running, a
-        save is still starting it, or its state cannot be confirmed.
+    :param tasks_api: The Tasks API client used to read the apply runs.
+    :raises HTTPConflictException: When an apply is queued or running, a save is still
+        starting it, or it cannot be confirmed to have ended.
     """
     status, _, may_still_run = await _resolve_apply(setting, tasks_api)
-    if not may_still_run:
-        return
-    if status is PitrApplyStatus.UNKNOWN:
-        raise HTTPConflictException(_APPLY_UNCONFIRMED_MESSAGE)
-    raise HTTPConflictException(_APPLY_IN_FLIGHT_MESSAGE)
+    if may_still_run:
+        raise HTTPConflictException(
+            _APPLY_IN_FLIGHT_MESSAGE
+            if status is PitrApplyStatus.APPLYING
+            else _APPLY_UNCONFIRMED_MESSAGE
+        )
+    try:
+        rerun = await _has_unfinished_rerun(setting, tasks_api)
+    except _TASKS_API_ERRORS as exc:
+        logger.warning("Could not read the PITR apply task's runs", exc_info=True)
+        raise HTTPConflictException(_APPLY_UNCONFIRMED_MESSAGE) from exc
+    if rerun:
+        raise HTTPConflictException(_APPLY_IN_FLIGHT_MESSAGE)
 
 
 async def _claim_revision(
@@ -763,10 +840,13 @@ async def save_service_pitr_setting(
         "credentials_path": body.credentials_path,
         "apply_task_history_id": None,
         "apply_error": None,
-        # Set explicitly: a server-side ``onupdate`` value would be expired after
-        # the commit and lazily reloaded outside the async context on read.
-        "updated_at": utc_now(),
     }
+    if setting is not None:
+        await _reject_if_apply_in_flight(setting, tasks_api)
+    # Set explicitly: a server-side ``onupdate`` value would be expired after the
+    # commit and lazily reloaded outside the async context on read. Taken after the
+    # check above, which may be slow, because the apply window is counted from it.
+    values["updated_at"] = utc_now()
     if setting is None:
         # A concurrent first save of the same scope loses on the unique constraint.
         setting = await MongoPitrSettingManager.save(
@@ -780,7 +860,6 @@ async def save_service_pitr_setting(
             ),
         )
     else:
-        await _reject_if_apply_in_flight(setting, tasks_api)
         await _claim_revision(session, setting, values)
 
     revision = setting.revision
@@ -806,7 +885,7 @@ async def save_service_pitr_setting(
     except (*_TASKS_API_ERRORS, TimeoutError):
         # ``/execute`` may have accepted the run even though its answer was lost.
         # Record nothing: the scope stays "starting" (and blocks other saves) until
-        # the run is found in the task history or the dispatch grace ends.
+        # the run is found in the task history or its apply window has passed.
         logger.warning(
             "Could not confirm the PITR apply run for %s %s",
             scope_kind.value,

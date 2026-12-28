@@ -96,10 +96,11 @@ _PBM_PITR_COMPRESSIONS = frozenset(
 )
 
 
-def _load_pitr_setting() -> dict:
-    """Return the ``pitr`` mapping from ``NOMAD_META_CONFIG``, exiting 1 when absent.
+def _load_pitr_setting() -> tuple[dict, int]:
+    """Return the setting to apply and its deadline, exiting 1 when either is absent.
 
-    :return: The cluster-level PITR setting to apply.
+    :return: The ``pitr`` mapping from ``NOMAD_META_CONFIG``, and ``apply_before``,
+        the Unix time past which it must not be written.
     """
     config_yaml = os.environ.get("NOMAD_META_CONFIG")
     if not config_yaml:
@@ -114,7 +115,11 @@ def _load_pitr_setting() -> dict:
     if not isinstance(pitr, dict) or not isinstance(pitr.get("enabled"), bool):
         print("The task config carries no valid pitr setting to apply.", file=sys.stderr)
         sys.exit(1)
-    return pitr
+    apply_before = config.get("apply_before")
+    if isinstance(apply_before, bool) or not isinstance(apply_before, int):
+        print("The task config carries no valid apply_before deadline.", file=sys.stderr)
+        sys.exit(1)
+    return pitr, apply_before
 
 
 def _pitr_set_args(pitr: dict) -> list[str]:
@@ -142,6 +147,31 @@ def _pitr_set_args(pitr: dict) -> list[str]:
             sys.exit(1)
         args += ["--set", f"pitr.compression={compression}"]
     return args
+
+
+#: The longest the ``pbm config --set`` write may take.
+_PBM_CONFIG_SET_TIMEOUT_SECONDS = 60
+
+
+def _write_timeout(apply_before: int) -> float:
+    """Return how long the write may take, exiting 1 when its deadline has passed.
+
+    A newer save is admitted once the deadline has passed, so a run that starts late
+    must not write, and one that starts just before it must not write past it.
+
+    :param apply_before: The Unix time past which the setting must not be written.
+    :return: The timeout for ``pbm config --set`` in seconds.
+    """
+    remaining = apply_before - time.time()
+    if remaining <= 0:
+        print(
+            "This apply started too late, so it changed nothing: a newer PITR setting "
+            "may have been saved since. Save the setting again to apply it. If this "
+            "happens right after a save, check this host's clock.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return min(remaining, _PBM_CONFIG_SET_TIMEOUT_SECONDS)
 
 
 #: Wait before re-reading the config, so a backup run that read the live ``pitr``
@@ -217,14 +247,24 @@ def pbm():
 
     os.environ['PBM_MONGODB_URI'] = pbm_creds(_creds_path('backup'))
 
-    pitr = _load_pitr_setting()
+    pitr, apply_before = _load_pitr_setting()
     cmd = ["pbm", "config", *_pitr_set_args(pitr)]
+    timeout = _write_timeout(apply_before)
     set_args = " ".join(cmd[2:])
     print(f"Applying the cluster-level PITR setting: {set_args}")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603 # nosec B603
+        proc = subprocess.run(  # noqa: S603 # nosec B603
+            cmd, capture_output=True, text=True, check=False, timeout=timeout
+        )
     except OSError as err:
         print(f"Failed to run pbm config: {err}", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired as err:
+        print(
+            f"pbm config did not finish in time, so the setting may or may not have been "
+            f"applied: {err}",
+            file=sys.stderr,
+        )
         sys.exit(1)
     if proc.stdout:
         print(proc.stdout, end="")
