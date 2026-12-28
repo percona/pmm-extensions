@@ -37,6 +37,7 @@ from app.extensions.apps.om_inventory.scan_facts import (
     systemd_unit_facts,
 )
 from app.extensions.apps.shared.om.classification import FactClass
+from app.extensions.apps.shared.om.pbm import PBM_UNRECORDED_RESTORE
 
 #: A live-shaped cluster section with one data-bearing agent.
 _CLUSTER_STDOUT = (
@@ -74,6 +75,8 @@ def _cluster_record(
     *,
     config: dict | None = None,
     resync_log: list[dict] | None = None,
+    write_block_mode: int | None = None,
+    locks: dict | None = None,
 ) -> dict:
     """Return a ``pbm_cluster`` record built from the given section results."""
     return {
@@ -81,6 +84,8 @@ def _cluster_record(
         "sections": cluster,
         "config": config,
         "resync_log": resync_log,
+        "write_block_mode": write_block_mode,
+        "locks": locks,
     }
 
 
@@ -302,10 +307,66 @@ class TestPbmClusterFacts:
             "type": "backup",
             "name": "2026-12-10T00:00:00Z",
             "status": "snapshot backup",
+            "stalled": False,
         }
         assert facts["pbm.cluster.backups_truncated"] is False
         assert classes["pbm.cluster.snapshots"] is FactClass.PUBLIC
         assert "shop" not in str(facts)
+
+    @pytest.mark.parametrize(
+        ("heartbeat_at", "stalled"), [(969, True), (970, False), (None, False)]
+    )
+    def test_a_running_operation_without_a_sign_of_life_is_stalled(
+        self, heartbeat_at: int | None, *, stalled: bool
+    ) -> None:
+        """Mark an operation that gives no sign of life."""
+        lock = {"id": "op1", "type": "delete", "heartbeat_at": heartbeat_at}
+        record = _cluster_record(
+            {
+                "cluster": _section(_CLUSTER_STDOUT),
+                "running": _section('{"running":{"type":"delete","opID":"op1"}}'),
+            },
+            locks={"cluster_time": 1000, "locks": [lock]},
+        )
+
+        facts, classes = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.running"] == {
+            "type": "delete",
+            "name": None,
+            "status": None,
+            "stalled": stalled,
+        }
+        assert classes["pbm.cluster.running"] is FactClass.PUBLIC
+
+    @pytest.mark.parametrize(
+        ("error", "lock", "running"),
+        [
+            (PBM_UNRECORDED_RESTORE, 969, {"stalled": True}),
+            (PBM_UNRECORDED_RESTORE, 970, {"stalled": False}),
+            (PBM_UNRECORDED_RESTORE, None, {"stalled": False}),
+            ("get status of running: get restore info: get: no server", 969, None),
+        ],
+        ids=["dead", "alive", "locks-not-read", "another-error"],
+    )
+    def test_a_restore_without_a_record_runs(
+        self, error: str, lock: int | None, running: dict[str, bool] | None
+    ) -> None:
+        """Report the restore PBM's status fails on, and take no other failure for one."""
+        held = {"id": "op1", "type": "restore", "heartbeat_at": lock}
+        record = _cluster_record(
+            {
+                "cluster": _section(_CLUSTER_STDOUT),
+                "running": _section("", stderr=f"Error: {error}\n", exit_code=1),
+            },
+            locks=None if lock is None else {"cluster_time": 1000, "locks": [held]},
+        )
+
+        facts, _ = pbm_cluster_facts(record, attempted_at="t0", reader="h:27017")
+
+        assert facts["pbm.cluster.running"] == (
+            running and {"type": "restore", "name": None, "status": None} | running
+        )
 
     @pytest.mark.parametrize(
         ("listed", "truncated"),
@@ -415,7 +476,31 @@ class TestPbmClusterFacts:
             "pbm.cluster.reader": "h:27017",
             "pbm.cluster.state": CLUSTER_NOT_CONFIGURED,
             "pbm.cluster.reason": None,
+            "pbm.cluster.write_block_mode": None,
         }
+
+    @pytest.mark.parametrize("mode", [1, 2, None])
+    @pytest.mark.parametrize(
+        "section",
+        [
+            pytest.param(_section(_CLUSTER_STDOUT), id="read"),
+            pytest.param(
+                _section("", stderr="Error: storage down", exit_code=1), id="unreadable"
+            ),
+        ],
+    )
+    def test_reports_the_write_block_whatever_pbm_answered(
+        self, section: dict, mode: int | None
+    ) -> None:
+        """Report the write block's mode publicly even when the PBM read failed."""
+        facts, classes = pbm_cluster_facts(
+            _cluster_record({"cluster": section}, write_block_mode=mode),
+            attempted_at="t0",
+            reader="h:27017",
+        )
+
+        assert facts["pbm.cluster.write_block_mode"] == mode
+        assert classes["pbm.cluster.write_block_mode"] is FactClass.PUBLIC
 
     def test_unreadable_read_records_only_the_attempt(self) -> None:
         """Record the attempt without storage facts when the read failed."""

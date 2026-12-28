@@ -24,6 +24,7 @@ import pytest
 from app.extensions.apps.om_backup.models import (
     BackupManifestResult,
     BackupStepKind,
+    ClusterInventoryResult,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
@@ -32,6 +33,7 @@ from app.extensions.apps.om_backup.models import (
     ManifestNamespace,
     ManifestOptions,
     ManifestWarning,
+    MAX_PBM_TEXT,
     NamespacesSource,
     PbmAgentHeartbeat,
     PbmAgentsResult,
@@ -41,6 +43,7 @@ from app.extensions.apps.om_backup.models import (
     PbmFsCheckResult,
     PbmInstallResult,
     PbmReplsetBackup,
+    PbmRestoreStartResult,
     PbmRunningOperation,
     PbmSnapshot,
     PbmStatusAgent,
@@ -51,7 +54,11 @@ from app.extensions.apps.om_backup.outcome import (
     read_outcome,
     StepOutcome,
 )
-from app.extensions.apps.om_backup.scripts import REPORT_PREFIX, StepReport
+from app.extensions.apps.om_backup.scripts import (
+    MANIFEST_MAX,
+    REPORT_PREFIX,
+    StepReport,
+)
 from app.extensions.apps.shared.om.pbm import PbmBackupErrorCode, PbmBackupStatus
 from app.extensions.apps.shared.om.step_contract import StepResultKind
 from tests.app.extensions.apps.om_backup.conftest import (
@@ -60,8 +67,10 @@ from tests.app.extensions.apps.om_backup.conftest import (
     AGENTS_UNCONFIGURED,
     BACKUP_NAME,
     BACKUP_PARAMS,
+    COMMAND_ID,
     FS_CHECK_STEPS,
     LAST_WRITE_TS,
+    RESTORE_NAME,
     START_TS,
 )
 from tests.app.extensions.apps.shared.om import pbm as pbm_tests
@@ -79,6 +88,7 @@ _READ_FROM_PBM = {
     HostStepReason.BACKUP_RUNNING,
     HostStepReason.PITR_BASE,
     HostStepReason.DELETE_REFUSED,
+    HostStepReason.RESTORE_REFUSED,
 }
 #: The error PBM 2.17.0 prints while another operation runs.
 _BUSY = (
@@ -730,7 +740,44 @@ class TestStatusOutcome:
 
         assert isinstance(summary, PbmStatusResult)
         assert summary.running == PbmRunningOperation(type="backup", name=BACKUP_NAME)
+        assert summary.running.stalled is False
         assert summary.snapshots[0].status is PbmBackupStatus.RUNNING
+
+    @pytest.mark.parametrize(
+        ("printed", "stalled"),
+        [
+            ('{"cluster_time":1000,"locks":[%s969}]}', True),
+            ('{"cluster_time":1000,"locks":[%s970}]}', False),
+            ('{"cluster_time":1000,"locks":[]}', False),
+            ("no_primary", False),
+            ("", False),
+        ],
+        ids=["dead", "alive", "no-lock", "no-primary", "withheld"],
+    )
+    def test_a_running_operation_without_a_sign_of_life_is_stalled(
+        self, printed: str, *, stalled: bool
+    ) -> None:
+        """Mark an operation that gives no sign of life, and never guess."""
+        document = json.loads(recorded("11-backup-done-status.json"))
+        document["running"] = {"type": "delete", "opID": "op1"}
+        lock = '{"id":"op1","type":"delete","heartbeat_at":'
+
+        summary = answered(
+            BackupStepKind.PBM_STATUS,
+            json.dumps(document),
+            extra=(
+                report(StepReport.LOCKS_BEGIN),
+                printed.replace("%s", lock),
+                report(StepReport.LOCKS_END),
+            ),
+        ).summary
+
+        assert isinstance(summary, PbmStatusResult)
+        assert summary.model_dump()["running"] == {
+            "type": "delete",
+            "name": None,
+            "stalled": stalled,
+        }
 
     @pytest.mark.parametrize(
         ("messages", "expected"),
@@ -914,6 +961,257 @@ class TestStartOutcome:
         assert outcome.result.detail == "PBM refused to start the backup"
 
 
+class TestRestoreStartOutcome:
+    """Assert a restore counts as not sent only by an error PBM prints before it sends."""
+
+    #: The answer PBM 2.18.0 printed for a restore it sent.
+    SENT = f'{{"name":"{RESTORE_NAME}","snapshot":"{BACKUP_NAME}"}}'
+
+    def test_a_start_names_the_restore_and_the_backup(self) -> None:
+        """Read the name PBM gave the restore, with the backup the step was to restore."""
+        outcome = answered(BackupStepKind.PBM_RESTORE_START, self.SENT)
+
+        assert outcome.result.kind is StepResultKind.OK
+        assert outcome.summary == PbmRestoreStartResult(
+            kind=BackupStepKind.PBM_RESTORE_START, name=RESTORE_NAME, backup=BACKUP_NAME
+        )
+
+    @pytest.mark.parametrize(
+        ("stderr", "reason"),
+        [
+            (_BUSY, HostStepReason.PBM_BUSY),
+            (_NOT_CONFIGURED, HostStepReason.NOT_CONFIGURED),
+            (
+                "Error: get backup meta: get backup meta: not found",
+                HostStepReason.BACKUP_MISSING,
+            ),
+            (
+                f"Error: backup '{BACKUP_NAME}' didn't finish successfully",
+                HostStepReason.RESTORE_REFUSED,
+            ),
+            ("Error: connect to mongodb: EOF", HostStepReason.RESTORE_REFUSED),
+        ],
+        ids=["busy", "not-configured", "missing", "failed-backup", "no-connection"],
+    )
+    def test_an_error_before_the_send_is_a_refusal(
+        self, stderr: str, reason: HostStepReason
+    ) -> None:
+        """Name the refusal, with a fixed text and no restore."""
+        outcome = answered(BackupStepKind.PBM_RESTORE_START, stderr=stderr, exit_code=1)
+
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is reason
+        assert outcome.summary is None
+        assert BACKUP_NAME not in str(outcome.result.detail)
+
+    @pytest.mark.parametrize(
+        ("stdout", "stderr", "exit_code"),
+        [
+            ("", "", 0),
+            ("", "", 1),
+            ("", "Terminated", 1),
+            ("", "Error: send command: write exception", 1),
+            ("", "Error: unrecognized error", 1),
+            ('{"Error":"unrecognized error"}', "", 1),
+            ('{"name":5}', "", 0),
+            ('{"name":"$(id)"}', "", 0),
+            ("[]", "", 0),
+            ("half a docu", "", 0),
+        ],
+        ids=[
+            "silent",
+            "silent-failure",
+            "killed",
+            "send-failed",
+            "unrecognized",
+            "unrecognized-document",
+            "name-not-text",
+            "name-not-a-time",
+            "another-document",
+            "cut",
+        ],
+    )
+    def test_any_other_end_may_have_sent_a_restore(
+        self, stdout: str, stderr: str, exit_code: int
+    ) -> None:
+        """Keep the backup and no name when nothing proves that none was sent."""
+        outcome = answered(BackupStepKind.PBM_RESTORE_START, stdout, stderr, exit_code)
+
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert outcome.summary == PbmRestoreStartResult(
+            kind=BackupStepKind.PBM_RESTORE_START, name=None, backup=BACKUP_NAME
+        )
+
+    @pytest.mark.parametrize("stderr", ["", _BUSY, _NOT_CONFIGURED])
+    def test_a_failed_start_that_names_its_restore_is_unconfirmed(
+        self, stderr: str
+    ) -> None:
+        """Keep the restore PBM named before it failed, whatever its error says."""
+        outcome = answered(BackupStepKind.PBM_RESTORE_START, self.SENT, stderr, 1)
+
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert isinstance(outcome.summary, PbmRestoreStartResult)
+        assert outcome.summary.name == RESTORE_NAME
+
+
+#: What each restore step that answers with one line wrote on a real replica set.
+RESTORE_ANSWERS: dict[BackupStepKind, dict[str, Any]] = {
+    BackupStepKind.RESTORE_STATE: {
+        "read_at": 1798280080,
+        "member": "node-1:27017",
+        "replica_set": "rs0",
+        "cluster_time": 1798280087,
+        "commands": [
+            {
+                "id": COMMAND_ID,
+                "name": RESTORE_NAME,
+                "backup": BACKUP_NAME,
+                "sent_at": 1798279287,
+                "has_record": True,
+            }
+        ],
+        "commands_truncated": False,
+        "records": [
+            {
+                "id": COMMAND_ID,
+                "name": RESTORE_NAME,
+                "backup": BACKUP_NAME,
+                "type": "logical",
+                "status": "error",
+                "started_at": 1798279292,
+                "changed_at": 1798279452,
+                "heartbeat_at": 1798279447,
+                "data_dropped": True,
+                "error_code": "namespace_failed",
+                "error_namespace": "shop.orders",
+            }
+        ],
+        "locks": [
+            {
+                "id": None,
+                "type": "pitr",
+                "replica_set": "rs0",
+                "node": "node-1:27017",
+                "heartbeat_at": 1798280080,
+            }
+        ],
+        "members": [
+            {
+                "host": "node-1:27017",
+                "state": "PRIMARY",
+                "arbiter": False,
+                "healthy": True,
+            }
+        ],
+        "write_block_mode": 2,
+        "clients": None,
+        "clients_truncated": False,
+        "client_connections": None,
+        "connections_left_out": None,
+    },
+    BackupStepKind.PBM_RESTORE_WITHDRAW: {"deleted": 1, "id": COMMAND_ID},
+    BackupStepKind.PBM_AGENT_RESTART: {
+        "running": True,
+        "pid": 6676,
+        "started_at": 1798280272,
+        "other_processes": 0,
+        "foreign_processes": 1,
+        "read_at": 1798280277,
+        "previous_pid": 2379,
+        "previous_started_at": 1798278871,
+    },
+    BackupStepKind.WRITE_BLOCK: {
+        "mode_before": 1,
+        "mode": 2,
+        "can_switch": True,
+        "auth_enforced": False,
+    },
+    BackupStepKind.USERS_UPSERT: {"username": "shop app", "created": False},
+    BackupStepKind.USER_LOGIN: {
+        "username": "shop app",
+        "logged_in": False,
+        "primary": True,
+    },
+}
+
+
+def restore_answer(step_kind: BackupStepKind, *lines: str) -> StepOutcome | None:
+    """Read the outcome of a restore step that wrote its result.
+
+    :param step_kind: The step.
+    :param lines: What the step printed after its result's begin report.
+    :return: The outcome.
+    """
+    printed = "\n".join([report(StepReport.RESULT_BEGIN), *lines])
+    return read_outcome(step_kind, _NONCE, printed)
+
+
+class TestRestoreAnswers:
+    """Assert a restore step's own line reads as its typed result, or as a failure."""
+
+    @pytest.mark.parametrize("step_kind", list(RESTORE_ANSWERS))
+    def test_a_written_result_reads_whole(self, step_kind: BackupStepKind) -> None:
+        """Read every field, under the step's kind."""
+        outcome = restore_answer(
+            step_kind,
+            json.dumps(RESTORE_ANSWERS[step_kind]),
+            report(StepReport.RESULT_END),
+        )
+
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.OK
+        assert outcome.summary is not None
+        assert outcome.summary.model_dump(mode="json") == {
+            "kind": step_kind.value,
+            **RESTORE_ANSWERS[step_kind],
+        }
+
+    @pytest.mark.parametrize("step_kind", list(RESTORE_ANSWERS))
+    @pytest.mark.parametrize(
+        "line", ["", "[]", "5", "{}", '{"surprise":"host-name"}', "[" * 200_000]
+    )
+    def test_a_line_that_does_not_validate_fails_unechoed(
+        self, step_kind: BackupStepKind, line: str
+    ) -> None:
+        """Fail with a fixed text on any line that is not the step's result."""
+        outcome = restore_answer(step_kind, line, report(StepReport.RESULT_END))
+
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.INVALID_RESULT
+        assert outcome.summary is None
+        assert outcome.result.detail == (
+            "what the step read on the member is not in the expected form"
+        )
+
+    @pytest.mark.parametrize("step_kind", list(RESTORE_ANSWERS))
+    def test_a_result_without_its_end_is_no_outcome(
+        self, step_kind: BackupStepKind
+    ) -> None:
+        """Read a step killed while it printed as no outcome."""
+        line = json.dumps(RESTORE_ANSWERS[step_kind])
+
+        assert restore_answer(step_kind, line) is None
+
+    @pytest.mark.parametrize(
+        ("mode", "valid"), [(0, False), (1, True), (3, True), (4, False), (None, True)]
+    )
+    def test_only_mongodbs_own_modes_are_read(
+        self, mode: int | None, *, valid: bool
+    ) -> None:
+        """Refuse a number MongoDB does not define rather than call it unblocked."""
+        answer = RESTORE_ANSWERS[BackupStepKind.WRITE_BLOCK] | {"mode": mode}
+
+        outcome = restore_answer(
+            BackupStepKind.WRITE_BLOCK,
+            json.dumps(answer),
+            report(StepReport.RESULT_END),
+        )
+
+        assert outcome is not None
+        assert (outcome.reason is None) is valid
+
+
 class TestDescribeOutcome:
     """Assert a describe step reads one backup."""
 
@@ -945,6 +1243,56 @@ class TestDescribeOutcome:
             ],
             has_error=False,
             selective=False,
+        )
+
+    @pytest.mark.parametrize("release", ["2.17.0", "2.18.0"])
+    def test_the_namespaces_of_a_backups_files_are_listed(self, release: str) -> None:
+        """List what a manifest would, of what each release printed."""
+        printed = _PBM_FIXTURES.parent / release / "29-collections-describe.json"
+
+        summary = answered(
+            BackupStepKind.PBM_DESCRIBE_BACKUP, printed.read_text(encoding="utf-8")
+        ).summary
+
+        assert isinstance(summary, PbmDescribeBackupResult)
+        listed = [
+            "admin.mine",
+            "om_fixtures.m",
+            "om_fixtures.open",
+            "om_fixtures.orders",
+            "om_fixtures.system.js",
+        ]
+        assert summary.model_dump()["namespaces"] == [{"ns": ns} for ns in listed]
+        assert summary.namespace_count == len(listed)
+        assert summary.truncated is False
+
+    @pytest.mark.parametrize(
+        ("collections", "kept"),
+        [
+            (["shop.a", "shop." + "b" * MAX_PBM_TEXT], 1),
+            (["shop." + "é" * 300 + str(n) for n in range(MANIFEST_MAX // 1000)], None),
+        ],
+        ids=["name-too-long", "too-many"],
+    )
+    def test_namespaces_that_do_not_fit_are_counted(
+        self, collections: list[str], kept: int | None
+    ) -> None:
+        """Describe the backup with fewer names, and say that some are left out."""
+        document = json.loads(recorded("29-collections-describe.json"))
+        document["replsets"][0]["collections"] = collections
+
+        summary = answered(
+            BackupStepKind.PBM_DESCRIBE_BACKUP, json.dumps(document)
+        ).summary
+
+        assert isinstance(summary, PbmDescribeBackupResult)
+        assert summary.namespaces is not None
+        assert summary.truncated is True
+        assert summary.namespace_count == len(collections)
+        if kept is not None:
+            assert len(summary.namespaces) == kept
+        assert (
+            0 < len(json.dumps(summary.model_dump(mode="json"))) < MANIFEST_MAX + 4096
         )
 
     def test_a_failed_backup_says_only_that_it_has_an_error(self) -> None:
@@ -1130,18 +1478,21 @@ _LIVE: dict[str, Any] = {
 
 
 def manifest(
-    archived: list[str] | None, stderr: str = "", **change: Any
+    archived: list[str] | None, stderr: str = "", nss: Any = None, **change: Any
 ) -> StepOutcome:
     """Read the outcome of a manifest step.
 
     :param archived: The namespaces PBM read from the backup's files, or ``None`` when
         it failed with ``stderr``.
     :param stderr: What ``pbm`` printed on stderr.
+    :param nss: The namespaces the backup was asked for, as PBM lists them.
     :param change: The query's fields to replace.
     :return: The outcome.
     """
     described = json.loads(recorded("09-backup-done-describe.json"))
     described["replsets"][0]["collections"] = archived
+    if nss is not None:
+        described["namespaces"] = nss
     return answered(
         BackupStepKind.BACKUP_MANIFEST,
         "" if archived is None else json.dumps(described, ensure_ascii=False),
@@ -1220,6 +1571,262 @@ class TestManifestOutcome:
         assert summary.ddl_count is None
         assert summary.warnings == [ManifestWarning.DDL_UNKNOWN]
 
+    @pytest.mark.parametrize(
+        ("change", "counts"),
+        [
+            ({"structure_changes_after": 3, "account_changes_after": 0}, (3, 0)),
+            (
+                {
+                    "oplog_complete": False,
+                    "structure_changes_after": 0,
+                    "account_changes_after": 1,
+                },
+                (0, 1),
+            ),
+            ({"structure_changes_after": None, "account_changes_after": None}, None),
+            ({}, None),
+        ],
+        ids=["known", "known-from-the-last-write", "unknown", "not-recorded"],
+    )
+    def test_changes_after_the_backup_are_reported(
+        self, change: dict[str, Any], counts: tuple[int, int] | None
+    ) -> None:
+        """Report the counts, and none, never zero, when they are not known."""
+        summary = manifest(["shop.orders"], **change).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert (
+            summary.structure_changes_after,
+            summary.account_changes_after,
+        ) == (counts or (None, None))
+
+    @pytest.mark.parametrize(
+        ("changes", "settled"),
+        [
+            ({"namespaces": {"shop.made": "present"}}, (["shop.made"], [], [])),
+            ({"namespaces": {"shop.orders": "present"}}, ([], [], [])),
+            ({"namespaces": {"shop.orders": "gone"}}, ([], ["shop.orders"], [])),
+            ({"namespaces": {"shop.brief": "gone"}}, ([], [], [])),
+            (
+                {"namespaces": {"shop.orders": "gone", "shop.sold": "present"}},
+                (["shop.sold"], ["shop.orders"], []),
+            ),
+            (
+                {"namespaces": {"shop.orders": "unsettled", "shop.late": "unsettled"}},
+                ([], [], ["shop.late", "shop.orders"]),
+            ),
+            (
+                {
+                    "namespaces": {"shop.orders": "present"},
+                    "databases": {"shop": "gone"},
+                },
+                ([], ["shop.other"], []),
+            ),
+            (
+                {"databases": {"shop": "unsettled"}},
+                ([], [], ["shop.orders", "shop.other"]),
+            ),
+            (
+                {
+                    "namespaces": {"shop.orders": "gone", "shop.b": "present"},
+                    "former_names": {"shop.b": ["shop.orders"]},
+                },
+                (["shop.b"], ["shop.orders"], []),
+            ),
+            (
+                {
+                    "namespaces": {"shop.a": "gone", "shop.b": "present"},
+                    "former_names": {"shop.b": ["shop.a"]},
+                },
+                ([], [], ["shop.b"]),
+            ),
+            (
+                {
+                    "namespaces": {"shop.a": "gone", "shop.orders": "present"},
+                    "former_names": {"shop.orders": ["shop.a"]},
+                },
+                ([], [], []),
+            ),
+            (
+                {
+                    "namespaces": {
+                        "shop.a": "gone",
+                        "shop.orders": "gone",
+                        "shop.c": "present",
+                    },
+                    "former_names": {"shop.c": ["shop.a", "shop.orders"]},
+                },
+                (["shop.c"], ["shop.orders"], []),
+            ),
+            (
+                {
+                    "namespaces": {
+                        "shop.a": "gone",
+                        "shop.b": "gone",
+                        "shop.c": "present",
+                    },
+                    "former_names": {"shop.c": ["shop.a", "shop.b"]},
+                },
+                ([], [], ["shop.c"]),
+            ),
+        ],
+        ids=[
+            "created",
+            "created-and-in-the-files",
+            "dropped",
+            "created-and-dropped",
+            "renamed",
+            "in-the-last-second",
+            "database-dropped-and-one-created-again",
+            "views-dropped",
+            "files-read-before-the-rename",
+            "files-lack-what-was-renamed",
+            "files-read-after-the-rename",
+            "files-read-between-two-renames",
+            "files-lack-every-former-name",
+        ],
+    )
+    def test_changes_during_the_backup_keep_their_own_lists(
+        self,
+        changes: dict[str, dict[str, Any]],
+        settled: tuple[list[str], list[str], list[str]],
+    ) -> None:
+        """Say what a restore adds to the files' list, and leaves out, beside it."""
+        held = ["shop.orders", "shop.other", "stock.items"]
+        document = {"namespaces": {}, "databases": {}, "former_names": {}} | changes
+
+        summary = manifest(held, changed_during=document).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert [entry.ns for entry in summary.namespaces] == held
+        assert (
+            summary.namespaces_created,
+            summary.namespaces_removed,
+            summary.namespaces_unsettled,
+        ) == settled
+
+    @pytest.mark.parametrize(
+        ("archived", "nss", "change"),
+        [
+            (["shop.orders"], None, {"changed_during": None}),
+            (["shop.orders"], None, {"oplog_complete": False}),
+            (["shop.orders"], ["shop.orders"], {}),
+            (["shop.orders"], "shop.orders", {}),
+            (None, None, {}),
+        ],
+        ids=["not-recorded", "oplog", "selective", "not-known-if-selective", "files"],
+    )
+    def test_changes_that_are_not_known_are_not_empty_lists(
+        self, archived: list[str] | None, nss: Any, change: dict[str, Any]
+    ) -> None:
+        """Report no list, never an empty one, when it could lack a name."""
+        changes = {
+            "namespaces": {"shop.made": "present"},
+            "databases": {},
+            "former_names": {},
+        }
+
+        summary = manifest(
+            archived, nss=nss, **({"changed_during": changes} | change)
+        ).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_created is None
+        assert summary.namespaces_removed is None
+        assert summary.namespaces_unsettled is None
+
+    @pytest.mark.parametrize(
+        ("held", "renamed", "left", "may_stop"),
+        [
+            (["shop.a"], ["shop.b"], {"shop.a": [[]]}, []),
+            (["shop.b"], ["shop.b"], {"shop.a": [[]]}, ["shop.a"]),
+            (["shop.b"], [], {"shop.a": [[]]}, ["shop.a"]),
+            (["shop.a"], [], {"shop.a": [[]]}, []),
+            (["shop.a"], [], {"shop.a": [[]], "shop.b": [["shop.a"]]}, []),
+            (
+                ["shop.c"],
+                ["shop.c"],
+                {"shop.b": [["shop.a"]], "shop.a": [[]]},
+                ["shop.a", "shop.b"],
+            ),
+            (["shop.c"], [], {"shop.a": [["shop.c"], []]}, ["shop.a"]),
+            (["shop.a"], ["shop.c", "shop.b"], {}, []),
+        ],
+        ids=[
+            "renamed-after-the-files-were-listed",
+            "renamed-before",
+            "dropped-before",
+            "dropped-after",
+            "renamed-and-dropped-after",
+            "renamed-twice-before",
+            "one-of-two-collections",
+            "sorted",
+        ],
+    )
+    def test_older_collections_keep_their_own_lists(
+        self,
+        held: list[str],
+        renamed: list[str],
+        left: dict[str, list[list[str]]],
+        may_stop: list[str],
+    ) -> None:
+        """Name the renamed ones, and those left that the files hold under no name."""
+        summary = manifest(
+            held, older_collections={"renamed": renamed, "left": left}
+        ).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_at_risk == sorted(renamed)
+        assert summary.restore_may_stop == may_stop
+
+    @pytest.mark.parametrize(
+        ("archived", "nss", "change"),
+        [
+            (["shop.orders"], None, {"older_collections": None}),
+            (["shop.orders"], ["shop.orders"], {}),
+            (["shop.orders"], "shop.orders", {}),
+            (None, None, {}),
+        ],
+        ids=["not-recorded", "selective", "not-known-if-selective", "files"],
+    )
+    def test_older_collections_that_are_not_known_are_not_empty_lists(
+        self, archived: list[str] | None, nss: Any, change: dict[str, Any]
+    ) -> None:
+        """Report neither list, never an empty one, when it could lack a name."""
+        older = {"older_collections": {"renamed": ["shop.b"], "left": {}}}
+
+        summary = manifest(archived, nss=nss, **(older | change)).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_at_risk is None
+        assert summary.restore_may_stop is None
+
+    @pytest.mark.parametrize(
+        ("selective", "at_risk"), [(False, ["shop.b"]), (True, None), (None, None)]
+    )
+    def test_without_the_files_the_renamed_collections_are_still_named(
+        self, *, selective: bool | None, at_risk: list[str] | None
+    ) -> None:
+        """Name them by PBM's record, and never those a restore can stop at."""
+        older = {"renamed": ["shop.b"], "left": {"shop.a": [[]]}}
+
+        summary = manifest(None, older_collections=older, selective=selective).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_at_risk == at_risk
+        assert summary.restore_may_stop is None
+
+    def test_the_files_say_first_whether_the_backup_is_selective(self) -> None:
+        """Follow PBM's description of the backup when it could read the files."""
+        older = {"renamed": ["shop.b"], "left": {}}
+
+        summary = manifest(
+            ["shop.orders"], nss=["shop.*"], older_collections=older, selective=False
+        ).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert summary.namespaces_at_risk is None
+
     def test_unread_files_leave_the_members_namespaces(self) -> None:
         """List the member's namespaces, and say so, when PBM cannot read the files."""
         summary = manifest(None, stderr="Error: storage: refused").summary
@@ -1266,7 +1873,7 @@ class TestManifestOutcome:
     def test_a_manifest_warns_of_what_it_may_miss(
         self, change: dict[str, Any], warnings: list[ManifestWarning]
     ) -> None:
-        """Warn of drops during the backup and of a manifest cut to its names."""
+        """Warn of changes during the backup and of a manifest cut to its names."""
         summary = manifest(["shop.orders"], **change).summary
 
         assert isinstance(summary, BackupManifestResult)
@@ -1280,6 +1887,23 @@ class TestManifestOutcome:
 
         assert isinstance(summary, BackupManifestResult)
         assert [entry.ns for entry in summary.namespaces] == [name]
+
+    @pytest.mark.parametrize("users", [["shop.app"], [], None])
+    def test_a_manifest_carries_the_members_users_and_roles(
+        self, users: list[str] | None
+    ) -> None:
+        """Keep a list that did not fit apart from an empty one."""
+        summary = manifest(["shop.orders"], users=users, roles=["shop.r"]).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert (summary.users, summary.roles) == (users, ["shop.r"])
+
+    def test_a_manifest_recorded_without_users_reads_as_unknown(self) -> None:
+        """Read a line from before users were recorded, and name none."""
+        summary = manifest(["shop.orders"]).summary
+
+        assert isinstance(summary, BackupManifestResult)
+        assert (summary.users, summary.roles) == (None, None)
 
     def test_a_query_line_that_does_not_validate_fails(self) -> None:
         """Fail on a line the query should not have written, repeating none of it."""
@@ -1302,6 +1926,130 @@ class TestManifestOutcome:
         )
 
         assert read_outcome(BackupStepKind.BACKUP_MANIFEST, _NONCE, printed) is None
+
+
+#: A primary's inventory, as the query writes it.
+_INVENTORY: dict[str, Any] = {
+    "member": "node-1:27017",
+    "replica_set": "rs0",
+    "read_started_at": 100,
+    "read_ended_at": 101,
+    "mongodb_version": "7.0.50-26",
+    "fcv": "7.0",
+    "fcv_target": None,
+    "databases": [{"name": "empty", "size": 0}, {"name": "shop", "size": 4096}],
+    "database_count": 2,
+    "databases_truncated": False,
+    "namespaces": _LIVE["namespaces"],
+    "namespace_count": 2,
+    "namespaces_truncated": False,
+    "index_count": 2,
+    "truncated": False,
+    "changed_during_read": 0,
+    "users": ["shop.app"],
+    "users_truncated": False,
+    "roles": [],
+    "roles_truncated": False,
+    "clients": [
+        {
+            "application": None,
+            "user": None,
+            "connections": 2,
+            "active": 0,
+            "name_cut": False,
+        }
+    ],
+    "clients_truncated": False,
+    "client_connections": 2,
+    "connections_left_out": 3,
+    "members": [
+        {
+            "host": "node-1:27017",
+            "state": "PRIMARY",
+            "arbiter": False,
+            "healthy": True,
+        }
+    ],
+    "last_write": 90,
+}
+
+
+def inventory(*lines: str) -> StepOutcome | None:
+    """Read the outcome of an inventory step that reported some lines.
+
+    :param lines: What the step printed.
+    :return: The outcome, or ``None`` when the step did not finish.
+    """
+    return read_outcome(BackupStepKind.CLUSTER_INVENTORY, _NONCE, "\n".join(lines))
+
+
+class TestInventoryOutcome:
+    """Assert an inventory is the whole of what the query wrote, or no inventory."""
+
+    def test_an_inventory_carries_what_the_query_read(self) -> None:
+        """Keep every field, the namespaces in the form a manifest has them in."""
+        outcome = inventory(
+            report(StepReport.INVENTORY_BEGIN),
+            json.dumps(_INVENTORY),
+            report(StepReport.INVENTORY_END),
+        )
+
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.OK
+        assert isinstance(outcome.summary, ClusterInventoryResult)
+        written = manifest(None, stderr="Error: storage: refused").summary
+        assert isinstance(written, BackupManifestResult)
+        assert outcome.summary.namespaces == written.namespaces
+        assert outcome.summary.model_dump(mode="json", exclude={"namespaces"}) == {
+            "kind": "cluster_inventory",
+            **{key: value for key, value in _INVENTORY.items() if key != "namespaces"},
+        }
+
+    @pytest.mark.parametrize(
+        ("step_report", "reason"),
+        [
+            (StepReport.NO_PRIMARY, HostStepReason.NO_PRIMARY),
+            (StepReport.INVENTORY_UNREADABLE, HostStepReason.INVENTORY_UNREADABLE),
+            (StepReport.INVENTORY_TIMED_OUT, HostStepReason.INVENTORY_TIMED_OUT),
+        ],
+    )
+    def test_a_cluster_that_was_not_read_has_no_inventory(
+        self, step_report: StepReport, reason: HostStepReason
+    ) -> None:
+        """Fail with the reason instead of an inventory without databases."""
+        outcome = inventory(report(step_report))
+
+        assert outcome is not None
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert outcome.reason is reason
+        assert outcome.summary is None
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "{}",
+            json.dumps(_INVENTORY | {"database_count": "secret-text"}),
+            json.dumps(_INVENTORY | {"password": "secret-text"}),
+            json.dumps(_INVENTORY | {"clients": [{"application": "secret-text"}]}),
+        ],
+        ids=["empty", "wrong-type", "another-field", "half-a-client"],
+    )
+    def test_a_line_that_does_not_validate_fails(self, line: str) -> None:
+        """Fail on a line the query should not have written, repeating none of it."""
+        outcome = inventory(
+            report(StepReport.INVENTORY_BEGIN), line, report(StepReport.INVENTORY_END)
+        )
+
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.INVALID_RESULT
+        assert outcome.summary is None
+        assert "secret-text" not in str(outcome.result.detail)
+
+    def test_an_inventory_without_its_end_is_no_outcome(self) -> None:
+        """Read a step killed while it printed as no outcome."""
+        printed = [report(StepReport.INVENTORY_BEGIN), json.dumps(_INVENTORY)]
+
+        assert inventory(*printed) is None
 
 
 @pytest.mark.parametrize("step_kind", list(BACKUP_PARAMS))

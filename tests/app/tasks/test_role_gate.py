@@ -15,10 +15,11 @@
 
 """Define tests for the unsafe-method role gate on the Tasks sub-app."""
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 from fastapi import status
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -26,17 +27,32 @@ from pytest_mock import MockerFixture
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api import deps as api_deps
+from app.core.auth.models import UserRole
 from app.core.celery.deps import get_session as get_celery_beat_session
 from app.core.config import settings
 from app.core.settings_override.constants import TASKS_SETTINGS
 from app.tasks.crud import TaskHistoryManager, TaskManager
 from app.tasks.deps import get_request_executor, get_session
 from app.tasks.execution.models import BaseExecutor
+from app.tasks.execution_request_secrets import (
+    MD5_CHECKSUM_META_KEY,
+    RESTRICTED_OUTPUT_META_KEY,
+    SNIPPET_SOURCE_META_KEY,
+)
 from app.tasks.main import tasks_app
-from app.tasks.models import TaskHistoryStatusEnum, TaskWrite
+from app.tasks.models import (
+    TaskExecutionRequest,
+    TaskHistory,
+    TaskHistoryResponse,
+    TaskHistoryStatusEnum,
+    TaskWrite,
+)
 from tests.app.factories import TaskFactory
+from tests.app.tasks.conftest import stored_execution_request
 
 BEARER_HEADERS = {"Authorization": "Bearer valid_token"}
+SCRIPT_URL = "https://extensions.example.com/artifacts/download/a-token"
+RUN_IDENTIFIERS = {"allocation_id": "a-1", "evaluation_id": "e-1", "job_id": "j-1"}
 SERVICE_TOKEN = "supersecret"
 
 
@@ -309,3 +325,204 @@ def test_the_health_probe_resolves_no_credential(
 
     assert response.status_code == status.HTTP_200_OK
     casdoor_mock.introspect_token.assert_not_awaited()
+
+
+@pytest_asyncio.fixture
+async def restricted_history(
+    session: AsyncSession, created_task_with_history: TaskHistory
+) -> TaskHistory:
+    """Return a finished history whose run was submitted as restricted."""
+    created_task_with_history.status = TaskHistoryStatusEnum.SUCCESS
+    created_task_with_history.execution_request.meta = {
+        **(created_task_with_history.execution_request.meta or {}),
+        RESTRICTED_OUTPUT_META_KEY: True,
+    }
+    event = {"DisplayMessage": f"event naming {SCRIPT_URL}"}
+    created_task_with_history.execution_request.tracking = {
+        **RUN_IDENTIFIERS,
+        "task_states": {"run-script": {"Events": [event]}},
+        "task_logs": {"run-script": {"stdout": "a-line"}},
+        "added_later": "a-value",
+    }
+    created_task_with_history.execution_request.added_later = "a-value"
+    return await TaskHistoryManager.save(
+        session,
+        created_task_with_history,
+        flag_modified_fields=["execution_request"],
+    )
+
+
+#: Every route that answers with what a run printed, wrote or did.
+OUTPUT_ROUTES = ["events", "logs/", "files/", "file/?path=out.txt"]
+
+
+@pytest.fixture
+def executor_with_output(mock_executor: AsyncMock) -> AsyncMock:
+    """Return the mock executor holding one output file."""
+
+    async def content() -> AsyncIterator[bytes]:
+        yield b"content"
+
+    mock_executor.list_files.return_value = {}
+    mock_executor.stream_file = MagicMock(side_effect=lambda *_, **__: content())
+    return mock_executor
+
+
+@pytest.mark.parametrize("route", OUTPUT_ROUTES)
+@pytest.mark.parametrize("role", [UserRole.VIEWER, UserRole.EDITOR])
+def test_restricted_output_is_refused_below_an_admin(
+    bearer_client: TestClient,
+    executor_with_output: AsyncMock,
+    restricted_history: TaskHistory,
+    resolve_casdoor_as_role: Callable[[UserRole], None],
+    role: UserRole,
+    route: str,
+) -> None:
+    """Refuse the output of a restricted run to every role below an admin."""
+    resolve_casdoor_as_role(role)
+
+    response = bearer_client.get(
+        f"/history/{restricted_history.id}/{route}", headers=BEARER_HEADERS
+    )
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+
+
+@pytest.mark.parametrize("route", OUTPUT_ROUTES)
+def test_restricted_output_is_served_to_an_admin(
+    bearer_client: TestClient,
+    executor_with_output: AsyncMock,
+    restricted_history: TaskHistory,
+    resolve_casdoor_as_role: Callable[[UserRole], None],
+    route: str,
+) -> None:
+    """Answer an admin as for any other run."""
+    resolve_casdoor_as_role(UserRole.ADMIN)
+
+    response = bearer_client.get(
+        f"/history/{restricted_history.id}/{route}", headers=BEARER_HEADERS
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+
+
+@pytest.mark.parametrize("route", OUTPUT_ROUTES)
+def test_restricted_output_is_served_to_the_service_principal(
+    bearer_client: TestClient,
+    executor_with_output: AsyncMock,
+    restricted_history: TaskHistory,
+    mocker: MockerFixture,
+    route: str,
+) -> None:
+    """Answer the principal, which reads a step's outcome from its log."""
+    mocker.patch.object(settings, "EXTENSIONS_INTERNAL_TOKEN", SecretStr(SERVICE_TOKEN))
+
+    response = bearer_client.get(
+        f"/history/{restricted_history.id}/{route}",
+        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"},
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", OUTPUT_ROUTES)
+async def test_other_output_is_served_to_a_viewer(
+    bearer_client: TestClient,
+    executor_with_output: AsyncMock,
+    session: AsyncSession,
+    created_task_with_history: TaskHistory,
+    resolve_casdoor_as_role: Callable[[UserRole], None],
+    route: str,
+) -> None:
+    """Leave the output of a run without the mark readable by any role."""
+    created_task_with_history.status = TaskHistoryStatusEnum.SUCCESS
+    history = await TaskHistoryManager.save(session, created_task_with_history)
+    resolve_casdoor_as_role(UserRole.VIEWER)
+
+    response = bearer_client.get(
+        f"/history/{history.id}/{route}", headers=BEARER_HEADERS
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+
+
+def test_a_restricted_run_itself_stays_readable(
+    bearer_client: TestClient,
+    restricted_history: TaskHistory,
+    resolve_casdoor_as_role: Callable[[UserRole], None],
+) -> None:
+    """Serve a viewer the run's status, which is not its output."""
+    resolve_casdoor_as_role(UserRole.VIEWER)
+
+    response = bearer_client.get(
+        f"/history/{restricted_history.id}", headers=BEARER_HEADERS
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["status"] == TaskHistoryStatusEnum.SUCCESS.value
+
+
+#: Each route that answers with a run, the role that reads it there and the run's status.
+RUN_ROUTES = [
+    ("GET", "/history/{id}", UserRole.VIEWER, TaskHistoryStatusEnum.FAILED),
+    ("GET", "/history/", UserRole.VIEWER, TaskHistoryStatusEnum.FAILED),
+    ("GET", "/history-task/history/", UserRole.VIEWER, TaskHistoryStatusEnum.FAILED),
+    ("POST", "/history/{id}/sync/", UserRole.ADMIN, TaskHistoryStatusEnum.FAILED),
+    ("POST", "/history/{id}/stop/", UserRole.ADMIN, TaskHistoryStatusEnum.RUNNING),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reference",
+    [{}, {SNIPPET_SOURCE_META_KEY: SCRIPT_URL, MD5_CHECKSUM_META_KEY: "0" * 32}],
+    ids=["no-script", "script"],
+)
+@pytest.mark.parametrize(
+    ("method", "path", "role", "run_status"),
+    RUN_ROUTES,
+    ids=["detail", "list", "task-list", "sync", "stop"],
+)
+async def test_a_restricted_run_publishes_what_identifies_it(
+    bearer_client: TestClient,
+    mock_executor: AsyncMock,
+    session: AsyncSession,
+    restricted_history: TaskHistory,
+    resolve_casdoor_as_role: Callable[[UserRole], None],
+    method: str,
+    path: str,
+    role: UserRole,
+    run_status: TaskHistoryStatusEnum,
+    reference: dict[str, str],
+) -> None:
+    """Publish the run's identifiers alone, and leave the stored run as it is."""
+    resolve_casdoor_as_role(role)
+    await session.refresh(restricted_history, ["execution_request"])
+    published = dict(restricted_history.execution_request.meta)
+    restricted_history.status = run_status
+    restricted_history.execution_request.meta = {**published, **reference}
+    history = await TaskHistoryManager.save(
+        session, restricted_history, flag_modified_fields=["execution_request"]
+    )
+    history_id = history.id
+    stored = await stored_execution_request(session, history_id)
+    assert stored["added_later"] == "a-value"
+    mock_executor.stop_task.side_effect = lambda _session, stopped: stopped
+
+    response = bearer_client.request(
+        method, path.format(id=history_id), headers=BEARER_HEADERS
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert SCRIPT_URL not in response.text
+    body = response.json()
+    (served,) = body.get("items", [body])
+    assert served["id"] == history_id
+    request = served["execution_request"]
+    assert request.keys() == TaskExecutionRequest.model_fields.keys()
+    assert request["tracking"] == RUN_IDENTIFIERS
+    assert request["meta"] == published
+    again = TaskHistoryResponse.model_validate(served).execution_request
+    assert again.model_dump(mode="json") == request
+    assert await stored_execution_request(session, history_id) == stored

@@ -215,6 +215,8 @@ class ScanProfile(StrEnum):
     PBM_CONFIGURE_CHECK = "pbm.configure_check"
     BACKUP_RUN_CHECK = "backup.run_check"
     BACKUP_DELETE_CHECK = "backup.delete_check"
+    RESTORE_CHECK_CHECK = "restore.check_check"
+    RESTORE_RUN_CHECK = "restore.run_check"
 
     @classmethod
     def observation_profiles(cls) -> frozenset[ScanProfile]:

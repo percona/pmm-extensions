@@ -27,7 +27,8 @@ from sqlmodel import col
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.requests import Request
 
-from app.api.deps import CurrentUserID
+from app.api.deps import CurrentUser, CurrentUserID, SERVICE_PRINCIPAL_ID
+from app.core.auth.exceptions import HTTPForbiddenException
 from app.core.db import ListQuery, make_list_query_dep
 from app.core.exceptions import (
     HTTPBadRequestException,
@@ -42,6 +43,7 @@ from app.tasks.db import get_async_session_maker
 from app.tasks.execution.executors.celery.models import CeleryExecutor
 from app.tasks.execution.models import BaseExecutor
 from app.tasks.execution.nomad_lifecycle import normalize_nomad_config_value
+from app.tasks.execution_request_secrets import RESTRICTED_OUTPUT_META_KEY
 from app.tasks.models import (
     normalize_requirements_meta,
     Task,
@@ -353,6 +355,34 @@ async def get_task_history_with_task(
 
 
 TaskHistoryWithTaskDep = Annotated[TaskHistory, Depends(get_task_history_with_task)]
+
+
+async def get_task_history_with_readable_output(
+    task_history: TaskHistoryWithTaskDep, user: CurrentUser
+) -> TaskHistory:
+    """Return a task history whose output the caller may read.
+
+    Any authenticated user may, unless the run was submitted with
+    :data:`~app.tasks.execution_request_secrets.RESTRICTED_OUTPUT_META_KEY`.
+
+    :param task_history: The task history, with its task.
+    :param user: The authenticated caller.
+    :return: The task history.
+    :raises HTTPForbiddenException: When the run's output is restricted and the caller
+        is neither an admin nor the service principal.
+    """
+    if (
+        RESTRICTED_OUTPUT_META_KEY in (task_history.execution_request.meta or {})
+        and user.id != SERVICE_PRINCIPAL_ID
+        and not user.is_admin
+    ):
+        raise HTTPForbiddenException
+    return task_history
+
+
+TaskHistoryOutputDep = Annotated[
+    TaskHistory, Depends(get_task_history_with_readable_output)
+]
 
 
 def get_logs_offsets(request: Request) -> defaultdict[str, dict[str, int]]:

@@ -50,19 +50,31 @@ from urllib.parse import quote, urlsplit
 import pytest
 from pydantic import SecretStr
 
+from app.extensions.apps.om_backup.dispatch import STEP_TIMEOUTS_S
 from app.extensions.apps.om_backup.models import (
     BackupManifestResult,
     BackupStepKind,
+    ClusterInventoryResult,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
     HostStepReason,
+    LiveInventoryDocument,
     LiveManifestDocument,
+    MAX_SETTLED_COMMANDS,
     NamespacesSource,
+    PbmAgentAction,
+    PbmAgentRestartResult,
     PbmAgentsResult,
     PbmDescribeBackupResult,
     PbmFsCheckResult,
     PbmInstallResult,
+    PbmRestoreStartResult,
+    PbmRunningOperation,
     PbmStatusResult,
+    RestoreStateResult,
+    RoleGrant,
+    RolesMode,
+    WriteBlockAction,
 )
 from app.extensions.apps.om_backup.outcome import (
     read_command_times,
@@ -72,6 +84,7 @@ from app.extensions.apps.om_backup.outcome import (
 from app.extensions.apps.om_backup.scripts import (
     _AGENT_BINARY,
     _AGENT_ENVIRONMENT_FILES,
+    _ARCHIVE_READ_WAIT_S,
     _FS_CHECK_HEAD,
     _FS_CHECK_PATH,
     _FS_CHECK_PREFIX,
@@ -91,24 +104,47 @@ from app.extensions.apps.om_backup.scripts import (
     _FS_PID_VAR,
     _FS_UMASK_VAR,
     _FS_UNIT_PROPERTIES,
-    _MANIFEST_MAX,
+    _INVENTORY_QUERY,
+    _INVENTORY_READ_MAX_MS,
+    _LAG_WAIT_S,
+    _LOCKS_QUERY,
+    _LOCKS_READ_MAX_S,
+    _LOGIN_PAUSE_MS,
+    _LOGIN_QUERY,
     _MANIFEST_QUERY,
+    _NAMES_MAX,
     _OUTPUT_MAX,
+    _RESTART_READY_QUERY,
+    _RESTORE_READY_QUERY,
+    _RESTORE_STATE_QUERY,
     _RESYNC_QUERY,
+    _USER_QUERY,
+    _WITHDRAW_QUERY,
+    _WRITE_BLOCK_QUERY,
+    build_agent_restart_script,
     build_agents_script,
     build_backup_start_script,
+    build_cluster_inventory_script,
     build_config_apply_script,
     build_delete_backup_script,
     build_describe_backup_script,
     build_fs_check_script,
     build_install_script,
     build_manifest_script,
+    build_restore_start_script,
+    build_restore_state_script,
     build_status_script,
     build_uninstall_script,
+    build_user_login_script,
+    build_users_upsert_script,
+    build_withdraw_script,
+    build_write_block_script,
     connection_uri,
     DROP_IN_PATH,
+    MANIFEST_MAX,
     PBM_USER,
     REPORT_PREFIX,
+    STARTS_DIR,
     StepReport,
 )
 from app.extensions.apps.om_inventory.payload import probe
@@ -117,8 +153,10 @@ from app.extensions.apps.shared.om.pbm import (
     parse_describe_backup,
     parse_status,
     PBM_KNOWN_ERRORS,
+    PBM_UNRECORDED_RESTORE,
     PbmBackupErrorCode,
     PbmKnownError,
+    PbmRestoreErrorCode,
 )
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
 from app.extensions.apps.shared.om.step_contract import StepResultKind
@@ -127,13 +165,19 @@ from tests.app.extensions.apps.om_backup.conftest import (
     BACKUP_NAME,
     CHECK_ID,
     CHECK_TOKEN,
+    COMMAND_ID,
     CONFIG_DOCUMENT,
     FS_CHECK_STEPS,
     KEY_ID,
     LAST_WRITE_TS,
+    RESTORE_NAME,
     SECRET_KEY,
+    SEND_BEFORE,
     START_TS,
     STORAGE_PATH,
+    USER_NAME,
+    USER_PASSWORD,
+    USER_STEPS,
 )
 
 _NONCE = "0a1b2c3d4e5f"
@@ -216,7 +260,28 @@ _STUBS = {
         'case "$1" in\n'
         '  --version) printf "systemd %s (%s.1)\\n+PAM\\n" "$STUB_SYSTEMD" '
         '"$STUB_SYSTEMD" ;;\n'
+        "  kill)\n"
+        '    [ -z "${STUB_KILL_FAILS:-}" ] || exit 1\n'
+        '    rm -rf -- "$STUB_PROC/4242"\n'
+        '    printf 0 > "$STUB_CAPTURE/agent-pid" ;;\n'
+        "  start)\n"
+        '    [ -z "${STUB_START_FAILS:-}" ] || exit 1\n'
+        '    mkdir -p -- "$STUB_PROC/5151"\n'
+        '    printf "5151 (pbm-agent) S %s 900\\n" "$(printf "%018d" 0 | sed "s/./0 /g")" '
+        '> "$STUB_PROC/5151/stat"\n'
+        '    printf 5151 > "$STUB_CAPTURE/agent-pid" ;;\n'
         '  show) case "$*" in\n'
+        "    *ExecMainStart*)\n"
+        '      now=$(cat "$STUB_CAPTURE/agent-pid" 2>/dev/null || echo "${STUB_MAIN_PID-4242}")\n'
+        "      state=active sub=running stamp='Sat 2026-12-26 09:41:11 UTC' order=1000\n"
+        '      if [ "$now" = 0 ]; then state=failed sub=failed; fi\n'
+        '      if [ "$now" = 5151 ]; then\n'
+        "        stamp='Sat 2026-12-26 10:04:32 UTC' order=${STUB_NEW_ORDER:-2000}\n"
+        "      fi\n"
+        '      printf "MainPID=%s\\nActiveState=%s\\nSubState=%s\\n" "$now" "$state" "$sub"\n'
+        '      printf "User=%s\\n" "${STUB_USER-pbm}"\n'
+        '      printf "ExecMainStartTimestamp=%s\\n" "$stamp"\n'
+        '      printf "ExecMainStartTimestampMonotonic=%s\\n" "$order" ;;\n'
         "    *ActiveState*)\n"
         '      [ -z "${STUB_UNIT_FAILS:-}" ] || exit 1\n'
         '      put MainPID "$(main_pid)"\n'
@@ -253,11 +318,12 @@ _STUBS = {
         "exit 2\n"
     ),
     "id": (
-        "user=${!#} own=\n"
-        "while IFS=: read -r name _ _ gid _; do\n"
-        '  if [ "$name" = "$user" ]; then own=$gid; fi\n'
+        "user=${!#} own= uid=\n"
+        "while IFS=: read -r name _ number gid _; do\n"
+        '  if [ "$name" = "$user" ]; then own=$gid uid=$number; fi\n'
         'done <<<"$STUB_PASSWD_DB"\n'
         '[ -n "$own" ] || exit 1\n'
+        'if [ "$1" = -u ]; then printf "%s\\n" "$uid"; exit; fi\n'
         "listed=$own\n"
         "while IFS=: read -r name _ gid members; do\n"
         '  if [ "$gid" = "$own" ]; then own_name=$name; continue; fi\n'
@@ -277,11 +343,23 @@ _STUBS = {
         '  decrypt) [ -z "${STUB_DECRYPT_FAILS:-}" ] && cat -- "$3" ;;\n'
         "esac\n"
     ),
+    "date": (
+        'if [ "$*" != +%s ] || [ -z "${STUB_CLOCK:-}" ]; then\n'
+        '  exec /usr/bin/date "$@"\n'
+        "fi\n"
+        'read -r -a clock <<<"$STUB_CLOCK"\n'
+        'reading=$(cat "$STUB_CAPTURE/clock" 2>/dev/null || echo 0)\n'
+        'printf "%s" "$((reading + 1))" > "$STUB_CAPTURE/clock"\n'
+        'printf "%s\\n" "${clock[reading]:-${clock[-1]}}"\n'
+    ),
+    "sync": 'exit "${STUB_SYNC_RC:-0}"\n',
     "install": (
         'if [ "$1" != "-d" ]; then\n'
         '  args=("$@")\n'
         '  cp -- "${args[-2]}" "$STUB_CAPTURE/$(basename -- "${args[-1]}")"\n'
+        "  exit\n"
         "fi\n"
+        'for path; do case $path in */var/lib/*) mkdir -p -- "$path" || exit ;; esac; done\n'
     ),
     "dpkg-query": (
         '[ -n "${STUB_INSTALLED:-}" ] || exit 1\n'
@@ -303,10 +381,12 @@ _STUBS = {
     "mongosh": (
         'printf "%s" "$OM_QUERY_URI" > "$STUB_CAPTURE/mongosh-uri"\n'
         'printf "%s" "$HOME" > "$STUB_CAPTURE/mongosh-home"\n'
+        'printf "%s" "${OM_QUERY_PASSWORD-}" > "$STUB_CAPTURE/mongosh-password"\n'
         "query=${!#}\n"
         'cp --preserve=mode -- "$query" "$STUB_CAPTURE/${query##*/}"\n'
         'printf "Connecting to: %s\\n" "$OM_QUERY_URI"\n'
         'printf "MongoServerError: bad auth %s\\n" "$OM_QUERY_URI" >&2\n'
+        'if [ -n "${STUB_MONGOSH_HANGS:-}" ]; then exec /usr/bin/sleep 30; fi\n'
         'if [ -n "${STUB_MONGOSH_WRITES:-}" ]; then\n'
         '  printf "%s\\n" "$STUB_MONGOSH_WRITES" > "$OM_QUERY_OUT"\n'
         "fi\n"
@@ -317,7 +397,18 @@ _STUBS = {
         "  logs)\n"
         '    printf "%s\\n" "${STUB_RESYNC_LOG-}"\n'
         '    exit "${STUB_RESYNC_LOG_RC:-0}" ;;\n'
-        "  status | backup | describe-backup | delete-backup)\n"
+        "  status | backup | restore | describe-backup | delete-backup)\n"
+        '    if [[ -n "${STUB_STATUS_ERROR:-}" && "$*" = "status -o json" ]]; then\n'
+        '      printf "Error: %s\\n" "$STUB_STATUS_ERROR" >&2; exit 1\n'
+        "    fi\n"
+        '    if [[ -n "${STUB_COLLECTIONS:-}" && "$*" = *--with-collections* ]]; then\n'
+        '      if [ -n "${STUB_COLLECTIONS_HANGS:-}" ]; then exec /usr/bin/sleep 30; fi\n'
+        '      printf "%s" "$STUB_COLLECTIONS"\n'
+        '      if [ -n "${STUB_COLLECTIONS_PADDED:-}" ]; then\n'
+        f"        printf '%{_OUTPUT_MAX}s' ''\n"
+        "      fi\n"
+        '      exit "${STUB_COLLECTIONS_RC:-0}"\n'
+        "    fi\n"
         '    if [ -n "${STUB_ANSWER_HANGS:-}" ]; then exec /usr/bin/sleep 30; fi\n'
         '    if [ -n "${STUB_ANSWER_KILLS:-}" ]; then kill -KILL 0; fi\n'
         '    if [ -n "${STUB_ANSWER_FILE:-}" ]; then cat -- "$STUB_ANSWER_FILE"; fi\n'
@@ -469,6 +560,7 @@ class StepRun:
     :param capture: Where the ``install``, ``systemd-creds`` and ``mongosh`` stubs put
         what they received.
     :param script: The script's path, which the script removes.
+    :param rendered: The script's text.
     """
 
     returncode: int
@@ -479,6 +571,7 @@ class StepRun:
     descriptors: dict[str, dict[str, str]]
     capture: Path
     script: Path
+    rendered: str
 
 
 def run_step(
@@ -493,7 +586,7 @@ def run_step(
 ) -> StepRun:
     """Run one step's rendered script against the stubs, with ``/etc`` moved.
 
-    ``/proc`` moves too, the ``PATH`` in the check's clean environment holds only
+    ``/proc`` and ``/var/lib`` move too, the ``PATH`` in the check's clean environment holds only
     :data:`_FS_CHECK_COMMANDS` and :data:`_FS_CHECK_STARTERS`, and the script reads its
     standard input from an empty pipe. A check that calls any other program fails.
 
@@ -520,6 +613,7 @@ def run_step(
         "STUB_PASSWD_DB": _PASSWD_DB,
         "STUB_GROUP_DB": _GROUP_DB,
         "STUB_ALL_CAPS": _ALL_CAPS,
+        "STUB_PROC": str(root / "proc"),
         **(env or {}),
         **stub_env,
     }
@@ -555,6 +649,7 @@ def run_step(
     moved = (
         rendered.replace("/etc/", f"{root}/etc/")
         .replace("/proc/", f"{root}/proc/")
+        .replace("/var/lib/", f"{root}/var/lib/")
         .replace(_FS_CHECK_PATH, str(check_bin))
         .replace(
             "<<'OM_FS_CHECK' || true\nset -euo pipefail\n",
@@ -591,6 +686,7 @@ def run_step(
         },
         capture=capture,
         script=script,
+        rendered=moved,
     )
 
 
@@ -607,11 +703,13 @@ def step_secret(body: str) -> SecretStr | None:
     """Return the secret the runner hands a body, when the body reads one.
 
     :param body: The step body.
-    :return: The configuration for the configure step, the connection string for
-        the install step, else ``None``.
+    :return: The configuration for the configure step, the user's password for a user
+        step, the connection string for another step that reads one, else ``None``.
     """
     if CREDENTIAL_VAR not in body:
         return None
+    if body in {RESTORE_BODIES[step_kind] for step_kind in USER_STEPS}:
+        return SecretStr(USER_PASSWORD)
     if body == apply_body():
         return SecretStr(CONFIG_DOCUMENT)
     return connection_uri(SecretStr(_PASSWORD), _PORT)
@@ -723,6 +821,45 @@ BACKUP_BODIES: Mapping[BackupStepKind, str] = {
 }
 
 
+#: Each restore step's body, for the test restore.
+RESTORE_BODIES: Mapping[BackupStepKind, str] = {
+    BackupStepKind.PBM_RESTORE_START: build_restore_start_script(
+        nonce=_NONCE,
+        name=BACKUP_NAME,
+        settled_commands=[COMMAND_ID],
+        send_before=SEND_BEFORE,
+    ),
+    BackupStepKind.RESTORE_STATE: build_restore_state_script(
+        nonce=_NONCE, name=RESTORE_NAME
+    ),
+    BackupStepKind.PBM_RESTORE_WITHDRAW: build_withdraw_script(
+        nonce=_NONCE, name=RESTORE_NAME
+    ),
+    BackupStepKind.PBM_AGENT_RESTART: build_agent_restart_script(
+        nonce=_NONCE, action=PbmAgentAction.RESTART, settled_commands=[COMMAND_ID]
+    ),
+    BackupStepKind.WRITE_BLOCK: build_write_block_script(
+        nonce=_NONCE, action=WriteBlockAction.ON, own_login=False, read_only=False
+    ),
+    BackupStepKind.USERS_UPSERT: build_users_upsert_script(
+        nonce=_NONCE,
+        username=USER_NAME,
+        roles=[RoleGrant(role="readWrite", db="shop")],
+        roles_mode=RolesMode.ADD,
+    ),
+    BackupStepKind.USER_LOGIN: build_user_login_script(
+        nonce=_NONCE, username=USER_NAME
+    ),
+}
+#: The bodies that differ by what they were asked for.
+_AGENT_READ_BODY = build_agent_restart_script(
+    nonce=_NONCE, action=PbmAgentAction.READ, settled_commands=[]
+)
+_OWN_LOGIN_BODY = build_write_block_script(
+    nonce=_NONCE, action=WriteBlockAction.OFF, own_login=True, read_only=False
+)
+
+
 def every_body() -> list[str]:
     """Render every step's body, on every OS.
 
@@ -732,9 +869,13 @@ def every_body() -> list[str]:
         *(install_body(os_) for os_ in OperatingSystem),
         *(build_uninstall_script(nonce=_NONCE, os_=os_) for os_ in OperatingSystem),
         build_agents_script(nonce=_NONCE),
+        build_cluster_inventory_script(nonce=_NONCE),
         apply_body(),
         *(check_body(step_kind, Path(STORAGE_PATH)) for step_kind in FS_CHECK_STEPS),
         *BACKUP_BODIES.values(),
+        *RESTORE_BODIES.values(),
+        _AGENT_READ_BODY,
+        _OWN_LOGIN_BODY,
     ]
 
 
@@ -796,20 +937,27 @@ class TestEveryStep:
                 build_uninstall_script(nonce=_NONCE, os_=OperatingSystem.UBUNTU),
             ),
             (BackupStepKind.PBM_AGENTS, build_agents_script(nonce=_NONCE)),
+            (
+                BackupStepKind.CLUSTER_INVENTORY,
+                build_cluster_inventory_script(nonce=_NONCE),
+            ),
             (BackupStepKind.PBM_CONFIG_APPLY, apply_body()),
             *(
                 (step_kind, check_body(step_kind, Path(STORAGE_PATH)))
                 for step_kind in FS_CHECK_STEPS
             ),
             *BACKUP_BODIES.items(),
+            *RESTORE_BODIES.items(),
         ],
         ids=[
             "install",
             "uninstall",
             "agents",
+            "inventory",
             "apply",
             *FS_CHECK_STEPS,
             *BACKUP_BODIES,
+            *RESTORE_BODIES,
         ],
     )
     def test_temporary_files_live_on_the_run_tmpfs_and_go(
@@ -828,15 +976,21 @@ class TestEveryStep:
     def test_a_member_without_a_run_tmpfs_fails_closed(
         self, tmp_path: Path, body: str
     ) -> None:
-        """Report the missing tmpfs and stop before writing or running anything."""
+        """Report the missing tmpfs and stop before writing or running anything.
+
+        Only the start of a restore looks before that whether it is a repeat.
+        """
         run = run_step(
             tmp_path, body, secret=step_secret(body), STUB_FS_TYPE="ext2/ext3"
         )
 
         assert run.returncode != 0
         assert f"{REPORT_PREFIX}:{_NONCE}:no_tmpfs" in run.stdout.splitlines()
+        starts = str(STARTS_DIR) in body
+        first = ["install", "install", "install", "date"] if starts else []
         assert [line.split()[0] for line in run.argv.splitlines()] == [
             "timeout",
+            *first,
             "stat",
         ]
         assert not (tmp_path / "work").exists()
@@ -4151,6 +4305,10 @@ _STATUS_ANSWER = (
     '{"backups":{"type":"S3","path":"s3://bucket.internal","snapshot":[]},'
     '"cluster":[],"pitr":{"conf":false,"run":false},"running":{}}'
 )
+#: The status of a cluster that deletes a backup.
+_DELETE_RUNS = _STATUS_ANSWER.replace(
+    '"running":{}', f'"running":{{"type":"delete","opID":"{COMMAND_ID}"}}'
+)
 #: The line the manifest's query writes for a member with one collection.
 _MANIFEST_LINE = json.dumps(
     {
@@ -4248,6 +4406,141 @@ class TestBackupStepsRun:
         printed = run.argv + run.stdout + run.stderr
         assert not any(form in printed for form in secret_forms())
 
+    @pytest.mark.parametrize(
+        ("answer", "stub", "read", "stalled"),
+        [
+            (_DELETE_RUNS, {}, True, True),
+            (_DELETE_RUNS, {"STUB_MONGOSH_RC": "1"}, True, False),
+            (_DELETE_RUNS, {"STUB_MONGOSH_WRITES": ""}, True, False),
+            (_DELETE_RUNS, {"STUB_MONGOSH_WRITES": _URI}, True, False),
+            (_STATUS_ANSWER, {}, False, None),
+        ],
+        ids=["read", "failed", "nothing-written", "withheld", "idle"],
+    )
+    def test_a_status_reads_the_locks_of_a_running_operation(
+        self,
+        tmp_path: Path,
+        answer: str,
+        stub: dict[str, str],
+        *,
+        read: bool,
+        stalled: bool | None,
+    ) -> None:
+        """Report a stalled operation, and fail nothing when its locks are not read."""
+        lock = {"id": COMMAND_ID, "type": "delete", "heartbeat_at": 900}
+        locks = json.dumps({"cluster_time": 1000, "locks": [lock]})
+
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            **{"STUB_ANSWER": answer, "STUB_MONGOSH_WRITES": locks} | stub,
+        )
+
+        assert run.returncode == 0
+        assert (run.capture / "mongosh-uri").exists() is read
+        summary = backup_outcome(run, BackupStepKind.PBM_STATUS).summary
+        assert isinstance(summary, PbmStatusResult)
+        assert (summary.running and summary.running.stalled) is stalled
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    @pytest.mark.parametrize(
+        ("heartbeat_at", "stalled"), [(900, True), (995, False), (None, False)]
+    )
+    def test_a_status_reports_a_restore_without_a_record(
+        self, tmp_path: Path, heartbeat_at: int | None, *, stalled: bool
+    ) -> None:
+        """Read the rest of the status, and the restore from its lock."""
+        lock = {"id": COMMAND_ID, "type": "restore", "heartbeat_at": heartbeat_at}
+        locks = json.dumps({"cluster_time": 1000, "locks": [lock]})
+
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            STUB_STATUS_ERROR=PBM_UNRECORDED_RESTORE,
+            STUB_ANSWER=_STATUS_ANSWER.replace(',"running":{}', ""),
+            STUB_MONGOSH_WRITES="" if heartbeat_at is None else locks,
+        )
+
+        assert run.returncode == 0
+        assert _pbm_commands(run)[:2] == [
+            "pbm status -o json",
+            "pbm status -s cluster -s pitr -s backups -o json",
+        ]
+        summary = backup_outcome(run, BackupStepKind.PBM_STATUS).summary
+        assert isinstance(summary, PbmStatusResult)
+        assert summary.running == PbmRunningOperation(
+            type="restore", name=None, stalled=stalled
+        )
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "get status of running: get restore info: get: no server",
+            "get status of running: get backup info: get backup meta: not found",
+            f"{PBM_UNRECORDED_RESTORE} {_URI}",
+        ],
+        ids=["not-read", "backup", "more-text"],
+    )
+    def test_any_other_failed_status_stays_a_failure(
+        self, tmp_path: Path, error: str
+    ) -> None:
+        """Read nothing again, and fail without PBM's text."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            STUB_STATUS_ERROR=error,
+            STUB_ANSWER=_STATUS_ANSWER,
+        )
+
+        assert run.returncode == 1
+        assert _pbm_commands(run) == ["pbm status -o json"]
+        outcome = backup_outcome(run, BackupStepKind.PBM_STATUS)
+        assert outcome.reason == HostStepReason.PBM_UNREAD
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    def test_a_restore_without_a_record_does_not_hide_a_later_failure(
+        self, tmp_path: Path
+    ) -> None:
+        """Fail when the rest of the status cannot be read either."""
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.PBM_STATUS,
+            STUB_STATUS_ERROR=PBM_UNRECORDED_RESTORE,
+            STUB_ANSWER_RC="1",
+            STUB_ANSWER_ERROR="Error: connect to mongodb",
+        )
+
+        assert run.returncode == 1
+        outcome = backup_outcome(run, BackupStepKind.PBM_STATUS)
+        assert outcome.reason == HostStepReason.PBM_UNREAD
+
+    def test_a_status_does_not_wait_for_locks_that_do_not_come(
+        self, tmp_path: Path
+    ) -> None:
+        """Kill the query after its time and report the status without the locks."""
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+        body = build_status_script(nonce=_NONCE)
+        wait = f"seq 1 {_LOCKS_READ_MAX_S}"
+        assert body.count(wait) == 1
+
+        run = run_step(
+            tmp_path,
+            body.replace(wait, "seq 1 2"),
+            STUB_ANSWER=_DELETE_RUNS,
+            STUB_MONGOSH_HANGS="1",
+        )
+
+        assert run.returncode == 0
+        summary = backup_outcome(run, BackupStepKind.PBM_STATUS).summary
+        assert isinstance(summary, PbmStatusResult)
+        assert summary.running == PbmRunningOperation(
+            type="delete", name=None, stalled=False
+        )
+
     @pytest.mark.parametrize("step_kind", list(BACKUP_BODIES))
     def test_bash_keeps_its_own_files_in_the_private_directory(
         self, step_kind: BackupStepKind
@@ -4258,6 +4551,57 @@ class TestBackupStepsRun:
 
         assert not any("<<" in line for line in lines[:moved])
         assert not any("$uri" in line for line in lines[:moved])
+
+    @pytest.mark.parametrize(
+        ("stub", "runs", "namespaces"),
+        [
+            ({}, ["with"], ["shop.orders"]),
+            ({"STUB_COLLECTIONS_RC": "1"}, ["with", "without"], None),
+            ({"STUB_COLLECTIONS_HANGS": "1"}, ["with", "without"], None),
+            ({"STUB_COLLECTIONS_PADDED": "1"}, ["with", "without"], None),
+        ],
+        ids=["read", "failed", "slow", "too-long"],
+    )
+    def test_a_describe_reads_the_namespaces_when_it_can(
+        self,
+        tmp_path: Path,
+        stub: dict[str, str],
+        runs: list[str],
+        namespaces: list[str] | None,
+    ) -> None:
+        """Describe the backup without its namespaces when its files are not read."""
+        commands = {
+            "with": f"pbm describe-backup {BACKUP_NAME} --with-collections -o json",
+            "without": f"pbm describe-backup {BACKUP_NAME} -o json",
+        }
+        replset = {"name": "rs0", "status": "done", "node": "node-1:27017"}
+        described = {"name": BACKUP_NAME, "status": "done", "type": "logical"}
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+        body = build_describe_backup_script(
+            nonce=_NONCE, name=BACKUP_NAME, with_namespaces=True
+        )
+        wait = f"seq 1 {_ARCHIVE_READ_WAIT_S}"
+        assert body.count(wait) == 1
+
+        run = run_step(
+            tmp_path,
+            body.replace(wait, "seq 1 2"),
+            STUB_ANSWER=json.dumps(described | {"replsets": [replset]}),
+            STUB_COLLECTIONS=json.dumps(
+                described | {"replsets": [replset | {"collections": ["shop.orders"]}]}
+            ),
+            **stub,
+        )
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == [commands[command] for command in runs]
+        summary = backup_outcome(run, BackupStepKind.PBM_DESCRIBE_BACKUP).summary
+        assert isinstance(summary, PbmDescribeBackupResult)
+        assert summary.name == BACKUP_NAME
+        listed = summary.namespaces
+        assert (listed and [entry.ns for entry in listed]) == namespaces
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
 
     def test_a_status_reads_whether_the_storage_was_initialized(
         self, tmp_path: Path
@@ -4764,13 +5108,155 @@ class TestBackupStepsRun:
         )
         assert f"OM_QUERY_SINCE={START_TS}" in environment.splitlines()
         assert f"OM_QUERY_LAST={LAST_WRITE_TS}" in environment.splitlines()
+        assert f"OM_QUERY_NAME={BACKUP_NAME}" in environment.splitlines()
 
 
-#: Stand-ins for what the manifest's query uses of ``mongosh``: databases, their
-#: collections and an oplog, whose reads apply their filter and projection as the server
-#: does, and which fails its bounded read with ``world.oplog_error`` when that is set.
+#: What an inventory's query writes for a primary with one database and one client.
+INVENTORY: dict[str, Any] = {
+    "member": "node-1:27017",
+    "replica_set": "rs0",
+    "read_started_at": 100,
+    "read_ended_at": 101,
+    "mongodb_version": "7.0.50-26",
+    "fcv": "7.0",
+    "fcv_target": None,
+    "databases": [{"name": "shop", "size": 4096}],
+    "database_count": 1,
+    "databases_truncated": False,
+    "namespaces": [],
+    "namespace_count": 0,
+    "namespaces_truncated": False,
+    "index_count": 0,
+    "truncated": False,
+    "changed_during_read": 0,
+    "users": ["shop.app"],
+    "users_truncated": False,
+    "roles": [],
+    "roles_truncated": False,
+    "clients": [
+        {
+            "application": "orders",
+            "user": "shop.app",
+            "connections": 2,
+            "active": 0,
+            "name_cut": False,
+        }
+    ],
+    "clients_truncated": False,
+    "client_connections": 2,
+    "connections_left_out": 3,
+    "members": [
+        {
+            "host": "node-1:27017",
+            "state": "PRIMARY",
+            "arbiter": False,
+            "healthy": True,
+        }
+    ],
+    "last_write": None,
+}
+
+
+def run_inventory(tmp_path: Path, **stub: str) -> StepRun:
+    """Run the inventory step on a member holding the connection string.
+
+    :param tmp_path: The test's temporary directory.
+    :param stub: ``STUB_*`` variables steering the stubs.
+    :return: What the run left behind.
+    """
+    store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+    return run_step(tmp_path, build_cluster_inventory_script(nonce=_NONCE), **stub)
+
+
+class TestClusterInventoryRuns:
+    """Run the inventory step for real against a stubbed ``mongosh``."""
+
+    def test_only_mongosh_runs_and_gets_the_string(self, tmp_path: Path) -> None:
+        """Read the cluster with one ``mongosh``, the string in its environment alone."""
+        run = run_inventory(tmp_path, STUB_MONGOSH_WRITES=json.dumps(INVENTORY))
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == []
+        holding = {
+            name.split(".")[1]
+            for name, text in run.environments.items()
+            if _ENCODED in text
+        }
+        assert holding == {"mongosh"}
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+        summary = backup_outcome(run, BackupStepKind.CLUSTER_INVENTORY).summary
+        assert isinstance(summary, ClusterInventoryResult)
+        assert (summary.member, summary.read_started_at) == ("node-1:27017", 100)
+
+    @pytest.mark.parametrize(
+        ("stub", "reason"),
+        [
+            ({"STUB_MONGOSH_WRITES": "no_primary"}, HostStepReason.NO_PRIMARY),
+            ({"STUB_MONGOSH_WRITES": "timed_out"}, HostStepReason.INVENTORY_TIMED_OUT),
+            ({"STUB_MONGOSH_RC": "1"}, HostStepReason.INVENTORY_UNREADABLE),
+            ({}, HostStepReason.INVENTORY_UNREADABLE),
+        ],
+        ids=["no-primary", "timed-out", "mongosh-failed", "nothing-written"],
+    )
+    def test_a_cluster_that_is_not_read_fails(
+        self, tmp_path: Path, stub: dict[str, str], reason: HostStepReason
+    ) -> None:
+        """Fail with the reason and no result, never with an empty inventory."""
+        run = run_inventory(tmp_path, **stub)
+
+        outcome = backup_outcome(run, BackupStepKind.CLUSTER_INVENTORY)
+        assert run.returncode == 1
+        assert outcome.reason is reason
+        assert outcome.summary is None
+
+    def test_an_inventory_holding_the_password_is_withheld(
+        self, tmp_path: Path
+    ) -> None:
+        """Print nothing of a document in which a name repeats the password."""
+        client = INVENTORY["clients"][0] | {"application": _ENCODED}
+        line = json.dumps(INVENTORY | {"clients": [client]})
+
+        run = run_inventory(tmp_path, STUB_MONGOSH_WRITES=line)
+
+        assert "node-1" not in run.stdout
+        assert not any(form in run.stdout for form in secret_forms())
+        outcome = backup_outcome(run, BackupStepKind.CLUSTER_INVENTORY)
+        assert outcome.reason is HostStepReason.INVALID_RESULT
+
+
+#: Stand-ins for what the queries use of ``mongosh``: databases, their collections, users
+#: and roles, an oplog, whose reads apply their filter and projection as the server does,
+#: and which fails its bounded read with ``world.oplog_error`` when that is set, the
+#: operations ``$currentOp`` lists, in a pipeline whose stages follow their arguments, and
+#: the answers of a replica set's commands. Each ``hello`` answers with the next of
+#: ``world.hellos``, a database listed again has ``world.later``'s collections, and
+#: ``world.unreachable`` names the connection option whose connections fail. With
+#: ``world.late`` set, every timer has already run out. The member has applied its
+#: oplog, or up to the next time of ``world.applied`` at each ``hello``. ``world.pbm`` holds
+#: PBM's collections, in which ``{"$t": 5}`` is a timestamp; ``world.mode`` is the write
+#: block's; the logins fail with ``world.auth_error``, each with its own when that is a
+#: list; and what a query changed or logged in as, and a wait of more than a second, goes
+#: to a file beside the world's.
 _MONGOSH_FAKE = """{
-const world = JSON.parse(require("fs").readFileSync(process.env.FAKE_WORLD, "utf8"));
+const fs = require("fs");
+const world = JSON.parse(fs.readFileSync(process.env.FAKE_WORLD, "utf8"),
+  (_, value) => (value?.$t === undefined ? value
+    : {t: value.$t, getHighBitsUnsigned: () => value.$t}));
+const done = (what) => fs.appendFileSync(process.env.FAKE_WORLD + ".done",
+  JSON.stringify(what) + "\\n");
+const failed = (code) => Object.assign(new Error("a-literal"), {code: code});
+let timers = 0;
+globalThis.setTimeout = (act) => {
+  if (world.late) act();
+  timers += 1;
+};
+globalThis.clearTimeout = () => { timers -= 1; };
+globalThis.sleep = (ms) => {
+  if (ms > 1000) done({slept: ms});
+  else if (ms !== 1000) process.exit(9);
+};
+process.on("exit", (code) => { if (timers) process.exitCode = code || 9; });
 globalThis.EJSON = {stringify: (value) => JSON.stringify(value)};
 globalThis.Timestamp = ({t}) => ({t: t, getHighBitsUnsigned: () => t});
 const at = (value, path) => {
@@ -4784,10 +5270,17 @@ const tests = {
   $gte: (found, bound) => found.some((value) => value.t >= bound.t),
   $in: (found, wanted) => found.some((value) => wanted.includes(value)),
   $elemMatch: (found, query) => found.flat().some((value) => matches(value, query)),
+  $ne: (found, other) => !found.includes(other),
+  $not: (found, pattern) => !found.some((value) => pattern.test(value)),
 };
 const matches = (entry, query) => Object.entries(query).every(([key, wanted]) => {
   if (key === "$or") return wanted.some((part) => matches(entry, part));
+  if (key === "$nor") return !wanted.some((part) => matches(entry, part));
   const found = at(entry, key.split("."));
+  if (wanted === null) return found.every((value) => value === null);
+  if (wanted instanceof RegExp) {
+    return found.some((value) => typeof value === "string" && wanted.test(value));
+  }
   if (wanted === null || typeof wanted !== "object") return found.includes(wanted);
   return Object.entries(wanted).every(([name, value]) => tests[name](found, value));
 });
@@ -4804,7 +5297,10 @@ const project = (value, paths) => {
   return kept;
 };
 const cursor = (entries) => ({
-  toArray: () => entries, sort: () => cursor(entries),
+  toArray: () => entries,
+  sort: (by) => cursor(by.$natural === -1 ? entries.toReversed()
+    : by.start_ts ? entries.toSorted((a, b) => by.start_ts * (a.start_ts - b.start_ts))
+    : by._id ? entries.toSorted((a, b) => (a._id < b._id ? -1 : 1)) : entries),
   limit: (n) => cursor(entries.slice(0, n)),
   hasNext: () => entries.length > 0, next: () => entries.shift(),
   maxTimeMS: () => {
@@ -4817,15 +5313,166 @@ const oplog = {find: (query, fields) => cursor(world.oplog
   .map((entry) => ({...entry, ts: Timestamp({t: entry.t})}))
   .filter((entry) => matches(entry, query))
   .map((entry) => project(entry, Object.keys(fields).map((key) => key.split(".")))))};
+const stored = (name) => {
+  const find = (query, fields) => {
+    const all = world.pbm?.[name] ?? [];
+    const paths = Object.entries(fields ?? {});
+    const kept = paths.filter(([, wanted]) => wanted).map(([key]) => key.split("."));
+    if (fields && fields._id !== 0) kept.push(["_id"]);
+    return all.filter((entry) => matches(entry, query))
+      .map((entry) => (fields ? project(entry, kept) : entry));
+  };
+  return {
+    find: (query, fields) => cursor(find(query, fields)),
+    findOne: (query, fields) => find(query, fields)[0] ?? null,
+    countDocuments: (query) => find(query).length,
+    deleteMany: (query, {writeConcern}) => {
+      if (writeConcern.w !== "majority") process.exit(9);
+      if (world.delete_error) throw failed(world.delete_error);
+      const gone = find(query);
+      if (!world.delete_keeps) {
+        world.pbm[name] = world.pbm[name].filter((entry) => !gone.includes(entry));
+      }
+      if (world.taken) world.pbm.pbmRestores.push(world.taken);
+      return {deletedCount: gone.length};
+    }};
+};
+const accounts = (names) => ({find: (query, fields) => cursor(names
+  .map((name) => ({_id: name, credentials: "a-secret"}))
+  .filter((entry) => matches(entry, query))
+  .map((entry) => project(entry, Object.keys(fields).map((key) => [key]))))});
+const evaluate = (entry, expression) => {
+  if (typeof expression === "string") {
+    return expression.startsWith("$")
+      ? at(entry, expression.slice(1).split("."))[0] : expression;
+  }
+  if (expression === null || typeof expression !== "object") return expression;
+  const [[operator, argument]] = Object.entries(expression);
+  if (operator === "$first") return evaluate(entry, argument)?.[0] ?? null;
+  if (operator === "$cond") {
+    return evaluate(entry, evaluate(entry, argument[0]) ? argument[1] : argument[2]);
+  }
+  if (operator === "$literal") return argument;
+  if (operator === "$not") return !evaluate(entry, argument[0]);
+  if (operator === "$or") return argument.some((one) => evaluate(entry, one));
+  if (operator.startsWith("$")) throw new Error(operator);
+  return shape(entry, expression);
+};
+const shape = (entry, fields) => Object.fromEntries(Object.entries(fields)
+  .map(([name, expression]) => [name, evaluate(entry, expression)])
+  .filter(([, value]) => value !== undefined));
+const compared = (a, b) => (typeof a === "number" ? a - b
+  : JSON.stringify(a) < JSON.stringify(b) ? -1 : 1);
+const stages = {
+  $currentOp: (_, {allUsers = false, idleConnections = false, idleSessions = true,
+    idleCursors = false}) => world.operations.filter((entry) => (
+    (allUsers || entry.effectiveUsers?.[0].user === "om_pbm")
+    && (idleConnections || entry.type !== "op" || entry.active)
+    && (idleSessions || entry.type !== "idleSession")
+    && (idleCursors || entry.type !== "idleCursor"))),
+  $match: (entries, query) => entries.filter((entry) => matches(entry, query)),
+  $project: (entries, fields) => entries.map((entry) => shape(entry,
+    Object.fromEntries(Object.entries(fields)
+      .map(([name, wanted]) => [name, wanted === 1 ? "$" + name : wanted])))),
+  $group: (entries, {_id, ...sums}) => {
+    const groups = new Map();
+    for (const entry of entries) {
+      const id = evaluate(entry, _id);
+      const key = JSON.stringify(id);
+      const group = groups.get(key) ?? {_id: id};
+      for (const [name, {$sum}] of Object.entries(sums)) {
+        group[name] = (group[name] ?? 0) + evaluate(entry, $sum);
+      }
+      groups.set(key, group);
+    }
+    return [...groups.values()];
+  },
+  $sort: (entries, by) => entries.toSorted((a, b) => Object.entries(by)
+    .map(([name, way]) => (JSON.stringify(a[name]) === JSON.stringify(b[name])
+      ? 0 : way * compared(a[name], b[name]))).find((order) => order) ?? 0),
+};
+const aggregate = (pipeline, {enableUtf8Validation = true, maxTimeMS} = {}) => {
+  if (world.name_not_utf8 && enableUtf8Validation) throw new Error("Invalid UTF-8");
+  if (world.clients_hang) {
+    if (maxTimeMS === undefined) process.exit(9);
+    throw Object.assign(new Error("read"), {codeName: "MaxTimeMSExpired"});
+  }
+  return cursor(pipeline.reduce((entries, stage) => {
+    const [[operator, argument]] = Object.entries(stage);
+    return stages[operator](entries, argument);
+  }, []));
+};
+const next = (list) => (list.length > 1 ? list.shift() : list[0]);
+const listings = {};
+const answers = {
+  hello: () => {
+    const applied = Timestamp({t: next(world.applied ?? [world.oplog.at(-1).t])});
+    const {time, ...hello} = next(world.hellos ?? [{time: 0}]);
+    return {...hello, localTime: new Date(time * 1000), lastWrite: {opTime: {ts: applied}},
+      $clusterTime: {clusterTime: Timestamp({t: world.cluster_time ?? 1000})}};
+  },
+  listDatabases: () => ({databases: Object.keys(world.databases)
+    .map((db) => ({name: db, sizeOnDisk: 4096}))}),
+  replSetGetConfig: () => ({config: {members: world.members}}),
+  replSetGetStatus: () => ({members: world.members
+    .map(({host, state, health}) => ({name: host, state, health}))}),
+  getParameter: () => ({featureCompatibilityVersion: world.fcv ?? {version: "7.0"}}),
+  buildInfo: () => ({version: "7.0.50-26"}),
+  getCmdLineOpts: () => {
+    if (world.options_error) throw failed(world.options_error);
+    return world.options ?? {parsed: {security: {keyFile: "/a-literal"}}};
+  },
+  serverStatus: () => ({repl: {userWriteBlockMode:
+    world.modes ? next(world.modes) : world.mode}}),
+  setUserWriteBlockMode: ({global}) => {
+    done({global});
+    if (world.switch_error) throw failed(world.switch_error);
+    if (!world.switch_ignored) world.mode = global ? 2 : 1;
+  },
+  connectionStatus: () => ({authInfo: {authenticatedUserPrivileges: world.privileges}}),
+  usersInfo: ({usersInfo: {user}}) => ({users: (world.accounts ?? [])
+    .filter((name) => name === user).map((name) => ({user: name}))}),
+  createUser: (command) => {
+    if (world.user_error) throw failed(world.user_error);
+    done(command);
+  },
+  updateUser: (command) => done(command),
+  grantRolesToUser: (command) => {
+    if (world.grant_error) throw failed(world.grant_error);
+    done(command);
+  },
+};
+const answer = (command) => answers[Object.keys(command)[0]](command);
 globalThis.Mongo = class {
+  constructor(uri) {
+    if (world.login_fails) throw failed(18);
+    if (world.logs_uris) done(uri);
+    if (world.unreachable?.some((option) => uri.includes(option))) {
+      throw new Error("Server selection timed out");
+    }
+  }
   setReadPref() {}
   getDB(name) {
     const collections = world.databases[name] || [];
     return {
-      adminCommand: () => ({
-        databases: Object.keys(world.databases).map((db) => ({name: db}))}),
-      getCollectionInfos: () => collections,
-      getCollection: (coll) => (name === "local" ? oplog : {getIndexes: () => {
+      auth: (user, password) => {
+        const code = next([].concat(world.auth_error ?? 0));
+        if (Array.isArray(world.auth_error)) world.auth_error.shift();
+        if (code) throw failed(code);
+        done({user, password});
+      },
+      adminCommand: answer,
+      runCommand: answer,
+      aggregate: aggregate,
+      getCollectionInfos: () => {
+        listings[name] = (listings[name] ?? 0) + 1;
+        return listings[name] > 1 && world.later?.[name] || collections;
+      },
+      getCollection: (coll) => (name === "local" ? oplog
+        : coll === "system.users" ? accounts(world.users ?? [])
+        : coll === "system.roles" ? accounts(world.roles ?? [])
+        : world.pbm && name === "admin" && coll.startsWith("pbm") ? stored(coll)
+        : {getIndexes: () => {
         const found = collections.find((info) => info.name === coll);
         if (found.gone) {
           throw Object.assign(new Error("gone"), {codeName: "NamespaceNotFound"});
@@ -4846,22 +5493,26 @@ def node_binary() -> str:
     node = shutil.which("node")
     if node is None:
         if os.environ.get("CI"):
-            pytest.fail("node is not installed, so the manifest's query is not tested")
+            pytest.fail("node is not installed, so the queries are not tested")
         pytest.skip("node is not installed")
     return node
 
 
-def run_manifest_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, Any]:
-    """Run the manifest's query in ``node`` against a made-up member.
+def run_query(
+    tmp_path: Path, query: str, world: Mapping[str, Any], **variables: str
+) -> str:
+    """Run a query in ``node`` against a made-up member.
 
     :param tmp_path: The test's temporary directory.
-    :param world: The member's ``databases`` and ``oplog``.
-    :return: The document the query wrote.
+    :param query: The query.
+    :param world: What the member has.
+    :param variables: More variables of the query's environment.
+    :return: The line the query wrote.
     """
-    script, written = tmp_path / "query.js", tmp_path / "manifest.json"
+    script, written = tmp_path / "query.js", tmp_path / "written.json"
     member = tmp_path / "member.json"
     member.write_text(json.dumps(world), encoding="utf-8")
-    script.write_text(_MONGOSH_FAKE + _MANIFEST_QUERY, encoding="utf-8")
+    script.write_text(_MONGOSH_FAKE + query, encoding="utf-8")
     subprocess.run(
         [node_binary(), str(script)],
         env={
@@ -4870,6 +5521,7 @@ def run_manifest_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, An
             "OM_QUERY_OUT": str(written),
             "OM_QUERY_SINCE": "100",
             "OM_QUERY_LAST": "200",
+            **variables,
         },
         check=True,
         capture_output=True,
@@ -4878,7 +5530,20 @@ def run_manifest_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, An
     line = written.read_text(encoding="utf-8")
     assert line.isascii()
     assert line.count("\n") == 1
-    return json.loads(line)
+    return line
+
+
+def run_manifest_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the manifest's query against a made-up member.
+
+    :param tmp_path: The test's temporary directory.
+    :param world: The member's ``databases`` and ``oplog``.
+    :return: The document the query wrote.
+    """
+    member = {"pbm": {}, **world}
+    return json.loads(
+        run_query(tmp_path, _MANIFEST_QUERY, member, OM_QUERY_NAME=BACKUP_NAME)
+    )
 
 
 def _oplog(t: int, ns: str, **command: Any) -> dict[str, Any]:
@@ -4892,8 +5557,58 @@ def _oplog(t: int, ns: str, **command: Any) -> dict[str, Any]:
     return {"t": t, "op": "c", "ns": f"{ns}.$cmd", "o": command}
 
 
+def _document(t: int, op: str, ns: str, name: str) -> dict[str, Any]:
+    """Return the oplog entry of one document's write.
+
+    :param t: Its time in seconds.
+    :param op: ``i``, ``u`` or ``d``.
+    :param ns: The document's collection.
+    :param name: The document's ``_id``.
+    :return: The entry, an update's own document without the ``_id``.
+    """
+    head = {"t": t, "op": op, "ns": ns}
+    if op == "u":
+        return head | {"o": {"diff": {"pwd": "a-secret"}}, "o2": {"_id": name}}
+    return head | {"o": {"_id": name, "pwd": "a-secret"}}
+
+
 #: The entry every made-up oplog starts with, older than the backup.
 _OLDEST = {"t": 1, "op": "n", "ns": "", "o": {}}
+#: An entry newer than the backup's last write.
+_NEWEST = _OLDEST | {"t": 1000}
+
+
+def _rename(t: int, old: str, new: str, *, replaces: bool = False) -> dict[str, Any]:
+    """Return the oplog entry of a rename in ``shop``.
+
+    :param t: Its time in seconds.
+    :param old: The collection's name before.
+    :param new: Its name after.
+    :param replaces: Whether it dropped a collection of the new name.
+    :return: The entry.
+    """
+    dropped = {"dropTarget": "a-uuid"} if replaces else {}
+    return _oplog(
+        t, "shop", renameCollection=f"shop.{old}", to=f"shop.{new}", **dropped
+    )
+
+
+def _recorded_world(
+    oplog: list[dict[str, Any]], first_write: int = 110
+) -> dict[str, Any]:
+    """Return a member with PBM's record of the backup.
+
+    :param oplog: The member's oplog.
+    :param first_write: When the backup's changes begin.
+    :return: The world.
+    """
+    replica_set = {"name": "rs0", "first_write_ts": {"$t": first_write}}
+    return {
+        "databases": {"shop": []},
+        "oplog": oplog,
+        "hellos": [{"setName": "rs0", "time": 0}],
+        "pbm": {"pbmBackups": [{"name": BACKUP_NAME, "replsets": [replica_set]}]},
+    }
 
 
 @pytest.mark.parametrize(
@@ -4983,8 +5698,56 @@ class TestManifestQuery:
                 "partial_filter_fields": ["a.b", "qty"],
                 "expire_after_seconds": 5,
                 "collation": {"locale": "fr"},
+                "other_options": ["partialFilterExpression"],
             }
         ]
+
+    @pytest.mark.parametrize(
+        ("options", "named"),
+        [
+            ({"v": 2, "unique": True, "sparse": True, "hidden": True}, []),
+            ({"v": 1}, ["v"]),
+            (
+                {"weights": {"a": 7}, "default_language": "fr", "textIndexVersion": 3},
+                ["default_language", "textIndexVersion", "weights"],
+            ),
+            ({"wildcardProjection": {"a": 0}}, ["wildcardProjection"]),
+            ({"bits": 26, "min": -1, "max": 1}, ["bits", "max", "min"]),
+            ({"expireAfterSeconds": 1.5}, ["expireAfterSeconds"]),
+            ({"newInMongoDB": "a-literal"}, ["newInMongoDB"]),
+            ({"key": {"b": 1, "1": 1}}, ["key"]),
+            ({"key": {"1": 1}}, []),
+            ({"key": {"b": 1, "a.1": 1}}, []),
+        ],
+        ids=[
+            "described",
+            "old-version",
+            "text",
+            "wildcard",
+            "2d",
+            "odd-expiry",
+            "unknown",
+            "number-like-key",
+            "single-key",
+            "nested-key",
+        ],
+    )
+    def test_an_indexs_other_options_are_named(
+        self, tmp_path: Path, options: dict[str, Any], named: list[str]
+    ) -> None:
+        """Name every option whose value the manifest does not carry whole."""
+        index = {"name": "i", "key": {"b": 1, "a": 1}} | options
+        world = {
+            "databases": {
+                "shop": [{"name": "orders", "type": "collection", "indexes": [index]}]
+            },
+            "oplog": [_OLDEST],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["namespaces"][0]["indexes"][0]["other_options"] == named
+        assert "a-literal" not in json.dumps(document)
 
     def test_of_the_options_no_literal_is_written(self, tmp_path: Path) -> None:
         """Write a time series' options and the expiry, and only whether others are set."""
@@ -4996,6 +5759,7 @@ class TestManifestQuery:
             "clustered": False,
             "has_validator": False,
             "has_collation": False,
+            "other_options": [],
         }
         options: dict[str, dict[str, Any]] = {
             "none": {},
@@ -5031,9 +5795,18 @@ class TestManifestQuery:
         written = [entry["options"] for entry in document["namespaces"]]
         assert written == [
             plain,
-            plain | {"has_collation": True},
-            plain | {"has_validator": True, "capped": True},
-            plain | {"clustered": True},
+            plain
+            | {
+                "has_collation": True,
+                "other_options": ["collation", "pipeline", "viewOn"],
+            },
+            plain
+            | {
+                "has_validator": True,
+                "capped": True,
+                "other_options": ["size", "validator"],
+            },
+            plain | {"clustered": True, "other_options": ["clusteredIndex", "comment"]},
             plain
             | {
                 "timeseries": {
@@ -5044,6 +5817,7 @@ class TestManifestQuery:
                     "bucket_rounding_seconds": None,
                 },
                 "expire_after_seconds": 60,
+                "other_options": ["timeseries.other"],
             },
         ]
         assert LiveManifestDocument.model_validate(document).namespace_count == len(
@@ -5093,6 +5867,490 @@ class TestManifestQuery:
         }
 
     @pytest.mark.parametrize(
+        ("entries", "namespaces", "databases"),
+        [
+            ([_oplog(150, "shop", create="x")], {"shop.x": "present"}, {}),
+            ([_oplog(150, "shop", drop="x")], {"shop.x": "gone"}, {}),
+            (
+                [_oplog(150, "shop", create="x"), _oplog(160, "shop", drop="x")],
+                {"shop.x": "gone"},
+                {},
+            ),
+            (
+                [_oplog(150, "shop", drop="x"), _oplog(160, "shop", create="x")],
+                {"shop.x": "present"},
+                {},
+            ),
+            (
+                [_oplog(150, "shop", renameCollection="shop.x", to="stock.y")],
+                {"shop.x": "gone", "stock.y": "present"},
+                {},
+            ),
+            (
+                [_document(150, "i", "shop.system.views", "shop.v")],
+                {"shop.v": "present"},
+                {},
+            ),
+            (
+                [_document(150, "d", "shop.system.views", "shop.v")],
+                {"shop.v": "gone"},
+                {},
+            ),
+            ([_document(150, "u", "shop.system.views", "shop.v")], {}, {}),
+            (
+                [
+                    _oplog(140, "shop", create="x"),
+                    _oplog(140, "shopping", create="x"),
+                    _oplog(150, "shop", drop="system.views"),
+                    _oplog(150, "shop", dropDatabase=1),
+                    _oplog(160, "shop", create="y"),
+                ],
+                {"shop.x": "gone", "shopping.x": "present", "shop.y": "present"},
+                {"shop": "gone"},
+            ),
+            (
+                [_oplog(150, "shop", drop="system.views")],
+                {},
+                {"shop": "unsettled"},
+            ),
+            ([_oplog(200, "shop", create="x")], {"shop.x": "unsettled"}, {}),
+            (
+                [_oplog(150, "shop", create="x"), _oplog(200, "shop", dropDatabase=1)],
+                {"shop.x": "unsettled"},
+                {"shop": "unsettled"},
+            ),
+            ([_oplog(201, "shop", create="x")], {}, {}),
+            ([_oplog(201, "shop", dropDatabase=1)], {}, {}),
+            ([_oplog(150, "shop", create="system.buckets.x")], {}, {}),
+            ([_oplog(150, "admin", create="pbmLock")], {}, {}),
+        ],
+        ids=[
+            "created",
+            "dropped",
+            "created-and-dropped",
+            "dropped-and-created",
+            "renamed",
+            "view-created",
+            "view-dropped",
+            "view-changed",
+            "database-dropped",
+            "views-dropped",
+            "last-second",
+            "database-in-the-last-second",
+            "after",
+            "database-after",
+            "buckets",
+            "pbms-own",
+        ],
+    )
+    def test_the_last_change_within_the_backup_settles_a_name(
+        self,
+        tmp_path: Path,
+        entries: list[dict[str, Any]],
+        namespaces: dict[str, str],
+        databases: dict[str, str],
+    ) -> None:
+        """Keep what the entries leave of each name, and none written afterwards."""
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, *entries, _NEWEST]}
+
+        changed = run_manifest_query(tmp_path, world)["changed_during"]
+
+        assert changed["namespaces"] == namespaces
+        assert changed["databases"] == databases
+
+    @pytest.mark.parametrize(
+        ("entries", "former_names"),
+        [
+            (
+                [_oplog(150, "shop", renameCollection="shop.a", to="shop.b")],
+                {"shop.b": ["shop.a"]},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", renameCollection="shop.b", to="shop.c"),
+                ],
+                {"shop.c": ["shop.a", "shop.b"]},
+            ),
+            (
+                [
+                    _oplog(140, "shop", create="a"),
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", renameCollection="shop.b", to="shop.c"),
+                ],
+                {},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", create="a"),
+                ],
+                {"shop.b": ["shop.a"]},
+            ),
+            (
+                [
+                    _oplog(140, "shop", drop="a"),
+                    _oplog(145, "shop", create="a"),
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                ],
+                {},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.c"),
+                    _oplog(155, "shop", renameCollection="shop.b", to="shop.a"),
+                    _oplog(160, "shop", renameCollection="shop.c", to="shop.b"),
+                ],
+                {"shop.a": ["shop.b"], "shop.b": ["shop.a", "shop.c"]},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", drop="b"),
+                ],
+                {},
+            ),
+            (
+                [
+                    _oplog(150, "shop", renameCollection="shop.a", to="shop.b"),
+                    _oplog(160, "shop", drop="b"),
+                    _oplog(170, "shop", create="b"),
+                ],
+                {},
+            ),
+            ([_oplog(200, "shop", renameCollection="shop.a", to="shop.b")], {}),
+        ],
+        ids=[
+            "renamed",
+            "renamed-twice",
+            "created-and-renamed-twice",
+            "renamed-and-its-old-name-created",
+            "created-again-and-renamed",
+            "swapped",
+            "renamed-and-dropped",
+            "renamed-dropped-and-created",
+            "last-second",
+        ],
+    )
+    def test_a_renamed_collection_keeps_its_names_since_the_start(
+        self,
+        tmp_path: Path,
+        entries: list[dict[str, Any]],
+        former_names: dict[str, list[str]],
+    ) -> None:
+        """Name what a present name was before, unless it was created meanwhile."""
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, *entries, _NEWEST]}
+
+        changed = run_manifest_query(tmp_path, world)["changed_during"]
+
+        assert changed["former_names"] == former_names
+
+    @pytest.mark.parametrize(
+        ("dropped", "known"),
+        [
+            (_oplog(199, "sold", dropDatabase=1), True),
+            (_oplog(200, "sold", dropDatabase=1), False),
+            (_oplog(300, "sold", dropDatabase=1), False),
+            (_oplog(300, "sold", drop="system.views"), False),
+            (_oplog(300, "shop", dropDatabase=1), True),
+            (_oplog(300, "config", drop="x"), True),
+        ],
+        ids=[
+            "before-the-last-write",
+            "last-second",
+            "after",
+            "emptied",
+            "there-again",
+            "internal",
+        ],
+    )
+    def test_changes_in_a_database_dropped_since_are_not_known(
+        self, tmp_path: Path, dropped: dict[str, Any], *, known: bool
+    ) -> None:
+        """Report nothing when the changes of a dropped database's views were not read."""
+        view = _document(150, "i", "sold.system.views", "sold.v")
+        entries = [_oplog(140, "shop", create="x"), view, dropped]
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, *entries, _NEWEST]}
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert (document["changed_during"] is not None) is known
+        assert document["oplog_complete"] is True
+
+    @pytest.mark.parametrize(("oldest", "known"), [(39, True), (40, False)])
+    def test_names_are_followed_from_a_minute_before_the_start(
+        self, tmp_path: Path, oldest: int, *, known: bool
+    ) -> None:
+        """Follow them from there, and count and mark only from the start."""
+        entries = [
+            _oplog(40, "shop", drop="x"),
+            _oplog(99, "shop", renameCollection="shop.a", to="shop.b"),
+        ]
+        world = {
+            "databases": {"shop": [{"name": "b", "type": "collection"}]},
+            "oplog": [_OLDEST | {"t": oldest}, *entries, _NEWEST],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        changed = {
+            "namespaces": {"shop.x": "gone", "shop.a": "gone", "shop.b": "present"},
+            "databases": {},
+            "former_names": {"shop.b": ["shop.a"]},
+        }
+        assert document["changed_during"] == (changed if known else None)
+        assert document["oplog_complete"] is True
+        assert document["ddl_count"] == 0
+        assert [entry["created"] for entry in document["namespaces"]] == [False]
+
+    @pytest.mark.parametrize(
+        ("entries", "renamed", "left"),
+        [
+            ([_rename(150, "a", "b")], ["shop.b"], {"shop.a": [[]]}),
+            (
+                [_rename(150, "new", "a", replaces=True)],
+                ["shop.a"],
+                {"shop.new": [[]], "shop.a": [[]]},
+            ),
+            (
+                [_rename(150, "a", "old"), _rename(151, "new", "a")],
+                ["shop.old", "shop.a"],
+                {"shop.a": [[]], "shop.new": [[]]},
+            ),
+            (
+                [_rename(150, "a", "b"), _rename(160, "b", "a")],
+                ["shop.a"],
+                {"shop.a": [[]], "shop.b": [["shop.a"]]},
+            ),
+            (
+                [_oplog(120, "shop", create="tmp"), _rename(150, "tmp", "a")],
+                [],
+                {},
+            ),
+            (
+                [
+                    _oplog(120, "shop", create="tmp"),
+                    _rename(150, "tmp", "a", replaces=True),
+                ],
+                [],
+                {"shop.a": [[]]},
+            ),
+            ([_rename(150, "tmp", "a")], ["shop.a"], {"shop.tmp": [[]]}),
+            ([_oplog(150, "shop", drop="a")], [], {"shop.a": [[]]}),
+            (
+                [_rename(150, "a", "b"), _oplog(160, "shop", drop="b")],
+                [],
+                {"shop.a": [[]], "shop.b": [["shop.a"]]},
+            ),
+            (
+                [_oplog(120, "shop", create="a"), _oplog(150, "shop", drop="a")],
+                [],
+                {},
+            ),
+            (
+                [
+                    _oplog(150, "shop", drop="a"),
+                    _oplog(150, "shop", dropDatabase=1),
+                ],
+                [],
+                {"shop.a": [[]]},
+            ),
+            (
+                [_oplog(105, "shop", create="a"), _rename(150, "a", "b")],
+                ["shop.b"],
+                {"shop.a": [[]]},
+            ),
+            (
+                [_oplog(50, "shop", create="a"), _rename(150, "a", "b")],
+                ["shop.b"],
+                {"shop.a": [[]]},
+            ),
+            (
+                [_oplog(110, "shop", create="a"), _rename(150, "a", "b")],
+                ["shop.b"],
+                {"shop.a": [[]]},
+            ),
+            ([_rename(109, "a", "b")], [], {}),
+            ([_rename(200, "a", "b")], ["shop.b"], {"shop.a": [[]]}),
+            (
+                [_rename(150, "a", "b"), _oplog(200, "shop", drop="b")],
+                ["shop.b"],
+                {"shop.a": [[]], "shop.b": [["shop.a"]]},
+            ),
+            ([_rename(201, "a", "b"), _oplog(201, "shop", drop="c")], [], {}),
+            (
+                [_oplog(150, "shop", drop="system.buckets.a")],
+                [],
+                {"shop.a": [[]]},
+            ),
+            ([_oplog(150, "admin", drop="pbmLock")], [], {}),
+            (
+                [
+                    _oplog(150, "shop", drop="a"),
+                    _rename(155, "b", "a"),
+                    _rename(160, "a", "c"),
+                ],
+                ["shop.c"],
+                {"shop.a": [[]], "shop.b": [[]]},
+            ),
+        ],
+        ids=[
+            "renamed",
+            "swapped",
+            "rotated",
+            "away-and-back",
+            "created-and-renamed",
+            "created-and-renamed-over-another",
+            "created-before-and-renamed",
+            "dropped",
+            "renamed-and-dropped",
+            "created-and-dropped",
+            "database-dropped",
+            "created-between-the-start-and-the-first-change",
+            "created-within-the-minute-before",
+            "created-in-the-first-second",
+            "renamed-before-the-first-change",
+            "last-second",
+            "renamed-and-dropped-in-the-last-second",
+            "after",
+            "time-series",
+            "pbms-own",
+            "two-collections-of-one-name",
+        ],
+    )
+    def test_older_collections_are_followed_from_the_first_change(
+        self,
+        tmp_path: Path,
+        entries: list[dict[str, Any]],
+        renamed: list[str],
+        left: dict[str, list[list[str]]],
+    ) -> None:
+        """Follow the names of collections that the backup's changes did not create."""
+        world = _recorded_world([_OLDEST, *entries, _NEWEST])
+
+        older = run_manifest_query(tmp_path, world)["older_collections"]
+
+        assert (sorted(older["renamed"]), older["left"]) == (sorted(renamed), left)
+
+    @pytest.mark.parametrize(
+        ("change", "known"),
+        [
+            ({}, True),
+            ({"oplog": [_OLDEST | {"t": 109}, _NEWEST]}, True),
+            ({"oplog": [_OLDEST | {"t": 110}, _NEWEST]}, False),
+            ({"oplog_error": "CappedPositionLost"}, False),
+            ({"applied": [200]}, False),
+            ({"hellos": [{"setName": "rs1", "time": 0}]}, False),
+            ({"pbm": {"pbmBackups": []}}, False),
+            ({"pbm": {"pbmBackups": [{"name": BACKUP_NAME}]}}, False),
+            (
+                {
+                    "pbm": {
+                        "pbmBackups": [
+                            {"name": BACKUP_NAME, "replsets": [{"name": "rs0"}]}
+                        ]
+                    }
+                },
+                False,
+            ),
+            (
+                {
+                    "oplog": [_OLDEST]
+                    + [_oplog(150, "shop", drop=f"{n}{'x' * 200}") for n in range(2000)]
+                    + [_NEWEST]
+                },
+                False,
+            ),
+        ],
+        ids=[
+            "read",
+            "oplog-from-the-second-before",
+            "oplog-from-that-second",
+            "oplog-lost",
+            "behind",
+            "another-replica-set",
+            "no-record",
+            "no-replica-set",
+            "no-first-change",
+            "too-many-names",
+        ],
+    )
+    def test_older_collections_that_are_not_known_are_not_reported(
+        self, tmp_path: Path, change: dict[str, Any], *, known: bool
+    ) -> None:
+        """Report none of them, not empty ones, when a change could be missing."""
+        world = _recorded_world([_OLDEST, _NEWEST]) | change
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert (document["older_collections"] is not None) is known
+
+    @pytest.mark.parametrize(("first_write", "known"), [(39, False), (40, True)])
+    def test_changes_that_begin_before_the_read_are_not_known(
+        self, tmp_path: Path, first_write: int, *, known: bool
+    ) -> None:
+        """Report nothing when the backup's changes begin before those that were read."""
+        entries = [_OLDEST, _rename(first_write, "a", "b"), _NEWEST]
+
+        document = run_manifest_query(tmp_path, _recorded_world(entries, first_write))
+
+        followed = {"renamed": ["shop.b"], "left": {"shop.a": [[]]}}
+        assert document["older_collections"] == (followed if known else None)
+
+    @pytest.mark.parametrize(
+        ("first_write", "changed_at", "created"),
+        [(90, 95, True), (90, 89, False), (110, 100, True), (110, 99, False)],
+        ids=[
+            "after-the-first-change",
+            "before-both",
+            "at-the-start",
+            "before-the-start",
+        ],
+    )
+    def test_a_name_is_created_since_the_start_or_the_first_change(
+        self, tmp_path: Path, first_write: int, changed_at: int, *, created: bool
+    ) -> None:
+        """Count from the earlier of the two, as the start is by another clock."""
+        entries = [_OLDEST, _rename(changed_at, "a", "b"), _NEWEST]
+        world = _recorded_world(entries, first_write) | {
+            "databases": {"shop": [{"name": "b", "type": "collection"}]}
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert [entry["created"] for entry in document["namespaces"]] == [created]
+
+    @pytest.mark.parametrize(
+        ("records", "selective"),
+        [
+            ([{"name": BACKUP_NAME}], False),
+            ([{"name": BACKUP_NAME, "nss": []}], False),
+            ([{"name": BACKUP_NAME, "nss": [""]}], False),
+            ([{"name": BACKUP_NAME, "nss": ["*.*"]}], False),
+            ([{"name": BACKUP_NAME, "nss": ["shop.*"]}], True),
+            ([{"name": BACKUP_NAME, "nss": "shop.*"}], None),
+            ([{"name": "another"}], None),
+        ],
+        ids=["absent", "empty", "blank", "all", "some", "not-a-list", "no-record"],
+    )
+    def test_pbms_record_says_whether_the_backup_is_selective(
+        self, tmp_path: Path, records: list[dict[str, Any]], *, selective: bool | None
+    ) -> None:
+        """Tell a selection from everything, and neither without the record."""
+        world = _recorded_world([_OLDEST, _NEWEST]) | {"pbm": {"pbmBackups": records}}
+
+        assert run_manifest_query(tmp_path, world)["selective"] is selective
+
+    def test_changed_names_that_do_not_fit_are_not_reported(
+        self, tmp_path: Path
+    ) -> None:
+        """Report none of the names when some would have to be left out."""
+        created = [_oplog(150, "shop", create=f"{n}{'x' * 200}") for n in range(2000)]
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, *created, _NEWEST]}
+
+        assert run_manifest_query(tmp_path, world)["changed_during"] is None
+
+    @pytest.mark.parametrize(
         ("entry", "counted"),
         [
             (_oplog(100, "shop", drop="x"), 1),
@@ -5106,6 +6364,21 @@ class TestManifestQuery:
                 ),
                 1,
             ),
+            (_oplog(150, "shop", createIndexes="x"), 1),
+            (_oplog(150, "shop", startIndexBuild="x"), 1),
+            (_oplog(150, "shop", commitIndexBuild="x"), 1),
+            (_oplog(150, "shop", abortIndexBuild="x"), 1),
+            (_oplog(150, "shop", dropIndexes="x"), 1),
+            (_oplog(150, "shop", collMod="x"), 1),
+            (_oplog(150, "shop", collMod="system.buckets.x"), 1),
+            (_document(150, "u", "shop.system.views", "shop.v"), 1),
+            (_document(150, "d", "shop.system.views", "shop.v"), 1),
+            (_document(150, "i", "shop.system.views", "shop.v"), 0),
+            (_document(150, "d", "admin.system.users", "shop.app"), 0),
+            (_oplog(150, "admin", createIndexes="pbmLock"), 0),
+            (_oplog(150, "admin", renameCollection="admin.pbmA", to="admin.pbmB"), 0),
+            (_oplog(150, "admin", createIndexes="system.users"), 0),
+            (_oplog(150, "shop", drop="system.views"), 0),
             (_oplog(99, "shop", drop="x"), 0),
             (_oplog(201, "shop", drop="x"), 0),
             (_oplog(150, "shop", create="x"), 0),
@@ -5113,20 +6386,118 @@ class TestManifestQuery:
             (_oplog(150, "config", drop="x"), 0),
         ],
     )
-    def test_drops_and_renames_within_the_backup_count(
+    def test_changes_within_the_backup_count(
         self, tmp_path: Path, entry: dict[str, Any], counted: int
     ) -> None:
-        """Count from the start to the last write, PBM's own drops aside."""
-        world = {"databases": {"shop": []}, "oplog": [_OLDEST, entry]}
+        """Count from the start to the last write, creations and PBM's own aside."""
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, entry, _NEWEST]}
 
         assert run_manifest_query(tmp_path, world)["ddl_count"] == counted
+
+    @pytest.mark.parametrize(
+        ("entry", "structure", "accounts"),
+        [
+            (_oplog(300, "shop", create="x"), 1, 0),
+            (_oplog(200, "shop", createIndexes="x"), 1, 0),
+            (_oplog(199, "shop", createIndexes="x"), 0, 0),
+            (_oplog(300, "shop", startIndexBuild="x"), 1, 0),
+            (_oplog(300, "shop", renameCollection="shop.x", to="shop.y"), 1, 0),
+            (_oplog(300, "shop", dropDatabase=1), 1, 0),
+            (_oplog(300, "shop", create="system.js"), 1, 0),
+            (_oplog(300, "shop", create="system.views"), 0, 0),
+            (_oplog(300, "shop", dbCheck="shop.x"), 0, 0),
+            (_oplog(300, "admin", create="settings"), 1, 0),
+            (_oplog(300, "admin", create="system.users"), 0, 0),
+            (_oplog(300, "admin", create="system.js"), 0, 0),
+            (_oplog(300, "admin", createIndexes="pbmLock"), 0, 0),
+            (_oplog(300, "config", createIndexes="transactions"), 0, 0),
+            (_document(300, "i", "shop.system.views", "shop.v"), 1, 0),
+            (_document(300, "u", "shop.system.views", "shop.v"), 1, 0),
+            (_document(300, "i", "shop.orders", "shop.v"), 0, 0),
+            (_document(300, "i", "admin.system.users", "shop.app"), 0, 1),
+            (_document(300, "u", "admin.system.users", "shop.app"), 0, 1),
+            (_document(300, "d", "admin.system.roles", "shop.reader"), 0, 1),
+            (_document(200, "d", "admin.system.roles", "shop.reader"), 0, 1),
+            (_document(199, "d", "admin.system.roles", "shop.reader"), 0, 0),
+            (_document(300, "u", "admin.system.users", "admin.om_pbm"), 0, 0),
+            (_document(300, "i", "admin.system.roles", "admin.pbmAnyAction"), 0, 0),
+            (_document(300, "i", "admin.system.users", "admin.pbmAnyAction"), 0, 1),
+            (_document(300, "i", "shop.system.users", "shop.app"), 0, 0),
+        ],
+    )
+    @pytest.mark.parametrize("in_transaction", [False, True], ids=["alone", "together"])
+    def test_changes_after_the_backup_are_counted(
+        self,
+        tmp_path: Path,
+        entry: dict[str, Any],
+        structure: int,
+        accounts: int,
+        *,
+        in_transaction: bool,
+    ) -> None:
+        """Count from the last write's second on, alone and in a transaction."""
+        if in_transaction:
+            other = _document(0, "i", "shop.orders", "an-order")
+            entry = _oplog(entry["t"], "admin", applyOps=[other, entry])
+        world = {"databases": {"shop": []}, "oplog": [_OLDEST, entry, _NEWEST]}
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["structure_changes_after"] == structure
+        assert document["account_changes_after"] == accounts
+
+    @pytest.mark.parametrize(
+        ("oldest", "counted"), [(150, 0), (199, 0), (200, None), (300, None)]
+    )
+    def test_changes_after_the_backup_are_unknown_without_its_last_write(
+        self, tmp_path: Path, oldest: int, counted: int | None
+    ) -> None:
+        """Count them once the oplog reaches back to before the last write."""
+        oplog = [_OLDEST | {"t": oldest}, _NEWEST]
+        world = {"databases": {"shop": []}, "oplog": oplog}
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["structure_changes_after"] == counted
+        assert document["account_changes_after"] == counted
+
+    @pytest.mark.parametrize(
+        ("applied", "caught_up"),
+        [
+            ([201], True),
+            ([199], False),
+            ([200], False),
+            ([150, 199, 200, 201], True),
+            ([*[200] * _LAG_WAIT_S, 201], True),
+            ([*[200] * (_LAG_WAIT_S + 1), 201], False),
+        ],
+        ids=["in-time", "behind", "idle", "catches-up", "at-the-end", "too-late"],
+    )
+    def test_a_member_behind_the_backup_is_waited_for_and_then_unknown(
+        self, tmp_path: Path, applied: list[int], *, caught_up: bool
+    ) -> None:
+        """Report no count, never zero, from a member not past the last write's second."""
+        world = {
+            "databases": {"shop": [{"name": "orders", "type": "collection"}]},
+            "oplog": [_OLDEST, _NEWEST],
+            "applied": applied,
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        counted = 0 if caught_up else None
+        assert document["structure_changes_after"] == counted
+        assert document["account_changes_after"] == counted
+        assert document["oplog_complete"] is caught_up
+        assert [entry["ns"] for entry in document["namespaces"]] == ["shop.orders"]
 
     @pytest.mark.parametrize(("oldest", "complete"), [(99, True), (100, False)])
     def test_an_oplog_that_starts_too_late_is_incomplete(
         self, tmp_path: Path, oldest: int, *, complete: bool
     ) -> None:
         """Say whether the oplog reaches back to before the backup's start."""
-        world = {"databases": {"shop": []}, "oplog": [_OLDEST | {"t": oldest}]}
+        oplog = [_OLDEST | {"t": oldest}, _NEWEST]
+        world = {"databases": {"shop": []}, "oplog": oplog}
 
         assert run_manifest_query(tmp_path, world)["oplog_complete"] is complete
 
@@ -5137,20 +6508,22 @@ class TestManifestQuery:
         """Write the manifest with the oplog unknown when its one read is cut short."""
         world = {
             "databases": {"shop": [{"name": "orders", "type": "collection"}]},
-            "oplog": [_OLDEST],
+            "oplog": [_OLDEST, _NEWEST],
             "oplog_error": error,
         }
 
         document = run_manifest_query(tmp_path, world)
 
         assert document["oplog_complete"] is False
+        assert document["structure_changes_after"] is None
+        assert document["account_changes_after"] is None
         assert [entry["ns"] for entry in document["namespaces"]] == ["shop.orders"]
 
     def test_any_other_oplog_error_fails_the_query(self, tmp_path: Path) -> None:
         """Write no manifest when the oplog cannot be read at all."""
         world = {
             "databases": {"shop": []},
-            "oplog": [_OLDEST],
+            "oplog": [_OLDEST, _NEWEST],
             "oplog_error": "Unauthorized",
         }
 
@@ -5162,7 +6535,7 @@ class TestManifestQuery:
     ) -> None:
         """Leave names out past the cap, count them all and stay below the output's."""
         name = "n" * 60_000
-        count = 2 * _MANIFEST_MAX // len(name)
+        count = 2 * MANIFEST_MAX // len(name)
         world = {
             "databases": {
                 "shop": [
@@ -5182,14 +6555,14 @@ class TestManifestQuery:
         assert 0 < len(document["namespaces"]) < count
         assert (document["namespace_count"], document["index_count"]) == (count, count)
         assert document["truncated"] is True
-        assert (tmp_path / "manifest.json").stat().st_size < _OUTPUT_MAX
+        assert (tmp_path / "written.json").stat().st_size < _OUTPUT_MAX
 
     def test_a_manifest_over_the_cap_keeps_names_and_counts(
         self, tmp_path: Path
     ) -> None:
         """Drop every option and index once they are too large together."""
         field = "x" * 60_000
-        count = _MANIFEST_MAX // len(field) + 1
+        count = MANIFEST_MAX // len(field) + 1
         world = {
             "databases": {
                 "shop": [
@@ -5212,3 +6585,2275 @@ class TestManifestQuery:
             (entry["options"], entry["indexes"], entry["index_count"]) == (None, [], 1)
             for entry in document["namespaces"]
         )
+
+    def test_users_and_roles_are_recorded_by_name(self, tmp_path: Path) -> None:
+        """Name every user and role but PBM's own, and nothing else of them."""
+        world = {
+            "databases": {"shop": []},
+            "oplog": [_OLDEST],
+            "users": ["shop.app.ro", "admin.om_pbm", "admin.pmm", "shop.om_pbm"],
+            "roles": ["shop.reader", "admin.pbmAnyAction"],
+        }
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["users"] == ["admin.pmm", "shop.app.ro", "shop.om_pbm"]
+        assert document["roles"] == ["shop.reader"]
+        assert "a-secret" not in json.dumps(document)
+
+    @pytest.mark.parametrize(
+        "users",
+        [["shop." + "u" * 600], [f"shop.{n:0400}" for n in range(_NAMES_MAX // 400)]],
+        ids=["name-too-long", "too-many"],
+    )
+    def test_users_that_do_not_all_fit_are_not_recorded(
+        self, tmp_path: Path, users: list[str]
+    ) -> None:
+        """Record no users rather than a part a reader would take for all of them."""
+        world = {"databases": {}, "oplog": [_OLDEST], "users": ["a.b", *users]}
+
+        document = run_manifest_query(tmp_path, world)
+
+        assert document["users"] is None
+        assert document["roles"] == []
+
+
+#: A primary's answer to ``hello``, at a time by its clock.
+_PRIMARY: dict[str, Any] = {
+    "setName": "rs0",
+    "me": "node-1:27017",
+    "primary": "node-1:27017",
+    "isWritablePrimary": True,
+    "electionId": "e1",
+    "time": 100,
+}
+
+
+def cluster(**change: Any) -> dict[str, Any]:
+    """Return a made-up replica set.
+
+    :param change: What to replace.
+    :return: The set, with nothing but a primary unless replaced.
+    """
+    return {
+        "databases": {},
+        "oplog": [_OLDEST],
+        "operations": [],
+        "members": [{"host": "node-1:27017", "state": 1, "health": 1}],
+        "hellos": [_PRIMARY, _PRIMARY | {"time": 107}],
+    } | change
+
+
+def connection(app: str | None, user: str | None, **change: Any) -> dict[str, Any]:
+    """Return one connection as ``$currentOp`` lists it.
+
+    :param app: The application's name.
+    :param user: The user as ``<database>.<name>``, or ``None`` when nobody logged in.
+    :param change: Fields to replace.
+    :return: The entry, with a command no reader may show.
+    """
+    entry: dict[str, Any] = {
+        "type": "op",
+        "client": "10.0.0.1:4000",
+        "active": False,
+        "command": {"find": "orders", "filter": {"name": "a-literal"}},
+        "clientMetadata": {"driver": {"name": "a-literal"}},
+    }
+    if app is not None:
+        entry["appName"] = app
+    if user is not None:
+        database, _, name = user.partition(".")
+        entry["effectiveUsers"] = [{"user": name, "db": database}]
+    return entry | change
+
+
+def silent_connection() -> dict[str, Any]:
+    """Return a connection that told the server nothing of itself yet.
+
+    :return: The entry.
+    """
+    entry = connection(None, None)
+    del entry["clientMetadata"]
+    return entry
+
+
+#: A server's security options, with whether it then enforces authentication.
+SECURITY_OPTIONS = {
+    "none": ({}, False),
+    "empty": ({"security": {}}, False),
+    "authorization": ({"security": {"authorization": "enabled"}}, True),
+    "disabled": ({"security": {"authorization": "disabled"}}, False),
+    "key-file": ({"security": {"keyFile": "/a-literal"}}, True),
+    "disabled-with-key-file": (
+        {"security": {"authorization": "disabled", "keyFile": "/a-literal"}},
+        True,
+    ),
+    "x509": ({"security": {"clusterAuthMode": "x509"}}, True),
+    "transition": (
+        {"security": {"keyFile": "/a-literal", "transitionToAuth": True}},
+        False,
+    ),
+    "authorization-in-transition": (
+        {
+            "security": {
+                "authorization": "enabled",
+                "keyFile": "/a-literal",
+                "transitionToAuth": True,
+            }
+        },
+        False,
+    ),
+    "x509-in-transition": (
+        {"security": {"clusterAuthMode": "x509", "transitionToAuth": True}},
+        False,
+    ),
+}
+#: A server that enforces no authentication, and those that do not say whether they do.
+NOT_KNOWN_TO_ENFORCE = {
+    "off": {"options": {"parsed": {}}},
+    "refused": {"options_error": 13},
+    "no-options": {"options": {}},
+}
+
+
+def run_inventory_query(tmp_path: Path, world: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the inventory's query against a made-up replica set.
+
+    :param tmp_path: The test's temporary directory.
+    :param world: The replica set.
+    :return: The document the query wrote, which the step's reader accepts.
+    """
+    line = run_query(tmp_path, _INVENTORY_QUERY, world)
+    LiveInventoryDocument.model_validate_json(line)
+    return json.loads(line)
+
+
+class TestInventoryQuery:
+    """Run the inventory's query against made-up replica sets."""
+
+    def test_it_lists_the_namespaces_a_manifest_lists(self, tmp_path: Path) -> None:
+        """Read the same namespaces, with the same facts, as the manifest's query."""
+        world = cluster(
+            databases={
+                "admin": [
+                    {"name": "pbmBackups", "type": "collection"},
+                    {"name": "mine", "type": "collection"},
+                ],
+                "shop": [
+                    {
+                        "name": "orders",
+                        "type": "collection",
+                        "options": {"capped": True, "validator": {"a": "a-literal"}},
+                        "indexes": [{"name": "_id_", "key": {"_id": 1}}],
+                    },
+                    {"name": "big", "type": "view"},
+                    {"name": "system.views", "type": "collection"},
+                ],
+            }
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        manifest = run_manifest_query(tmp_path, world)
+        assert [entry["ns"] for entry in document["namespaces"]] == [
+            "admin.mine",
+            "shop.orders",
+            "shop.big",
+        ]
+        assert document["namespaces"] == manifest["namespaces"]
+        assert (document["namespace_count"], document["index_count"]) == (3, 1)
+        assert "a-literal" not in json.dumps(document)
+
+    def test_every_database_but_the_servers_own_is_listed(self, tmp_path: Path) -> None:
+        """List a database without namespaces too, sorted, with its size."""
+        world = cluster(
+            databases={
+                name: [] for name in ("z\n$(id)", "local", "admin", "config", "a")
+            }
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert document["databases"] == [
+            {"name": "a", "size": 4096},
+            {"name": "z\n$(id)", "size": 4096},
+        ]
+        assert document["database_count"] == len(document["databases"])
+        assert document["databases_truncated"] is False
+
+    def test_the_reading_names_its_primary_and_time(self, tmp_path: Path) -> None:
+        """Carry the member read, its clock on both ends and its versions."""
+        document = run_inventory_query(tmp_path, cluster())
+
+        assert (document["member"], document["replica_set"]) == ("node-1:27017", "rs0")
+        assert (document["read_started_at"], document["read_ended_at"]) == (100, 107)
+        assert (document["mongodb_version"], document["fcv"]) == ("7.0.50-26", "7.0")
+        assert document["fcv_target"] is None
+
+    @pytest.mark.parametrize(
+        "world",
+        [
+            cluster(
+                unreachable=["readPreference=primary"],
+                hellos=[{"setName": "rs0", "time": 100}],
+            ),
+            cluster(hellos=[_PRIMARY, _PRIMARY | {"electionId": "e2"}]),
+            cluster(hellos=[_PRIMARY, _PRIMARY | {"me": "node-2:27017"}]),
+            cluster(hellos=[_PRIMARY, _PRIMARY | {"isWritablePrimary": False}]),
+        ],
+        ids=["none", "elected-again", "other-member", "stepped-down"],
+    )
+    def test_no_primary_to_the_end_writes_no_inventory(
+        self, tmp_path: Path, world: dict[str, Any]
+    ) -> None:
+        """Write the one word when no primary is known, or it did not stay."""
+        assert run_query(tmp_path, _INVENTORY_QUERY, world) == "no_primary\n"
+
+    @pytest.mark.parametrize(
+        "world",
+        [
+            cluster(unreachable=["readPreference=primary"]),
+            cluster(unreachable=["directConnection"]),
+        ],
+        ids=["primary-unreachable", "member-unreachable"],
+    )
+    def test_a_cluster_it_cannot_reach_fails_the_query(
+        self, tmp_path: Path, world: dict[str, Any]
+    ) -> None:
+        """Fail when a primary is known and does not answer, or no member does."""
+        with pytest.raises(subprocess.CalledProcessError):
+            run_query(tmp_path, _INVENTORY_QUERY, world)
+
+    def test_clients_are_counted_by_application_and_user(self, tmp_path: Path) -> None:
+        """Count idle and active connections, the most first, and show no command."""
+        world = cluster(
+            operations=[
+                connection(None, None),
+                connection("orders", "shop.app", active=True),
+                connection("orders", "shop.app"),
+                connection("orders", "shop.app"),
+                connection("orders", None, active=True),
+                connection("orders", None, active=True),
+                connection("cron", "shop.app", type="idleSession"),
+                {"type": "op", "active": True, "desc": "TTLMonitor"},
+            ]
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert [tuple(client.values()) for client in document["clients"]] == [
+            ("orders", "shop.app", 3, 1, False),
+            ("orders", None, 2, 2, False),
+            (None, None, 1, 0, False),
+        ]
+        assert document["client_connections"] == sum((3, 2, 1))
+        assert "a-literal" not in json.dumps(document)
+        fields = (
+            "{$project: {appName: 1, active: 1, silent: silent,\n"
+            '      user: {$first: "$effectiveUsers"}}}'
+        )
+        assert _INVENTORY_QUERY.count("$project") == _INVENTORY_QUERY.count(fields) == 1
+
+    def test_the_clusters_own_and_pmms_connections_are_no_clients(
+        self, tmp_path: Path
+    ) -> None:
+        """Leave out members, PBM, monitoring and the step, but no impostor of PBM."""
+        world = cluster(
+            operations=[
+                connection("shell", "shop.__system"),
+                connection("NetworkInterfaceTL", "local.__system"),
+                connection("pbm-agent", "admin.om_pbm"),
+                connection("mongodump", "admin.om_pbm"),
+                connection("pbm-agent", None),
+                connection("pmm-cluster-inventory", None),
+                connection("mongodb_exporter", "admin.pmm"),
+                connection("QAN-mongodb-profiler-/agent/1", "admin.pmm"),
+                connection("rta-mongodb-1", None),
+                connection("mongodb_exporter", "shop.pmm"),
+                connection("mongosh", "admin.pmm"),
+                connection("pbm-agent", "shop.app"),
+                connection("pmm-cluster-inventory", "shop.om_pbm"),
+                connection("mongorestore", None),
+                connection("sdk", None),
+                connection("sdk", "admin.om_pbm"),
+                connection("sdk", "shop.app"),
+                connection("sdk-orders", None),
+            ]
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        listed = [
+            ("mongodb_exporter", "shop.pmm"),
+            ("mongorestore", None),
+            ("mongosh", "admin.pmm"),
+            ("pbm-agent", "shop.app"),
+            ("pmm-cluster-inventory", "shop.om_pbm"),
+            ("sdk", "shop.app"),
+            ("sdk-orders", None),
+            ("shell", "shop.__system"),
+        ]
+        assert [
+            (client["application"], client["user"]) for client in document["clients"]
+        ] == listed
+        assert document["client_connections"] == len(listed)
+        members = 1
+        assert document["connections_left_out"] == (
+            len(world["operations"]) - len(listed) - members
+        )
+
+    def test_a_client_that_did_not_log_in_is_listed(self, tmp_path: Path) -> None:
+        """List a connection that only watches, and those without a name as one."""
+        operations = [
+            connection("orders", None, active=True),
+            connection(None, None),
+            silent_connection(),
+        ]
+
+        document = run_inventory_query(tmp_path, cluster(operations=operations))
+
+        assert [
+            (client["application"], client["user"], client["connections"])
+            for client in document["clients"]
+        ] == [(None, None, 2), ("orders", None, 1)]
+        assert document["connections_left_out"] == 0
+
+    @pytest.mark.parametrize(
+        "change", list(NOT_KNOWN_TO_ENFORCE.values()), ids=list(NOT_KNOWN_TO_ENFORCE)
+    )
+    def test_a_client_that_may_write_without_a_login_is_listed(
+        self, tmp_path: Path, change: dict[str, Any]
+    ) -> None:
+        """List the name of PBM's command unless authentication is enforced."""
+        operations = [
+            connection("sdk", None),
+            connection("sdk", "admin.om_pbm"),
+            connection("pbm-agent", None),
+        ]
+        world = cluster(operations=operations) | change
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert [
+            (client["application"], client["user"]) for client in document["clients"]
+        ] == [("sdk", None)]
+        assert document["connections_left_out"] == len(operations) - 1
+
+    def test_a_client_name_that_is_not_utf8_hides_no_client(
+        self, tmp_path: Path
+    ) -> None:
+        """Read the clients though the driver refuses one's name by default."""
+        world = cluster(operations=[connection("a\ufffdb", None)], name_not_utf8=True)
+
+        (client,) = run_inventory_query(tmp_path, world)["clients"]
+
+        assert client["application"] == "a\ufffdb"
+
+    def test_clients_that_cannot_be_read_are_unknown(self, tmp_path: Path) -> None:
+        """Write the rest of the inventory, and no empty list of clients."""
+        world = cluster(databases={"shop": []}, clients_hang=True)
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert document["database_count"] == 1
+        assert document["clients"] is None
+        assert document["client_connections"] is None
+        assert document["connections_left_out"] is None
+        assert document["clients_truncated"] is False
+
+    @pytest.mark.parametrize(
+        ("later", "changed"),
+        [
+            ([{"name": "b", "type": "collection", "info": {"uuid": "1"}}], 2),
+            ([], 1),
+            ([{"name": "a", "type": "collection", "info": {"uuid": "2"}}], 2),
+            ([{"name": "a", "type": "collection", "info": {"uuid": "1"}}], 0),
+        ],
+        ids=["renamed", "dropped", "dropped-and-created", "unchanged"],
+    )
+    def test_a_namespace_changed_during_the_read_is_counted(
+        self, tmp_path: Path, later: list[dict[str, Any]], changed: int
+    ) -> None:
+        """Count what a second listing has or lacks, but no collection of PBM's."""
+        first = {"name": "a", "type": "collection", "info": {"uuid": "1"}}
+        world = cluster(
+            databases={"shop": [first], "admin": []},
+            later={
+                "shop": later,
+                "admin": [{"name": "pbmLock", "type": "collection"}],
+            },
+        )
+
+        assert run_inventory_query(tmp_path, world)["changed_during_read"] == changed
+
+    def test_a_collection_renamed_before_its_indexes_are_read_is_counted(
+        self, tmp_path: Path
+    ) -> None:
+        """Count one the list of namespaces holds under neither name."""
+        world = cluster(
+            databases={"shop": [{"name": "a", "type": "collection", "gone": True}]},
+            later={"shop": [{"name": "b", "type": "collection"}]},
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert document["namespaces"] == []
+        assert document["changed_during_read"] == len(("a", "b"))
+
+    @pytest.mark.parametrize(
+        ("later", "changed"),
+        [([], 1), ([{"name": "a", "type": "timeseries"}], 2)],
+        ids=["dropped", "dropped-and-created"],
+    )
+    def test_a_time_series_dropped_before_its_indexes_are_read_is_counted(
+        self, tmp_path: Path, later: list[dict[str, Any]], changed: int
+    ) -> None:
+        """Count one left out though both listings hold it with no identity."""
+        world = cluster(
+            databases={"shop": [{"name": "a", "type": "timeseries", "gone": True}]},
+            later={"shop": later},
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert document["namespaces"] == []
+        assert document["changed_during_read"] == changed
+
+    @pytest.mark.parametrize("target", ["7.0", "6.0"])
+    def test_a_version_change_in_progress_is_reported(
+        self, tmp_path: Path, target: str
+    ) -> None:
+        """Report the target, which equals the version when a downgrade stopped."""
+        world = cluster(fcv={"version": "6.0", "targetVersion": target})
+
+        document = run_inventory_query(tmp_path, world)
+
+        assert (document["fcv"], document["fcv_target"]) == ("6.0", target)
+
+    def test_a_read_that_takes_too_long_writes_no_inventory(
+        self, tmp_path: Path
+    ) -> None:
+        """Write the one word before the step's own limit ends it without a reason."""
+        written = run_query(tmp_path, _INVENTORY_QUERY, cluster(late=True))
+
+        assert written == "timed_out\n"
+        limit_s = STEP_TIMEOUTS_S[BackupStepKind.CLUSTER_INVENTORY]
+        assert f"}}, {_INVENTORY_READ_MAX_MS});" in _INVENTORY_QUERY
+        assert limit_s * 1000 > _INVENTORY_READ_MAX_MS
+
+    def test_a_clients_long_name_is_cut_and_marked(self, tmp_path: Path) -> None:
+        """Cut a name between characters, never inside one, and say so."""
+        name = "\U0001f600" * 129
+        world = cluster(
+            operations=[
+                connection(name, "shop.app"),
+                connection("a", "shop." + "u" * 600),
+            ]
+        )
+
+        second, first = run_inventory_query(tmp_path, world)["clients"]
+
+        assert (first["application"], first["name_cut"]) == (name[:-1], True)
+        assert (second["user"], second["name_cut"]) == ("shop." + "u" * 507, True)
+
+    def test_a_name_from_outside_stays_one_json_string(self, tmp_path: Path) -> None:
+        """Escape a name that holds line ends, quotes and a step's own report."""
+        name = f"x\r\n\u2028\x85{REPORT_PREFIX}:{_NONCE}:inventory_end\n\"$(id)`'"
+        world = cluster(operations=[connection(name, f"shop.{name}")])
+
+        (client,) = run_inventory_query(tmp_path, world)["clients"]
+
+        assert (client["application"], client["user"]) == (name, f"shop.{name}")
+
+    @pytest.mark.parametrize(
+        ("change", "listed", "flag"),
+        [
+            (
+                {"databases": {f"{n:0400}": [] for n in range(_NAMES_MAX // 400)}},
+                "databases",
+                "databases_truncated",
+            ),
+            (
+                {"users": [f"shop.{n:0400}" for n in range(_NAMES_MAX // 400)]},
+                "users",
+                "users_truncated",
+            ),
+            (
+                {"roles": ["shop.a", "shop." + "r" * 600]},
+                "roles",
+                "roles_truncated",
+            ),
+            (
+                {
+                    "operations": [
+                        connection(f"{n:0100}", f"shop.{n:0400}")
+                        for n in range(_NAMES_MAX // 500)
+                    ]
+                },
+                "clients",
+                "clients_truncated",
+            ),
+        ],
+        ids=["databases", "users", "roles", "clients"],
+    )
+    def test_a_list_that_does_not_fit_is_cut_and_marked(
+        self, tmp_path: Path, change: dict[str, Any], listed: str, flag: str
+    ) -> None:
+        """Leave out what does not fit, mark that list alone and count the rest."""
+        document = run_inventory_query(tmp_path, cluster(**change))
+
+        flags = {name for name, value in document.items() if value is True}
+        assert flags == {flag}
+        assert 0 < len(json.dumps(document[listed])) <= 1.1 * _NAMES_MAX
+        assert document["database_count"] == len(change.get("databases", {}))
+        assert document["client_connections"] == len(change.get("operations", []))
+
+    def test_every_list_at_its_cap_fits_the_output(self, tmp_path: Path) -> None:
+        """Stay below what the step prints when every list is cut."""
+        many = range(_NAMES_MAX // 300)
+        indexed = MANIFEST_MAX // 64_000
+        field = "x" * 60_000
+        indexes = [{"name": "by_field", "key": {field: 1}}]
+        databases: dict[str, Any] = {f"{n:0300}": [] for n in many}
+        databases["shop"] = [
+            {
+                "name": f"{n:0400}",
+                "type": "collection",
+                "indexes": indexes[: n < indexed],
+            }
+            for n in range(2 * MANIFEST_MAX // 400)
+        ]
+        world = cluster(
+            databases=databases,
+            users=[f"shop.{n:0300}" for n in many],
+            roles=[f"shop.{n:0300}" for n in many],
+            operations=[connection(f"{n:0100}", f"shop.{n:0300}") for n in many],
+        )
+
+        document = run_inventory_query(tmp_path, world)
+
+        flags = {name for name, value in document.items() if value is True}
+        assert flags == {
+            "databases_truncated",
+            "namespaces_truncated",
+            "truncated",
+            "users_truncated",
+            "roles_truncated",
+            "clients_truncated",
+        }
+        assert document["namespace_count"] == len(databases["shop"])
+        assert (tmp_path / "written.json").stat().st_size < _OUTPUT_MAX
+
+    def test_a_member_that_is_down_is_still_known_as_an_arbiter(
+        self, tmp_path: Path
+    ) -> None:
+        """Name each member's state, and an arbiter from the configuration."""
+        world = cluster(
+            members=[
+                {"host": "node-1:27017", "state": 1, "health": 1},
+                {"host": "node-2:27017", "state": 8, "health": 0, "arbiterOnly": True},
+                {"host": "node-3:27017", "state": 42, "health": 1},
+            ]
+        )
+
+        members = run_inventory_query(tmp_path, world)["members"]
+
+        assert [tuple(member.values()) for member in members] == [
+            ("node-1:27017", "PRIMARY", False, True),
+            ("node-2:27017", "DOWN", True, False),
+            ("node-3:27017", "UNKNOWN", False, True),
+        ]
+
+    @pytest.mark.parametrize(
+        ("entries", "newest"),
+        [
+            ([], None),
+            ([{"t": 50, "op": "i", "ns": "shop.orders", "o": {}}], 50),
+            ([_oplog(50, "shop", drop="orders")], 50),
+            ([{"t": 50, "op": "u", "ns": "admin.system.users", "o": {}}], 50),
+            (
+                [_oplog(50, "admin", applyOps=[{"op": "i", "ns": "shop.orders"}])],
+                50,
+            ),
+            ([{"t": 50, "op": "u", "ns": "admin.pbmAgents", "o": {}}], None),
+            ([_oplog(50, "admin", drop="pbmRUsers")], None),
+            ([_oplog(50, "admin", create="mine")], 50),
+            ([_oplog(50, "admin", drop="mine")], 50),
+            ([_oplog(50, "admin", createIndexes="mine")], 50),
+            ([_oplog(50, "admin", renameCollection="admin.a", to="admin.b")], 50),
+            (
+                [
+                    _oplog(
+                        50,
+                        "admin",
+                        applyOps=[
+                            {"op": "c", "ns": "admin.$cmd", "o": {"create": "mine"}}
+                        ],
+                    )
+                ],
+                50,
+            ),
+            ([_oplog(50, "admin", create="system.keys")], None),
+            (
+                [_oplog(50, "admin", renameCollection="admin.pbmA", to="admin.pbmB")],
+                None,
+            ),
+            ([{"t": 50, "op": "u", "ns": "config.transactions", "o": {}}], None),
+            ([_oplog(50, "admin", applyOps=[{"op": "u", "ns": "config.x"}])], None),
+        ],
+        ids=[
+            "none",
+            "insert",
+            "drop",
+            "user",
+            "transaction",
+            "pbm",
+            "pbm-drop",
+            "admin-create",
+            "admin-drop",
+            "admin-index",
+            "admin-rename",
+            "admin-transaction",
+            "server-create",
+            "pbm-rename",
+            "server",
+            "server-batch",
+        ],
+    )
+    def test_the_newest_write_is_not_pbms_or_the_servers(
+        self, tmp_path: Path, entries: list[dict[str, Any]], newest: int | None
+    ) -> None:
+        """Pass over what PBM and the server write by themselves."""
+        older = {"t": 40, "op": "i", "ns": "shop.orders", "o": {}}
+        oplog = [_OLDEST, *([older] if newest else []), *entries]
+
+        document = run_inventory_query(tmp_path, cluster(oplog=oplog))
+
+        assert document["last_write"] == newest
+
+    def test_a_newest_write_not_found_in_time_is_unknown(self, tmp_path: Path) -> None:
+        """Write the inventory without the time when the oplog read is cut short."""
+        entry = {"t": 50, "op": "i", "ns": "shop.orders", "o": {}}
+        world = cluster(oplog=[entry], oplog_error="MaxTimeMSExpired")
+
+        assert run_inventory_query(tmp_path, world)["last_write"] is None
+
+
+def start_record(tmp_path: Path) -> Path:
+    """Return the file that records that the test's dispatch sent a restore.
+
+    :param tmp_path: The test's temporary directory.
+    :return: The file, which may not exist.
+    """
+    return tmp_path / "root" / STARTS_DIR.relative_to("/") / _NONCE
+
+
+def run_restore_step(
+    tmp_path: Path, body: str, *, secret: SecretStr | None = None, **stub: str
+) -> StepRun:
+    """Run one restore step on a member whose agent runs and stored its string.
+
+    :param tmp_path: The test's temporary directory.
+    :param body: The step's body.
+    :param secret: The secret the runner hands the script, if any.
+    :param stub: ``STUB_*`` variables steering the stubs.
+    :return: What the run left behind.
+    """
+    store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+    agent = tmp_path / "root/proc/4242"
+    agent.mkdir(parents=True, exist_ok=True)
+    (agent / "comm").write_text("pbm-agent\n", encoding="utf-8")
+    (agent / "stat").write_text(
+        f"4242 (pbm-agent) S {'0 ' * 18}500\n", encoding="utf-8"
+    )
+    return run_step(tmp_path, body, secret=secret, **stub)
+
+
+def add_process(
+    tmp_path: Path, pid: int, comm: str, state: str, *, uids: str = "998 998"
+) -> None:
+    """Put another process beside the agent's.
+
+    :param tmp_path: The test's temporary directory.
+    :param pid: Its id.
+    :param comm: Its name.
+    :param state: Its state as ``status`` spells it.
+    :param uids: The user that started it and the one it acts as.
+    """
+    process = tmp_path / "root/proc" / str(pid)
+    process.mkdir(parents=True)
+    (process / "comm").write_text(f"{comm}\n", encoding="utf-8")
+    (process / "status").write_text(
+        f"Name:\t{comm}\nState:\t{state}\nUid:\t{uids}\n", encoding="utf-8"
+    )
+
+
+def _signals(run: StepRun) -> list[str]:
+    """Return how a run changed pbm-agent's unit.
+
+    :param run: The run.
+    :return: The ``systemctl`` commands that change it, in order.
+    """
+    return [
+        line
+        for line in run.argv.splitlines()
+        if line.startswith(("systemctl kill", "systemctl start", "systemctl restart"))
+    ]
+
+
+#: The words on which a restore step stops, each with the queries that write it.
+_STOP_WORDS = (
+    (BackupStepKind.PBM_RESTORE_START, HostStepReason.NOT_PRIMARY),
+    (BackupStepKind.PBM_RESTORE_START, HostStepReason.AGENT_NOT_READY),
+    (BackupStepKind.PBM_RESTORE_START, HostStepReason.RESTORE_WAITING),
+    (BackupStepKind.PBM_RESTORE_START, HostStepReason.LOGIN_FAILED),
+    (BackupStepKind.RESTORE_STATE, HostStepReason.NO_PRIMARY),
+    (BackupStepKind.PBM_RESTORE_WITHDRAW, HostStepReason.RESTORE_STARTED),
+    (BackupStepKind.PBM_RESTORE_WITHDRAW, HostStepReason.WITHDRAW_UNSUPPORTED),
+    (BackupStepKind.PBM_RESTORE_WITHDRAW, HostStepReason.WITHDRAW_FAILED),
+    (BackupStepKind.PBM_AGENT_RESTART, HostStepReason.PBM_BUSY_ELSEWHERE),
+    (BackupStepKind.PBM_AGENT_RESTART, HostStepReason.RESTORE_WAITING),
+    (BackupStepKind.PBM_AGENT_RESTART, HostStepReason.NO_PRIMARY),
+    (BackupStepKind.WRITE_BLOCK, HostStepReason.WRITE_BLOCK_UNAVAILABLE),
+    (BackupStepKind.WRITE_BLOCK, HostStepReason.WRITE_BLOCK_FAILED),
+    (BackupStepKind.USERS_UPSERT, HostStepReason.USERS_NOT_RESTORED),
+    (BackupStepKind.USERS_UPSERT, HostStepReason.NO_CONNECTION),
+    (BackupStepKind.USER_LOGIN, HostStepReason.NO_CONNECTION),
+)
+
+
+class TestRestoreStepsRun:
+    """Run each restore step for real against stubbed host commands."""
+
+    @staticmethod
+    def _start(tmp_path: Path, **stub: str) -> StepRun:
+        """Run the start step against an agent that takes the restore.
+
+        :param tmp_path: The test's temporary directory.
+        :param stub: ``STUB_*`` variables steering the stubs.
+        :return: What the run left behind.
+        """
+        answer = f'{{"name":"{RESTORE_NAME}","snapshot":"{BACKUP_NAME}"}}'
+        return run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_RESTORE_START],
+            **{"STUB_MONGOSH_WRITES": "ready", "STUB_ANSWER": answer} | stub,
+        )
+
+    @staticmethod
+    def _run_again(run: StepRun, *, wait: bool = True) -> subprocess.Popen[str]:
+        """Run the script of an earlier run once more.
+
+        :param run: The earlier run.
+        :param wait: Whether to return only when it ended.
+        :return: The process, whose stdout is to be read.
+        """
+        directory = run.script.parent
+        script = directory / f"again-{len(list(directory.glob('again-*')))}.sh"
+        script.write_text(run.rendered, encoding="utf-8")
+        process = subprocess.Popen(
+            ["bash", str(script)],
+            env={"PATH": f"{directory / 'bin'}:/usr/bin:/bin", "HOME": str(directory)},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        if wait:
+            process.wait(timeout=_TIMEOUT_S)
+        return process
+
+    @staticmethod
+    def _sent(tmp_path: Path) -> int:
+        """Return how many restores all runs of a test sent.
+
+        :param tmp_path: The test's temporary directory.
+        :return: The count.
+        """
+        argv = (tmp_path / "log/argv").read_text(encoding="utf-8")
+        return argv.count("pbm restore ")
+
+    @pytest.mark.parametrize(("step_kind", "reason"), _STOP_WORDS)
+    def test_a_word_in_place_of_a_document_stops_the_step(
+        self, tmp_path: Path, step_kind: BackupStepKind, reason: HostStepReason
+    ) -> None:
+        """Report the word's reason, and send, kill and start nothing."""
+        body = RESTORE_BODIES[step_kind]
+
+        run = run_restore_step(
+            tmp_path, body, secret=step_secret(body), STUB_MONGOSH_WRITES=reason.value
+        )
+
+        assert run.returncode == 1
+        assert backup_outcome(run, step_kind).reason is reason
+        assert _pbm_commands(run) == []
+        assert _signals(run) == []
+
+    @pytest.mark.parametrize("step_kind", list(RESTORE_BODIES))
+    @pytest.mark.parametrize(
+        "stub",
+        [{"STUB_MONGOSH_RC": "1"}, {}],
+        ids=["mongosh-failed", "nothing-written"],
+    )
+    def test_a_cluster_that_is_not_read_stops_the_step(
+        self, tmp_path: Path, step_kind: BackupStepKind, stub: dict[str, str]
+    ) -> None:
+        """Do nothing more when the query failed or wrote nothing."""
+        body = RESTORE_BODIES[step_kind]
+
+        run = run_restore_step(tmp_path, body, secret=step_secret(body), **stub)
+
+        assert run.returncode == 1
+        assert (
+            backup_outcome(run, step_kind).reason is HostStepReason.CLUSTER_UNREADABLE
+        )
+        assert _pbm_commands(run) == []
+        assert _signals(run) == []
+
+    def test_a_start_sends_the_restore_once(self, tmp_path: Path) -> None:
+        """Run ``pbm restore`` once, with the string in its environment alone."""
+        before = int(time.time())
+
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_RESTORE_START],
+            STUB_MONGOSH_WRITES="ready",
+            STUB_ANSWER=f'{{"name":"{RESTORE_NAME}","snapshot":"{BACKUP_NAME}"}}',
+        )
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == [f"pbm restore {BACKUP_NAME} --yes -o json"]
+        summary = backup_outcome(run, BackupStepKind.PBM_RESTORE_START).summary
+        assert summary == PbmRestoreStartResult(
+            kind=BackupStepKind.PBM_RESTORE_START, name=RESTORE_NAME, backup=BACKUP_NAME
+        )
+        started_at, ended_at = read_command_times(_NONCE, run.stdout)
+        assert started_at is not None
+        assert ended_at is not None
+        assert before <= started_at <= ended_at
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    def test_the_same_start_run_again_sends_nothing(self, tmp_path: Path) -> None:
+        """Send one restore, and report the time recorded before it was sent."""
+        before = int(time.time())
+        run = self._start(tmp_path)
+        sent_at = int(start_record(tmp_path).read_text(encoding="utf-8"))
+        started_at = read_command_times(_NONCE, run.stdout).started_at
+        assert started_at is not None
+        assert before <= sent_at <= started_at
+
+        again = self._run_again(run)
+
+        assert self._sent(tmp_path) == 1
+        stdout = again.communicate()[0]
+        assert read_command_times(_NONCE, stdout) == (sent_at, None)
+        outcome = read_outcome(BackupStepKind.PBM_RESTORE_START, _NONCE, stdout)
+        assert outcome is not None
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert outcome.summary == PbmRestoreStartResult(
+            kind=BackupStepKind.PBM_RESTORE_START, name=None, backup=BACKUP_NAME
+        )
+
+    def test_two_runs_of_a_start_at_once_send_one_restore(self, tmp_path: Path) -> None:
+        """Let one of two runs send, and the other answer that it is not confirmed."""
+        run = self._start(tmp_path)
+        start_record(tmp_path).unlink()
+
+        both = [self._run_again(run, wait=False) for _ in range(2)]
+        outcomes = [
+            read_outcome(BackupStepKind.PBM_RESTORE_START, _NONCE, ran.communicate()[0])
+            for ran in both
+        ]
+
+        assert self._sent(tmp_path) == len(both), "one of the first run, one of these"
+        assert sorted(str(outcome and outcome.reason) for outcome in outcomes) == [
+            "None",
+            "start_unconfirmed",
+        ]
+
+    @pytest.mark.parametrize("clock", ["", str(SEND_BEFORE)], ids=["early", "late"])
+    @pytest.mark.parametrize("answer", ["not_primary", "restore_waiting", "ready"])
+    def test_a_recorded_start_is_not_answered_with_a_refusal(
+        self, tmp_path: Path, answer: str, clock: str
+    ) -> None:
+        """Say that a restore may run and since when, whatever the cluster is like."""
+        record = start_record(tmp_path)
+        record.parent.mkdir(parents=True)
+        record.write_text("1798278071\n", encoding="utf-8")
+
+        run = self._start(tmp_path, STUB_MONGOSH_WRITES=answer, STUB_CLOCK=clock)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert read_command_times(_NONCE, run.stdout) == (1798278071, None)
+        assert _pbm_commands(run) == []
+
+    def test_a_start_that_was_refused_can_run_again(self, tmp_path: Path) -> None:
+        """Send from a script whose earlier run sent nothing."""
+        run = self._start(tmp_path, STUB_MONGOSH_WRITES="restore_waiting")
+        assert start_record(tmp_path).read_bytes() == b""
+        stub = tmp_path / "bin/mongosh"
+        text = stub.read_text(encoding="utf-8")
+        stub.write_text(
+            text.replace("WRITES=restore_waiting", "WRITES=ready"), encoding="utf-8"
+        )
+
+        again = self._run_again(run)
+
+        assert again.returncode == 0
+        assert self._sent(tmp_path) == 1
+
+    def test_the_most_settled_commands_reach_the_query(self, tmp_path: Path) -> None:
+        """Run with as many settled commands as a step can be given."""
+        body = build_restore_start_script(
+            nonce=_NONCE,
+            name=BACKUP_NAME,
+            settled_commands=[f"{no:024x}" for no in range(MAX_SETTLED_COMMANDS)],
+            send_before=SEND_BEFORE,
+        )
+
+        run_restore_step(tmp_path, body, STUB_MONGOSH_WRITES="ready")
+
+        assert self._sent(tmp_path) == 1
+
+    def test_a_start_that_cannot_be_recorded_sends_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """Refuse before the send when the member cannot make the record."""
+        directory = start_record(tmp_path).parent
+        directory.parent.mkdir(parents=True)
+        directory.touch()
+        body = RESTORE_BODIES[BackupStepKind.PBM_RESTORE_START]
+        store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+
+        run = run_step(tmp_path, body, STUB_MONGOSH_WRITES="ready")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_NOT_RECORDED
+        assert _pbm_commands(run) == []
+
+    def test_a_record_that_cannot_be_opened_still_counts(self, tmp_path: Path) -> None:
+        """Say that a restore may run when the record is there but cannot be locked."""
+        start_record(tmp_path).mkdir(parents=True)
+
+        run = self._start(tmp_path)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert _pbm_commands(run) == []
+
+    def test_a_start_whose_record_may_not_last_sends_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """Refuse before the send when the record did not reach the disk."""
+        run = self._start(tmp_path, STUB_SYNC_RC="1")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_NOT_RECORDED
+        record = start_record(tmp_path)
+        starts, app, shared, state = record.parents[:4]
+        synced = f"sync -- {record} {shared} {app} {starts} {state}"
+        assert synced in run.argv.splitlines()
+        assert record.read_bytes() == b""
+        assert self._sent(tmp_path) == 0
+
+    @pytest.mark.parametrize(
+        "clock",
+        [
+            f"{SEND_BEFORE}",
+            f"{SEND_BEFORE + 900}",
+            f"{SEND_BEFORE - 300} {SEND_BEFORE}",
+            f"{SEND_BEFORE - 300} {SEND_BEFORE + 86400}",
+            "none",
+        ],
+        ids=["on-time", "late", "late-while-reading", "clock-jumped", "no-clock"],
+    )
+    def test_a_start_sends_nothing_once_it_is_too_late(
+        self, tmp_path: Path, clock: str
+    ) -> None:
+        """Compare the host's clock before the readings and again before the send."""
+        run = self._start(tmp_path, STUB_CLOCK=clock)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_TOO_LATE
+        assert outcome.result.kind is StepResultKind.FAILED
+        assert start_record(tmp_path).read_bytes() == b""
+        assert self._sent(tmp_path) == 0
+        assert ("mongosh" in run.argv) is (" " in clock)
+
+    def test_a_clock_set_back_before_the_send_does_not_stop_it(
+        self, tmp_path: Path
+    ) -> None:
+        """Send when both readings are early enough, in whichever order."""
+        run = self._start(tmp_path, STUB_CLOCK=f"{SEND_BEFORE - 1} {SEND_BEFORE - 900}")
+
+        assert run.returncode == 0
+        assert self._sent(tmp_path) == 1
+
+    def test_a_directory_that_is_there_keeps_its_mode(self, tmp_path: Path) -> None:
+        """Make only the missing directories of the record."""
+        starts, app, shared = start_record(tmp_path).parents[:3]
+        shared.mkdir(parents=True)
+
+        run = self._start(tmp_path)
+
+        made = [line for line in run.argv.splitlines() if line.startswith("install ")]
+        assert made == [
+            f"install -d -m 0700 -o root -g root {path}" for path in (app, starts)
+        ]
+
+    def test_only_old_records_of_other_starts_are_removed(self, tmp_path: Path) -> None:
+        """Keep the records of a year, and the run's own of any age."""
+        own = start_record(tmp_path)
+        own.parent.mkdir(parents=True)
+        old, recent = own.with_name("old"), own.with_name("recent")
+        for record, days in ((own, 400), (old, 400), (recent, 300)):
+            record.touch()
+            then = time.time() - days * 24 * 3600
+            os.utime(record, (then, then))
+
+        run = self._start(tmp_path)
+
+        assert run.returncode == 0
+        assert sorted(own.parent.iterdir()) == sorted([own, recent])
+
+    def test_a_start_whose_answer_is_lost_is_unconfirmed(self, tmp_path: Path) -> None:
+        """Say that a restore may run when ``pbm`` failed without its own reason."""
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_RESTORE_START],
+            STUB_MONGOSH_WRITES="ready",
+            STUB_ANSWER_ERROR="Error: send command: host-name refused",
+            STUB_ANSWER_RC="1",
+        )
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_RESTORE_START)
+        assert outcome.reason is HostStepReason.START_UNCONFIRMED
+        assert "host-name" not in run.stdout + run.stderr
+
+    def test_a_restart_kills_the_agent_and_starts_another(self, tmp_path: Path) -> None:
+        """Kill before the start, never restart, and report both processes."""
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_AGENT_RESTART],
+            STUB_MONGOSH_WRITES="ready",
+        )
+
+        assert run.returncode == 0
+        assert _signals(run) == [
+            "systemctl kill -s SIGKILL pbm-agent.service",
+            "systemctl start --no-block pbm-agent.service",
+        ]
+        summary = backup_outcome(run, BackupStepKind.PBM_AGENT_RESTART).summary
+        assert isinstance(summary, PbmAgentRestartResult)
+        assert summary.model_dump(exclude={"read_at"}) == {
+            "kind": BackupStepKind.PBM_AGENT_RESTART,
+            "running": True,
+            "pid": 5151,
+            "started_at": 1798279472,
+            "other_processes": 0,
+            "foreign_processes": 0,
+            "previous_pid": 4242,
+            "previous_started_at": 1798278071,
+        }
+
+    @pytest.mark.parametrize(
+        ("stub", "signals"),
+        [
+            ({"STUB_KILL_FAILS": "1"}, 1),
+            ({"STUB_START_FAILS": "1"}, 2),
+            ({"STUB_NEW_ORDER": "1000"}, 2),
+        ],
+        ids=["old-process-stays", "no-new-process", "not-a-later-start"],
+    )
+    def test_a_restart_counts_only_with_a_new_process(
+        self, tmp_path: Path, stub: dict[str, str], signals: int
+    ) -> None:
+        """Fail unless the old process is gone and one started later runs."""
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_AGENT_RESTART],
+            STUB_MONGOSH_WRITES="ready",
+            **stub,
+        )
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_AGENT_RESTART)
+        assert run.returncode == 1
+        assert outcome.reason is HostStepReason.AGENT_NOT_RESTARTED
+        assert outcome.summary is None
+        assert len(_signals(run)) == signals
+
+    @pytest.mark.parametrize(
+        ("comm", "state", "uids", "user", "restarted"),
+        [
+            ("pbm-agent", "S (sleeping)", "998 998", "pbm", False),
+            ("pbm-agent", "S (sleeping)", "0 0", "pbm", False),
+            ("pbm-agent", "S (sleeping)", "1000 1000", "pbm", True),
+            ("pbm-agent", "S (sleeping)", "1000 0", "pbm", True),
+            ("pbm-agent", "S (sleeping)", "998 998", "root", True),
+            ("pbm-agent", "S (sleeping)", "1000 1000", "gone", False),
+            ("pbm-agent", "Z (zombie)", "998 998", "pbm", True),
+            ("mongod", "S (sleeping)", "998 998", "pbm", True),
+        ],
+        ids=[
+            "units-user",
+            "root",
+            "another-user",
+            "another-user-as-root",
+            "unit-of-root",
+            "unknown-user",
+            "ended",
+            "another-program",
+        ],
+    )
+    def test_an_agent_outside_the_unit_undoes_a_restart(
+        self,
+        tmp_path: Path,
+        comm: str,
+        state: str,
+        uids: str,
+        user: str,
+        *,
+        restarted: bool,
+    ) -> None:
+        """Fail while root or the unit's user runs another pbm-agent on the host."""
+        add_process(tmp_path, 77, comm, state, uids=uids)
+
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_AGENT_RESTART],
+            STUB_MONGOSH_WRITES="ready",
+            STUB_USER=user,
+        )
+
+        assert (run.returncode == 0) is restarted
+
+    def test_an_agent_of_another_user_is_counted_apart(self, tmp_path: Path) -> None:
+        """Restart beside one, and report it on its own."""
+        add_process(tmp_path, 77, "pbm-agent", "S (sleeping)", uids="1000 1000")
+
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_AGENT_RESTART],
+            STUB_MONGOSH_WRITES="ready",
+            STUB_USER="pbm",
+        )
+
+        summary = backup_outcome(run, BackupStepKind.PBM_AGENT_RESTART).summary
+        assert isinstance(summary, PbmAgentRestartResult)
+        assert (summary.other_processes, summary.foreign_processes) == (0, 1)
+
+    def test_a_restart_starts_an_agent_that_did_not_run(self, tmp_path: Path) -> None:
+        """Kill nothing when the unit has no process, and report none as killed."""
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.PBM_AGENT_RESTART],
+            STUB_MONGOSH_WRITES="ready",
+            STUB_MAIN_PID="0",
+        )
+
+        assert _signals(run) == ["systemctl start --no-block pbm-agent.service"]
+        summary = backup_outcome(run, BackupStepKind.PBM_AGENT_RESTART).summary
+        assert isinstance(summary, PbmAgentRestartResult)
+        assert (summary.pid, summary.previous_pid) == (5151, None)
+
+    @pytest.mark.parametrize(
+        ("main_pid", "running", "started_at"),
+        [("4242", True, 1798278071), ("0", False, None)],
+    )
+    def test_a_reading_of_the_agent_changes_and_asks_nothing(
+        self, tmp_path: Path, main_pid: str, started_at: int | None, *, running: bool
+    ) -> None:
+        """Report the unit's process and the others, without MongoDB or a signal.
+
+        One process ends while the step looks, so nothing of it can be read.
+        """
+        add_process(tmp_path, 77, "pbm-agent", "T (stopped)")
+        (tmp_path / "root/proc/99").mkdir()
+
+        run = run_restore_step(tmp_path, _AGENT_READ_BODY, STUB_MAIN_PID=main_pid)
+
+        summary = backup_outcome(run, BackupStepKind.PBM_AGENT_RESTART).summary
+        assert isinstance(summary, PbmAgentRestartResult)
+        assert (summary.running, summary.started_at) == (running, started_at)
+        assert summary.other_processes == 1
+        assert summary.previous_pid is None
+        assert _signals(run) == []
+        assert "mongosh" not in run.argv
+
+    @pytest.mark.parametrize("failing", [False, True])
+    @pytest.mark.parametrize(
+        ("step_kind", "done"),
+        [
+            (BackupStepKind.USERS_UPSERT, {"created": True}),
+            (BackupStepKind.USER_LOGIN, {"logged_in": False, "primary": True}),
+        ],
+    )
+    def test_a_users_password_reaches_one_mongosh_alone(
+        self,
+        tmp_path: Path,
+        step_kind: BackupStepKind,
+        done: dict[str, bool],
+        *,
+        failing: bool,
+    ) -> None:
+        """Keep a short password out of every argv, output and other environment."""
+        answer = {"username": USER_NAME} | done
+
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[step_kind],
+            secret=SecretStr(USER_PASSWORD),
+            STUB_MONGOSH_WRITES="no_connection" if failing else json.dumps(answer),
+        )
+
+        assert run.returncode == int(failing)
+        assert (run.capture / "mongosh-password").read_text("utf-8") == USER_PASSWORD
+        assert (run.capture / "mongosh-uri").read_text("utf-8") == _URI
+        holding = {
+            name.split(".")[1]
+            for name, text in run.environments.items()
+            if USER_PASSWORD in text
+        }
+        assert holding == {"mongosh"}
+        assert USER_PASSWORD not in run.argv + run.stdout + run.stderr
+        assert USER_PASSWORD not in (run.capture / "restore.js").read_text("utf-8")
+        outcome = backup_outcome(run, step_kind)
+        assert USER_PASSWORD not in str(outcome)
+        assert (outcome.reason is None) is not failing
+
+    def test_an_own_login_needs_no_stored_string(self, tmp_path: Path) -> None:
+        """Log in with the runner's string on a member that lost the agent's."""
+        own = connection_uri(SecretStr(_PASSWORD), _PORT, "pmm automation")
+        answer = {"mode_before": 2, "mode": 1, "can_switch": True}
+
+        run = run_step(
+            tmp_path,
+            _OWN_LOGIN_BODY,
+            secret=own,
+            STUB_MONGOSH_WRITES=json.dumps(answer),
+        )
+
+        assert run.returncode == 0
+        assert (run.capture / "mongosh-uri").read_text(
+            "utf-8"
+        ) == own.get_secret_value()
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    def test_a_state_holding_the_password_is_withheld(self, tmp_path: Path) -> None:
+        """Print nothing of a state in which a client's name repeats the password."""
+        line = json.dumps({"clients": [{"application": _ENCODED}], "member": "node-1"})
+
+        run = run_restore_step(
+            tmp_path,
+            RESTORE_BODIES[BackupStepKind.RESTORE_STATE],
+            STUB_MONGOSH_WRITES=line,
+        )
+
+        assert "node-1" not in run.stdout
+        assert not any(form in run.stdout for form in secret_forms())
+        outcome = backup_outcome(run, BackupStepKind.RESTORE_STATE)
+        assert outcome.reason is HostStepReason.INVALID_RESULT
+
+
+def _command(id_: str, name: str = RESTORE_NAME, sent_at: int = 900) -> dict[str, Any]:
+    """Return a restore command as PBM stores it.
+
+    :param id_: Its id.
+    :param name: The restore's name.
+    :param sent_at: When it was sent.
+    :return: The document.
+    """
+    return {
+        "_id": id_,
+        "cmd": "restore",
+        "ts": sent_at,
+        "restore": {"name": name, "backupName": BACKUP_NAME},
+    }
+
+
+def _record(**change: Any) -> dict[str, Any]:
+    """Return a running restore's record as PBM stores it.
+
+    :param change: Fields to replace.
+    :return: The document.
+    """
+    return {
+        "_id": "a1",
+        "opid": COMMAND_ID,
+        "name": RESTORE_NAME,
+        "backup": BACKUP_NAME,
+        "type": "logical",
+        "status": "running",
+        "start_ts": 901,
+        "last_transition_ts": 905,
+        "hb": {"$t": 990},
+        "conditions": [{"status": "starting"}, {"status": "running"}],
+        "replsets": [{"status": "running", "txns": ["a-literal"]}],
+    } | change
+
+
+def _lock(heartbeat_at: int, **change: Any) -> dict[str, Any]:
+    """Return a lock as PBM stores it.
+
+    :param heartbeat_at: The seconds of its heartbeat.
+    :param change: Fields to replace.
+    :return: The document.
+    """
+    return {
+        "_id": "l1",
+        "type": "restore",
+        "opid": COMMAND_ID,
+        "replset": "rs0",
+        "node": "node-1:27017",
+        "hb": {"$t": heartbeat_at},
+    } | change
+
+
+#: The primary's agent as PBM stores it, well and with a heartbeat of ten seconds ago.
+_AGENT: dict[str, Any] = {
+    "n": "node-1:27017",
+    "hb": {"$t": 990},
+    "pbms": {"ok": True},
+    "nodes": {"ok": True},
+    "stors": {"ok": True},
+}
+#: Another waiting command's id.
+_OTHER_ID = "f" * 24
+#: What a user that may switch the write block has.
+#: MongoDB's number for a cluster that blocks users' writes.
+_WRITES_BLOCKED = 2
+_MAY_SWITCH = [{"resource": {"cluster": True}, "actions": ["setUserWriteBlockMode"]}]
+
+
+def _pbm_world(**collections: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return a made-up replica set with PBM's collections.
+
+    :param collections: The collections, by name.
+    :return: The replica set.
+    """
+    return cluster(pbm={"pbmCmd": [], "pbmRestores": [], **collections}, mode=1)
+
+
+class TestLocksQuery:
+    """Run the status step's query for the locks against made-up replica sets."""
+
+    def test_the_locks_of_both_collections_are_listed(self, tmp_path: Path) -> None:
+        """Write the primary's time and each lock's id, type and heartbeat."""
+        world = _pbm_world(
+            pbmLock=[_lock(400, type="delete")], pbmLockOp=[_lock(995, type="pitr")]
+        )
+
+        assert json.loads(run_query(tmp_path, _LOCKS_QUERY, world)) == {
+            "cluster_time": 1000,
+            "locks": [
+                {"id": COMMAND_ID, "type": "delete", "heartbeat_at": 400},
+                {"id": COMMAND_ID, "type": "pitr", "heartbeat_at": 995},
+            ],
+        }
+
+    def test_a_member_that_is_no_primary_answers_with_a_word(
+        self, tmp_path: Path
+    ) -> None:
+        """Read no lock where a heartbeat may be older than on the primary."""
+        world = _pbm_world(pbmLock=[_lock(400)]) | {
+            "hellos": [_PRIMARY | {"isWritablePrimary": False}]
+        }
+
+        assert run_query(tmp_path, _LOCKS_QUERY, world) == "no_primary\n"
+
+
+class TestRestoreStateQuery:
+    """Run the state step's query against made-up replica sets."""
+
+    @staticmethod
+    def _state(tmp_path: Path, world: Mapping[str, Any]) -> RestoreStateResult:
+        """Run the query and read its line as the step's reader does.
+
+        :param tmp_path: The test's temporary directory.
+        :param world: The replica set.
+        :return: The state.
+        """
+        line = run_query(
+            tmp_path, _RESTORE_STATE_QUERY, world, OM_QUERY_NAME=RESTORE_NAME
+        )
+        assert "a-literal" not in line
+        return RestoreStateResult.model_validate(
+            {"kind": BackupStepKind.RESTORE_STATE, **json.loads(line)}
+        )
+
+    def test_a_write_block_mode_not_known_yet_is_read_again(
+        self, tmp_path: Path
+    ) -> None:
+        """Report the mode the server gives a moment later."""
+        world = _pbm_world() | {"modes": [0, 0, 2]}
+
+        assert self._state(tmp_path, world).write_block_mode == _WRITES_BLOCKED
+
+    def test_pbms_own_loading_connections_are_no_clients(self, tmp_path: Path) -> None:
+        """Count PBM's connections that load the data, also the one that never logs in."""
+        operations = [
+            connection("mongorestore", None, client="127.0.0.1:4000", active=True),
+            connection("mongorestore", "admin.om_pbm", client="127.0.0.1:4001"),
+            connection("pbm-agent", None, client="127.0.0.1:4002"),
+            connection("sdk", None, client="127.0.0.1:4003", active=True),
+        ]
+
+        state = self._state(tmp_path, _pbm_world() | {"operations": operations})
+
+        assert state.clients == []
+        assert state.client_connections == 0
+        assert state.connections_left_out == len(operations)
+
+    def test_a_client_that_did_not_log_in_is_listed(self, tmp_path: Path) -> None:
+        """List a connection that only watches, but none that said nothing of itself."""
+        operations = [
+            connection("orders", None, active=True),
+            connection(None, None),
+            silent_connection(),
+            connection("sdk", "shop.app"),
+        ]
+
+        state = self._state(tmp_path, _pbm_world() | {"operations": operations})
+
+        assert state.clients is not None
+        assert {(client.application, client.user) for client in state.clients} == {
+            ("orders", None),
+            (None, None),
+            ("sdk", "shop.app"),
+        }
+        assert state.client_connections == len(state.clients)
+        assert state.connections_left_out == 1
+
+    @pytest.mark.parametrize(
+        "change", list(NOT_KNOWN_TO_ENFORCE.values()), ids=list(NOT_KNOWN_TO_ENFORCE)
+    )
+    def test_a_client_that_may_write_without_a_login_is_listed(
+        self, tmp_path: Path, change: dict[str, Any]
+    ) -> None:
+        """List what may be another's than PBM's unless authentication is enforced."""
+        operations = [
+            connection("sdk", None),
+            connection("mongorestore", None),
+            silent_connection(),
+            connection("mongorestore", "admin.om_pbm"),
+            connection("pbm-agent", None),
+        ]
+
+        state = self._state(
+            tmp_path, _pbm_world() | {"operations": operations} | change
+        )
+
+        assert state.clients is not None
+        assert {(client.application, client.user) for client in state.clients} == {
+            ("sdk", None),
+            ("mongorestore", None),
+            (None, None),
+        }
+        assert state.connections_left_out == len(operations) - len(state.clients)
+
+    def test_a_mongorestore_of_another_user_is_a_client(self, tmp_path: Path) -> None:
+        """List one run by hand on PBM's own host, beside PBM's."""
+        operations = [
+            connection("mongorestore", None, client="127.0.0.1:4000", active=True),
+            connection("mongorestore", "admin.om_pbm", client="127.0.0.1:4001"),
+            connection("mongorestore", None, client="127.0.0.1:4002", active=True),
+            connection("mongorestore", "admin.root", client="127.0.0.1:4003"),
+            connection("mongorestore2", None),
+        ]
+
+        state = self._state(tmp_path, _pbm_world() | {"operations": operations})
+
+        assert state.clients is not None
+        assert [(client.application, client.user) for client in state.clients] == [
+            ("mongorestore", "admin.root"),
+            ("mongorestore2", None),
+        ]
+        assert state.connections_left_out == len(operations) - len(state.clients)
+
+    def test_commands_records_and_locks_join_by_id(self, tmp_path: Path) -> None:
+        """Report a running restore with every part under the command's id."""
+        world = _pbm_world(
+            pbmCmd=[_command(COMMAND_ID), {"_id": "x", "cmd": "backup", "ts": 1}],
+            pbmRestores=[_record()],
+            pbmLock=[_lock(995)],
+            pbmLockOp=[_lock(400, opid=None, type="delete")],
+        )
+
+        before = int(time.time())
+
+        state = self._state(tmp_path, world)
+
+        assert before <= state.read_at <= time.time()
+        assert (state.member, state.replica_set) == ("node-1:27017", "rs0")
+        assert (state.cluster_time, state.write_block_mode) == (1000, 1)
+        assert [command.model_dump() for command in state.commands] == [
+            {
+                "id": COMMAND_ID,
+                "name": RESTORE_NAME,
+                "backup": BACKUP_NAME,
+                "sent_at": 900,
+                "has_record": True,
+            }
+        ]
+        (record,) = state.records
+        assert record.model_dump() == {
+            "id": COMMAND_ID,
+            "name": RESTORE_NAME,
+            "backup": BACKUP_NAME,
+            "type": "logical",
+            "status": "running",
+            "started_at": 901,
+            "changed_at": 905,
+            "heartbeat_at": 990,
+            "data_dropped": True,
+            "error_code": None,
+            "error_namespace": None,
+        }
+        assert [(lock.id, lock.type, lock.heartbeat_at) for lock in state.locks] == [
+            (COMMAND_ID, "restore", 995),
+            (None, "delete", 400),
+        ]
+
+    def test_a_command_without_a_record_waits(self, tmp_path: Path) -> None:
+        """List the newest command first, told apart by its record."""
+        world = _pbm_world(
+            pbmCmd=[
+                _command(COMMAND_ID),
+                _command(_OTHER_ID, "2026-12-26T11:00:00Z", 950),
+            ],
+            pbmRestores=[_record()],
+        )
+
+        state = self._state(tmp_path, world)
+
+        assert [(command.id, command.has_record) for command in state.commands] == [
+            (_OTHER_ID, False),
+            (COMMAND_ID, True),
+        ]
+
+    @pytest.mark.parametrize(
+        ("change", "dropped", "code", "namespace"),
+        [
+            (
+                {
+                    "status": "error",
+                    "error": "check cluster: a-literal",
+                    "conditions": [{"status": "starting"}, {"status": "error"}],
+                    "replsets": [{"status": "starting"}],
+                },
+                False,
+                PbmRestoreErrorCode.FAILED,
+                None,
+            ),
+            (
+                {
+                    "status": "error",
+                    "error": (
+                        "mongorestore: restore mongo dump (successes: 0 / fails: 0): "
+                        "shop.capped: error restoring from archive on stdin: a-literal"
+                    ),
+                },
+                True,
+                PbmRestoreErrorCode.NAMESPACE_FAILED,
+                "shop.capped",
+            ),
+            (
+                {
+                    "status": "starting",
+                    "conditions": [{"status": "starting"}],
+                    "replsets": [
+                        {
+                            "status": "error",
+                            "error": "lost agent, last heartbeat: 5",
+                            "conditions": [{"status": "cleanupCluster"}],
+                        }
+                    ],
+                },
+                True,
+                PbmRestoreErrorCode.AGENT_LOST,
+                None,
+            ),
+        ],
+        ids=["before-the-drop", "one-namespace", "in-the-replica-set"],
+    )
+    def test_an_error_leaves_as_a_code(
+        self,
+        tmp_path: Path,
+        change: dict[str, Any],
+        code: PbmRestoreErrorCode,
+        namespace: str | None,
+        *,
+        dropped: bool,
+    ) -> None:
+        """Report whether data was dropped, the code and the namespace, never the text."""
+        state = self._state(tmp_path, _pbm_world(pbmRestores=[_record(**change)]))
+
+        (record,) = state.records
+        assert record.data_dropped is dropped
+        assert record.error_code is code
+        assert record.error_namespace == namespace
+
+    def test_a_status_that_is_no_word_is_unknown(self, tmp_path: Path) -> None:
+        """Repeat no text a record holds in place of a status."""
+        state = self._state(
+            tmp_path, _pbm_world(pbmRestores=[_record(status="a-literal x")])
+        )
+
+        assert state.records[0].status == "unknown"
+
+    def test_the_named_restore_is_reported_however_old(self, tmp_path: Path) -> None:
+        """Add the asked restore's record to the ten newest."""
+        newer = [
+            _record(name=f"2026-12-26T11:00:{number:02}Z", start_ts=2000 + number)
+            for number in range(12)
+        ]
+
+        state = self._state(tmp_path, _pbm_world(pbmRestores=[_record(), *newer]))
+
+        assert [record.name for record in state.records] == [
+            *(f"2026-12-26T11:00:{number:02}Z" for number in range(11, 1, -1)),
+            RESTORE_NAME,
+        ]
+
+    def test_commands_over_the_cap_are_cut_and_marked(self, tmp_path: Path) -> None:
+        """Keep the newest commands and say that others were left out."""
+        sent = [_command(f"{number:024x}", sent_at=number) for number in range(201)]
+
+        state = self._state(tmp_path, _pbm_world(pbmCmd=sent))
+
+        assert state.commands_truncated is True
+        assert [command.sent_at for command in state.commands] == list(
+            range(200, 0, -1)
+        )
+
+    def test_a_record_without_an_id_is_known_by_its_name(self, tmp_path: Path) -> None:
+        """Report a record that holds no command's id, and count its command as taken."""
+        world = _pbm_world(
+            pbmCmd=[_command(COMMAND_ID)], pbmRestores=[_record() | {"opid": None}]
+        )
+
+        state = self._state(tmp_path, world)
+
+        assert [(record.id, record.name) for record in state.records] == [
+            (None, RESTORE_NAME)
+        ]
+        assert [command.has_record for command in state.commands] == [True]
+
+    def test_a_primary_that_changed_gives_no_state(self, tmp_path: Path) -> None:
+        """Write the word for no primary when another election came in between."""
+        world = _pbm_world() | {"hellos": [_PRIMARY, _PRIMARY | {"electionId": "e2"}]}
+
+        assert run_query(tmp_path, _RESTORE_STATE_QUERY, world) == "no_primary\n"
+
+
+#: Every restore query, with the variables it needs.
+_RESTORE_QUERIES = {
+    "state": (_RESTORE_STATE_QUERY, {}),
+    "start": (_RESTORE_READY_QUERY, {}),
+    "restart": (_RESTART_READY_QUERY, {}),
+    "withdraw": (_WITHDRAW_QUERY, {"OM_QUERY_NAME": RESTORE_NAME}),
+    "write-block": (_WRITE_BLOCK_QUERY, {"OM_QUERY_ACTION": "read"}),
+    "user": (
+        _USER_QUERY,
+        {
+            "OM_QUERY_URI": _URI,
+            "OM_QUERY_NAME": USER_NAME,
+            "OM_QUERY_PASSWORD": USER_PASSWORD,
+            "OM_QUERY_ROLES": "[]",
+        },
+    ),
+}
+_LOGIN_VARIABLES = {
+    "OM_QUERY_URI": _URI,
+    "OM_QUERY_NAME": USER_NAME,
+    "OM_QUERY_PASSWORD": USER_PASSWORD,
+}
+
+
+class TestRestoreQueries:
+    """Run the other restore queries against made-up replica sets."""
+
+    @staticmethod
+    def _done(tmp_path: Path) -> list[Any]:
+        """Return what a query changed or logged in as.
+
+        :param tmp_path: The test's temporary directory.
+        :return: The entries, in order.
+        """
+        path = tmp_path / "member.json.done"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+
+    @pytest.mark.parametrize("name", list(_RESTORE_QUERIES))
+    def test_a_login_that_fails_has_its_own_word(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        """Tell a refused login from a cluster that cannot be read."""
+        query, variables = _RESTORE_QUERIES[name]
+
+        line = run_query(
+            tmp_path, query, _pbm_world() | {"login_fails": True}, **variables
+        )
+
+        assert line == "login_failed\n"
+
+    @pytest.mark.parametrize("name", ["state", "restart", "withdraw", "write-block"])
+    def test_a_replica_set_without_a_primary_has_its_own_word(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        """Say so when the member answers and knows no primary."""
+        query, variables = _RESTORE_QUERIES[name]
+        world = _pbm_world() | {
+            "unreachable": ["readPreference"],
+            "hellos": [{"setName": "rs0", "time": 1}],
+        }
+
+        assert run_query(tmp_path, query, world, **variables) == "no_primary\n"
+
+    @pytest.mark.parametrize("body", every_body())
+    def test_no_query_returns_a_call_from_a_try(self, body: str) -> None:
+        """Keep the server's errors inside, which only a real ``mongosh`` lets out."""
+        returned_call = r"\btry \{(?:(?!\bcatch\b).)*?\breturn \w[\w.]*\("
+        assert not re.search(returned_call, body, re.DOTALL)
+
+    @pytest.mark.parametrize("name", ["start", "user"])
+    def test_a_secondary_does_nothing(self, tmp_path: Path, name: str) -> None:
+        """Refuse on a member that is not the primary."""
+        query, variables = _RESTORE_QUERIES[name]
+        world = _pbm_world(pbmAgents=[_AGENT]) | {
+            "hellos": [_PRIMARY | {"isWritablePrimary": False}]
+        }
+
+        assert run_query(tmp_path, query, world, **variables) == "not_primary\n"
+        assert self._done(tmp_path) == []
+
+    @pytest.mark.parametrize(
+        "agents",
+        [
+            [],
+            [_AGENT | {"n": "node-2:27017"}],
+            [_AGENT | {"stors": {"ok": False}}],
+            [_AGENT | {"hb": {"$t": 969}}],
+        ],
+        ids=["none", "another-members", "not-ok", "silent"],
+    )
+    def test_a_start_needs_the_primarys_own_agent(
+        self, tmp_path: Path, agents: list[dict[str, Any]]
+    ) -> None:
+        """Send nothing while the agent that would take the restore is not well."""
+        world = _pbm_world(pbmAgents=agents)
+
+        assert run_query(tmp_path, _RESTORE_READY_QUERY, world) == "agent_not_ready\n"
+
+    @pytest.mark.parametrize(
+        "query", [_RESTORE_READY_QUERY, _RESTART_READY_QUERY], ids=["start", "restart"]
+    )
+    @pytest.mark.parametrize(
+        ("commands", "settled", "word"),
+        [
+            ([], "", "ready"),
+            ([_command(COMMAND_ID)], "", "ready"),
+            ([_command(_OTHER_ID, "2026-12-26T11:00:00Z")], "", "restore_waiting"),
+            (
+                [_command(_OTHER_ID, "2026-12-26T11:00:00Z")],
+                COMMAND_ID,
+                "restore_waiting",
+            ),
+            (
+                [_command(_OTHER_ID, "2026-12-26T11:00:00Z")],
+                f"{COMMAND_ID},{_OTHER_ID}",
+                "ready",
+            ),
+        ],
+        ids=["none", "taken", "waiting", "another-settled", "settled"],
+    )
+    def test_a_command_that_waits_stops_a_start_and_a_restart(
+        self,
+        tmp_path: Path,
+        query: str,
+        commands: list[dict[str, Any]],
+        settled: str,
+        word: str,
+    ) -> None:
+        """Pass over the settled commands and those with a record alone."""
+        world = _pbm_world(
+            pbmCmd=commands, pbmRestores=[_record(status="done")], pbmAgents=[_AGENT]
+        )
+
+        assert (
+            run_query(tmp_path, query, world, OM_QUERY_SETTLED=settled) == f"{word}\n"
+        )
+
+    @pytest.mark.parametrize("collection", ["pbmLock", "pbmLockOp"])
+    @pytest.mark.parametrize(
+        ("heartbeat_at", "word"), [(970, "pbm_busy_elsewhere"), (969, "ready")]
+    )
+    def test_a_live_lock_stops_a_restart(
+        self, tmp_path: Path, collection: str, heartbeat_at: int, word: str
+    ) -> None:
+        """Count a lock as alive for 30 seconds after its heartbeat, of any operation."""
+        world = _pbm_world(**{collection: [_lock(heartbeat_at, type="backup")]})
+
+        assert run_query(tmp_path, _RESTART_READY_QUERY, world) == f"{word}\n"
+
+    @pytest.mark.parametrize(
+        ("commands", "answer"),
+        [
+            ([_command(COMMAND_ID)], {"deleted": 1, "id": COMMAND_ID}),
+            ([], {"deleted": 0, "id": None}),
+            (
+                [_command(_OTHER_ID, RESTORE_NAME.replace("80Z", "81Z"))],
+                {"deleted": 0, "id": None},
+            ),
+        ],
+        ids=["waiting", "none", "another-name"],
+    )
+    def test_a_withdraw_deletes_the_named_restore_alone(
+        self, tmp_path: Path, commands: list[dict[str, Any]], answer: dict[str, Any]
+    ) -> None:
+        """Count what was deleted, and leave a command of another name."""
+        line = run_query(
+            tmp_path,
+            _WITHDRAW_QUERY,
+            _pbm_world(pbmCmd=commands),
+            OM_QUERY_NAME=RESTORE_NAME,
+        )
+
+        assert json.loads(line) == answer
+
+    @pytest.mark.parametrize(
+        ("change", "word"),
+        [
+            ({"delete_error": 20}, "withdraw_unsupported"),
+            ({"delete_error": 64}, "withdraw_failed"),
+            ({"delete_keeps": True}, "withdraw_failed"),
+            ({"taken": _record()}, "restore_started"),
+        ],
+        ids=["capped", "no-majority", "still-there", "taken-meanwhile"],
+    )
+    def test_a_withdraw_that_is_not_certain_says_why(
+        self, tmp_path: Path, change: dict[str, Any], word: str
+    ) -> None:
+        """Never report a command as withdrawn that may be taken."""
+        world = _pbm_world(pbmCmd=[_command(COMMAND_ID)]) | change
+
+        line = run_query(tmp_path, _WITHDRAW_QUERY, world, OM_QUERY_NAME=RESTORE_NAME)
+
+        assert line == f"{word}\n"
+
+    def test_a_restore_that_started_is_not_withdrawn(self, tmp_path: Path) -> None:
+        """Refuse by the record before a delete that would fail is tried."""
+        world = _pbm_world(pbmCmd=[_command(COMMAND_ID)], pbmRestores=[_record()])
+
+        line = run_query(
+            tmp_path,
+            _WITHDRAW_QUERY,
+            world | {"delete_error": 64},
+            OM_QUERY_NAME=RESTORE_NAME,
+        )
+
+        assert line == "restore_started\n"
+
+    @pytest.mark.parametrize(
+        ("action", "before", "after", "switched"),
+        [
+            ("read", 2, 2, []),
+            ("on", 1, 2, [{"global": True}]),
+            ("on", 2, 2, []),
+            ("on", 3, 3, []),
+            ("off", 2, 1, [{"global": False}]),
+            ("off", 1, 1, []),
+        ],
+    )
+    def test_the_write_block_is_switched_only_when_it_differs(
+        self,
+        tmp_path: Path,
+        action: str,
+        before: int,
+        after: int,
+        switched: list[dict[str, bool]],
+    ) -> None:
+        """Report the mode before and the one read after the switch."""
+        world = _pbm_world() | {"mode": before, "privileges": _MAY_SWITCH}
+
+        line = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION=action)
+
+        assert json.loads(line) == {
+            "mode_before": before,
+            "mode": after,
+            "can_switch": True,
+            "auth_enforced": True,
+        }
+        assert self._done(tmp_path) == switched
+
+    @pytest.mark.parametrize(
+        ("options", "enforced"),
+        list(SECURITY_OPTIONS.values()),
+        ids=list(SECURITY_OPTIONS),
+    )
+    def test_a_write_block_tells_whether_authentication_is_enforced(
+        self, tmp_path: Path, options: dict[str, Any], *, enforced: bool
+    ) -> None:
+        """Answer yes or no, and none of the server's options."""
+        world = _pbm_world() | {
+            "privileges": _MAY_SWITCH,
+            "options": {"parsed": options},
+        }
+
+        line = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION="read")
+
+        assert json.loads(line) == {
+            "mode_before": 1,
+            "mode": 1,
+            "can_switch": True,
+            "auth_enforced": enforced,
+        }
+
+    @pytest.mark.parametrize(
+        ("change", "enforced"),
+        list(zip(NOT_KNOWN_TO_ENFORCE.values(), [False, None, None], strict=True)),
+        ids=list(NOT_KNOWN_TO_ENFORCE),
+    )
+    @pytest.mark.parametrize(
+        ("action", "before", "after"), [("read", 1, 1), ("on", 1, 2), ("off", 2, 1)]
+    )
+    def test_a_write_block_is_switched_without_authentication_too(
+        self,
+        tmp_path: Path,
+        action: str,
+        before: int,
+        after: int,
+        change: dict[str, Any],
+        *,
+        enforced: bool | None,
+    ) -> None:
+        """Read and switch as with it, and say that it is off or not known."""
+        world = _pbm_world() | {"mode": before, "privileges": _MAY_SWITCH} | change
+
+        line = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION=action)
+
+        assert json.loads(line) == {
+            "mode_before": before,
+            "mode": after,
+            "can_switch": True,
+            "auth_enforced": enforced,
+        }
+        assert len(self._done(tmp_path)) == (before != after)
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"mode": None},
+            {"fcv": {"version": "5.0"}},
+            {"privileges": []},
+            {
+                "privileges": [
+                    {"resource": {"db": "", "collection": ""}, "actions": ["anyAction"]}
+                ]
+            },
+        ],
+        ids=["no-such-mode", "old-fcv", "no-privilege", "not-on-the-cluster"],
+    )
+    def test_a_write_block_that_cannot_be_switched_is_read_but_not_tried(
+        self, tmp_path: Path, change: dict[str, Any]
+    ) -> None:
+        """Say so on a reading, and refuse a switch before the command."""
+        world = _pbm_world() | {"privileges": _MAY_SWITCH} | change
+
+        read = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION="read")
+        on = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION="on")
+
+        assert json.loads(read)["can_switch"] is False
+        assert on == "write_block_unavailable\n"
+        assert self._done(tmp_path) == []
+
+    @pytest.mark.parametrize(
+        ("action", "modes", "answered", "switched"),
+        [
+            ("read", [0, 0, 2], (2, 2), []),
+            ("on", [0, 1, 2], (1, 2), [{"global": True}]),
+            ("on", [1, 0, 0, 0, 0, 2], (1, 2), [{"global": True}]),
+            ("off", [0, 2, 0, 1], (2, 1), [{"global": False}]),
+            ("on", [0, 2], (2, 2), []),
+        ],
+        ids=["read", "before-on", "after-on", "around-off", "already-on"],
+    )
+    def test_a_mode_the_server_does_not_know_yet_is_read_again(
+        self,
+        tmp_path: Path,
+        action: str,
+        modes: list[int],
+        answered: tuple[int, int],
+        switched: list[dict[str, bool]],
+    ) -> None:
+        """Wait for the mode, and send the switch once."""
+        world = _pbm_world() | {"modes": modes, "privileges": _MAY_SWITCH}
+
+        line = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION=action)
+
+        assert json.loads(line) == {
+            "mode_before": answered[0],
+            "mode": answered[1],
+            "can_switch": True,
+            "auth_enforced": True,
+        }
+        assert self._done(tmp_path) == switched
+
+    @pytest.mark.parametrize(
+        ("action", "modes", "switched"),
+        [
+            ("read", [0], []),
+            ("on", [0], []),
+            ("on", [1, 0], [{"global": True}]),
+            ("off", [2, 0], [{"global": False}]),
+        ],
+        ids=["read", "before", "after-on", "after-off"],
+    )
+    def test_a_mode_that_stays_unknown_ends_the_query(
+        self,
+        tmp_path: Path,
+        action: str,
+        modes: list[int],
+        switched: list[dict[str, bool]],
+    ) -> None:
+        """Answer nothing, neither a mode nor its absence, and switch at most once."""
+        world = _pbm_world() | {"modes": modes, "privileges": _MAY_SWITCH}
+
+        with pytest.raises(subprocess.CalledProcessError) as ended:
+            run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION=action)
+
+        assert b"write block is not known" in ended.value.stderr
+        assert not (tmp_path / "written.json").exists()
+        assert self._done(tmp_path) == switched
+
+    @pytest.mark.parametrize("action", ["on", "off"])
+    def test_a_check_is_refused_a_switch_on_the_host(
+        self, tmp_path: Path, action: str
+    ) -> None:
+        """Send no command, though the server and the user would allow it."""
+        world = _pbm_world() | {
+            "mode": 1 if action == "on" else 2,
+            "privileges": _MAY_SWITCH,
+        }
+
+        line = run_query(
+            tmp_path,
+            _WRITE_BLOCK_QUERY,
+            world,
+            OM_QUERY_ACTION=action,
+            OM_QUERY_READ_ONLY="1",
+        )
+
+        assert line == "write_block_unavailable\n"
+        assert self._done(tmp_path) == []
+
+    @pytest.mark.parametrize("mode", [1, 2])
+    def test_a_check_reads_whether_the_block_can_be_switched(
+        self, tmp_path: Path, mode: int
+    ) -> None:
+        """Answer with and without a block, and change neither."""
+        world = _pbm_world() | {"mode": mode, "privileges": _MAY_SWITCH}
+
+        line = run_query(
+            tmp_path,
+            _WRITE_BLOCK_QUERY,
+            world,
+            OM_QUERY_ACTION="read",
+            OM_QUERY_READ_ONLY="1",
+        )
+
+        assert json.loads(line) == {
+            "mode_before": mode,
+            "mode": mode,
+            "can_switch": True,
+            "auth_enforced": True,
+        }
+        assert self._done(tmp_path) == []
+
+    @pytest.mark.parametrize("change", [{"switch_error": 13}, {"switch_ignored": True}])
+    def test_a_switch_without_its_effect_failed(
+        self, tmp_path: Path, change: dict[str, Any]
+    ) -> None:
+        """Fail on the server's error and on a mode that did not follow."""
+        world = _pbm_world() | {"privileges": _MAY_SWITCH} | change
+
+        line = run_query(tmp_path, _WRITE_BLOCK_QUERY, world, OM_QUERY_ACTION="on")
+
+        assert line == "write_block_failed\n"
+
+    @pytest.mark.parametrize("mode", list(RolesMode))
+    @pytest.mark.parametrize("accounts", [[], [USER_NAME]], ids=["missing", "there"])
+    @pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+    def test_a_user_is_written_and_then_logs_in(
+        self, tmp_path: Path, host: str, accounts: list[str], mode: RolesMode
+    ) -> None:
+        """Set the password and the roles, then log in, over ``127.0.0.1`` alone."""
+        query, variables = _RESTORE_QUERIES["user"]
+        roles = [{"role": "readWrite", "db": "shop"}]
+        password = {"pwd": USER_PASSWORD}
+        expected = {
+            (False, "replace"): [{"createUser": USER_NAME, "roles": roles} | password],
+            (False, "add"): [{"createUser": USER_NAME, "roles": roles} | password],
+            (True, "replace"): [{"updateUser": USER_NAME, "roles": roles} | password],
+            (True, "add"): [
+                {"updateUser": USER_NAME} | password,
+                {"grantRolesToUser": USER_NAME, "roles": roles},
+            ],
+        }[bool(accounts), mode.value]
+        world = _pbm_world() | {"accounts": accounts, "logs_uris": True}
+
+        line = run_query(
+            tmp_path,
+            query,
+            world,
+            **variables
+            | {
+                "OM_QUERY_ROLES": json.dumps(roles),
+                "OM_QUERY_ACTION": mode.value,
+                "OM_QUERY_URI": _URI.replace("localhost", host),
+            },
+        )
+
+        assert json.loads(line) == {"username": USER_NAME, "created": not accounts}
+        uri, *written, own_uri, login = self._done(tmp_path)
+        majority = {"writeConcern": {"w": "majority", "wtimeout": 30_000}}
+        assert written == [command | majority for command in expected]
+        member = f"127.0.0.1:{_PORT}/"
+        assert uri.startswith(
+            f"mongodb://{PBM_USER}:{_ENCODED}@{member}?authSource=admin&directConnection=true&"
+        )
+        assert own_uri.startswith(f"mongodb://{member}?directConnection=true&")
+        assert login == {"user": USER_NAME, "password": USER_PASSWORD}
+
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            f"mongodb://{PBM_USER}:x@node-2:{_PORT}/?authSource=admin",
+            f"mongodb://{PBM_USER}:x@localhost:{_PORT},node-2:{_PORT}/?authSource=admin",
+            f"mongodb://{PBM_USER}:x@localhost:{_PORT}/?authSource=admin&proxyHost=node-2",
+            f"mongodb://localhost:{_PORT}/?authSource=admin",
+            f"mongodb+srv://{PBM_USER}:x@localhost/?authSource=admin",
+        ],
+        ids=["another-host", "two-hosts", "more-options", "no-login", "srv"],
+    )
+    def test_a_user_is_not_written_over_another_string(
+        self, tmp_path: Path, uri: str
+    ) -> None:
+        """Open no connection with a string PMM does not write."""
+        query, variables = _RESTORE_QUERIES["user"]
+        world = _pbm_world() | {"logs_uris": True}
+
+        line = run_query(tmp_path, query, world, **variables | {"OM_QUERY_URI": uri})
+
+        assert line == "no_connection\n"
+        assert self._done(tmp_path) == []
+
+    @pytest.mark.parametrize(
+        ("refusals", "logged_in"), [([], True), ([18], True), ([18, 18], False)]
+    )
+    @pytest.mark.parametrize("primary", [True, False], ids=["primary", "secondary"])
+    def test_a_login_is_tried_on_the_member_alone(
+        self,
+        tmp_path: Path,
+        refusals: list[int],
+        *,
+        logged_in: bool,
+        primary: bool,
+    ) -> None:
+        """Try once more after a refusal, over ``127.0.0.1`` alone, and name the member."""
+        world = _pbm_world() | {
+            "logs_uris": True,
+            "hellos": [_PRIMARY if primary else {"secondary": True}],
+            "auth_error": [*refusals, 0],
+        }
+
+        line = run_query(tmp_path, _LOGIN_QUERY, world, **_LOGIN_VARIABLES)
+
+        assert json.loads(line) == {
+            "username": USER_NAME,
+            "logged_in": logged_in,
+            "primary": primary,
+        }
+        done = self._done(tmp_path)
+        uris = [entry for entry in done if isinstance(entry, str)]
+        assert len(uris) == min(len(refusals) + 1, 2)
+        assert {uri.split("&")[0] for uri in uris} == {
+            f"mongodb://127.0.0.1:{_PORT}/?directConnection=true"
+        }
+        assert [entry for entry in done if entry not in uris] == [
+            {"slept": _LOGIN_PAUSE_MS}
+        ] * bool(refusals) + [
+            {"user": USER_NAME, "password": USER_PASSWORD}
+        ] * logged_in
+
+    def test_the_second_try_names_the_member_as_it_is_then(
+        self, tmp_path: Path
+    ) -> None:
+        """Say that a member which stepped down in between was no primary."""
+        world = _pbm_world() | {
+            "hellos": [_PRIMARY, {"secondary": True}],
+            "auth_error": 18,
+        }
+
+        line = run_query(tmp_path, _LOGIN_QUERY, world, **_LOGIN_VARIABLES)
+
+        assert json.loads(line)["primary"] is False
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"unreachable": ["127.0.0.1"]},
+            {"auth_error": 91},
+            {"auth_error": [18, 91]},
+            {"hellos": [{"arbiterOnly": True}], "auth_error": 18},
+        ],
+        ids=["unreachable", "shutting-down", "refused-then-shutting-down", "arbiter"],
+    )
+    def test_a_member_that_cannot_tell_says_nothing_of_a_login(
+        self, tmp_path: Path, change: dict[str, Any]
+    ) -> None:
+        """End without an answer, which the step reports as not read."""
+        with pytest.raises(subprocess.CalledProcessError):
+            run_query(tmp_path, _LOGIN_QUERY, _pbm_world() | change, **_LOGIN_VARIABLES)
+
+        assert not (tmp_path / "written.json").exists()
+
+    def test_a_login_needs_the_port_of_a_string_pmm_stores(
+        self, tmp_path: Path
+    ) -> None:
+        """Try no login with a string of another form."""
+        variables = _LOGIN_VARIABLES | {
+            "OM_QUERY_URI": _URI.replace("localhost", "node-2")
+        }
+
+        line = run_query(tmp_path, _LOGIN_QUERY, _pbm_world(), **variables)
+
+        assert line == "no_connection\n"
+        assert self._done(tmp_path) == []
+
+    def test_a_user_that_cannot_be_given_a_role_is_not_restored(
+        self, tmp_path: Path
+    ) -> None:
+        """Fail when the roles could not be added, though the password was set."""
+        query, variables = _RESTORE_QUERIES["user"]
+        world = _pbm_world() | {"accounts": [USER_NAME], "grant_error": 31}
+
+        line = run_query(
+            tmp_path, query, world, **variables | {"OM_QUERY_ACTION": "add"}
+        )
+
+        assert line == "users_not_restored\n"
+
+    @pytest.mark.parametrize("change", [{"user_error": 31}, {"auth_error": 18}])
+    def test_a_user_that_cannot_log_in_is_not_restored(
+        self, tmp_path: Path, change: dict[str, Any]
+    ) -> None:
+        """Answer with one word, never with the server's error or the password."""
+        query, variables = _RESTORE_QUERIES["user"]
+
+        line = run_query(tmp_path, query, _pbm_world() | change, **variables)
+
+        assert line == "users_not_restored\n"

@@ -23,6 +23,7 @@ receipt lives in the real in-memory session.
 """
 
 import asyncio
+import dataclasses
 import hashlib
 import logging
 import os
@@ -82,8 +83,13 @@ from app.tasks.db.seed import NOMAD_EXEC_ARTIFACT
 from app.tasks.deps import get_session
 from app.tasks.execution.executors.nomad.steps import NomadStep
 from app.tasks.execution.models import BaseExecutor
+from app.tasks.execution_request_secrets import RESTRICTED_OUTPUT_META_KEY
 from app.tasks.main import tasks_app
-from app.tasks.models import TaskLog, TaskLogType, TaskWrite
+from app.tasks.models import (
+    TaskLog,
+    TaskLogType,
+    TaskWrite,
+)
 from app.tasks.task_status import TaskHistoryStatusEnum
 from tests.app.extensions.apps.conftest import history_lookup_api, history_page
 from tests.app.factories import TaskFactory
@@ -470,6 +476,27 @@ class TestScriptScratch:
         assert meta.interpreter == ROOT_INTERPRETER
         assert meta.target == "node00"
         assert meta.snippet_filename == scratch.filename(token)
+        assert meta.restricted_output is None
+
+    @pytest.mark.asyncio
+    async def test_post_marks_a_run_whose_output_is_restricted(
+        self, scratch: ScriptScratch
+    ) -> None:
+        """Submit the mark for an app that asks for it, in the key the Tasks API reads."""
+        restricted = dataclasses.replace(scratch, restricted_output=True)
+        with (
+            patch.object(
+                exec_artifact, "build_artifact_download_url", return_value=_URL
+            ),
+            patch.object(
+                exec_artifact, "post_task_execution", _post(_HISTORY_ID)
+            ) as post,
+        ):
+            await restricted._post(AsyncMock(), None, "node00", str(uuid4()), _DIGEST)
+
+        assert post.await_args is not None
+        dumped = post.await_args.args[2].model_dump(by_alias=True, exclude_none=True)
+        assert dumped[RESTRICTED_OUTPUT_META_KEY] is True
 
     @pytest.mark.asyncio
     async def test_post_without_a_history_id_raises(

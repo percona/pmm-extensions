@@ -85,6 +85,31 @@ REVISIONS = [
         ),
         kept=BackupStepKind.PBM_FS_CHECK_READ.name,
     ),
+    StepKindRevision(
+        revision="7a52e0c9d148",
+        previous="c41d7e90b2a5",
+        added=(BackupStepKind.CLUSTER_INVENTORY.name,),
+        kept=BackupStepKind.BACKUP_MANIFEST.name,
+    ),
+    StepKindRevision(
+        revision="e93b5d1f6c07",
+        previous="7a52e0c9d148",
+        added=(
+            BackupStepKind.PBM_RESTORE_START.name,
+            BackupStepKind.RESTORE_STATE.name,
+            BackupStepKind.PBM_RESTORE_WITHDRAW.name,
+            BackupStepKind.PBM_AGENT_RESTART.name,
+            BackupStepKind.WRITE_BLOCK.name,
+            BackupStepKind.USERS_UPSERT.name,
+        ),
+        kept=BackupStepKind.CLUSTER_INVENTORY.name,
+    ),
+    StepKindRevision(
+        revision="5d0e7c93ab14",
+        previous="e93b5d1f6c07",
+        added=(BackupStepKind.USER_LOGIN.name,),
+        kept=BackupStepKind.USERS_UPSERT.name,
+    ),
 ]
 
 

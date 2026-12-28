@@ -962,8 +962,9 @@ async def get_task_history(
 
     Retrieve a task history by its ID from the Tasks API. A task history is
     readable by any authenticated user; ``Task.owner`` is an app namespace, not
-    a user identity, and is not used as an access filter. Per-execution
-    attribution lives on ``executed_by``. If the task history does not exist,
+    a user identity, and is not used as an access filter. The Tasks API itself
+    refuses the output of a run submitted as restricted to a caller who may not
+    read it. Per-execution attribution lives on ``executed_by``. If the task history does not exist,
     raise a 404 HTTP exception.
 
     :param tasks_api: The TaskAPI instance used to make requests to the task service.

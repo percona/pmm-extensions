@@ -17,7 +17,7 @@
 
 The parser reads ``pbm version``, ``pbm status``, ``pbm config``, ``pbm logs``, ``pbm
 backup``, ``pbm describe-backup`` and ``pbm delete-backup`` output recorded from every PBM
-release from 2.6.0 to 2.17.0. PBM only ever adds fields to these
+release from 2.6.0 to 2.18.0. PBM only ever adds fields to these
 outputs, so a tolerant read over the documents handles every release without branching on
 the version; the one release difference the parser encodes is the error channel, which
 moved from stdout to stderr at 2.9.0 (:func:`read_pbm_json`). A version is compared
@@ -44,8 +44,11 @@ from typing import Any, NamedTuple
 __all__ = [
     "MIN_SUPPORTED_RELEASE",
     "PBM_BUSY_TEXT",
+    "PBM_HEARTBEAT_MAX_S",
     "PBM_KNOWN_ERRORS",
+    "PBM_RESTORE_ERRORS",
     "PBM_UNRECOGNIZED_ERROR",
+    "PBM_UNRECORDED_RESTORE",
     "RESYNC_INIT_FAILED",
     "RESYNC_SUCCEEDED",
     "PbmAgent",
@@ -59,12 +62,15 @@ __all__ = [
     "PbmErrorKind",
     "PbmKnownError",
     "PbmRefusal",
+    "PbmRestoreError",
+    "PbmRestoreErrorCode",
     "PbmRunningOp",
     "PbmStatus",
     "PbmStorageLocation",
     "PbmVersion",
     "backup_status",
     "is_supported_release",
+    "operation_stalled",
     "parse_backup_start",
     "parse_config",
     "parse_delete_backup",
@@ -77,6 +83,7 @@ __all__ = [
     "read_pbm_json",
     "read_pbm_trailing_json",
     "storage_not_initialized",
+    "unrecorded_restore",
 ]
 
 #: The oldest PBM release the parser is tested against; older output is unsupported.
@@ -95,7 +102,7 @@ _ERROR_KEYS = ("Error", "error")
 _RESYNC_EVENT = "resync"
 RESYNC_SUCCEEDED = "succeed"
 #: The error a resync logs, then ``:`` and the cause, when the storage has no init file
-#: and the resync cannot write one; the same text in every release from 2.6.0 to 2.17.0.
+#: and the resync cannot write one; the same text in every release from 2.6.0 to 2.18.0.
 RESYNC_INIT_FAILED = "resync: init storage"
 #: A ``pbm status`` section's error when its internal config read finds no config:
 #: ``get config:`` wrapping the MongoDB driver's ``mongo: no documents in result``.
@@ -105,6 +112,14 @@ _MISSING_CONFIG = re.compile(
 
 #: What every release prints when another PBM operation holds the lock.
 PBM_BUSY_TEXT = "another operation in progress"
+#: After how many seconds without a heartbeat PBM takes an agent or a lock as stale.
+PBM_HEARTBEAT_MAX_S = 30
+#: How ``pbm status`` fails while a restore holds its lock and has no record yet.
+PBM_UNRECORDED_RESTORE = "get status of running: get restore info: not found"
+#: The type of the lock a restore holds.
+_RESTORE_LOCK = "restore"
+#: The type of the lock point-in-time recovery holds beside any other operation's.
+_PITR_LOCK = "pitr"
 #: The seconds of the placeholder PBM keeps as a backup's last write until it is known.
 _UNSET_LAST_WRITE = 1
 
@@ -213,7 +228,7 @@ class _PbmBackupError(NamedTuple):
 
 
 #: The errors ``pbm status`` works out for a backup instead of reading them from its
-#: record; the same texts in every release from 2.6.0 to 2.17.0.
+#: record; the same texts in every release from 2.6.0 to 2.18.0.
 _BACKUP_ERRORS = (
     _PbmBackupError(PbmBackupErrorCode.STALLED, "^Backup stuck at", "Backup stuck at"),
     *(
@@ -268,6 +283,16 @@ PBM_KNOWN_ERRORS = (
         "get backup meta: not found",
     ),
     PbmKnownError(
+        PbmRefusal.BACKUP_NOT_FOUND,
+        "^backup '[0-9TZ:.-]+' not found$",
+        "get backup meta: not found",
+    ),
+    PbmKnownError(
+        PbmRefusal.NOT_SENT,
+        "^backup '[0-9TZ:.-]+' didn't finish successfully$",
+        "backup didn't finish successfully",
+    ),
+    PbmKnownError(
         PbmRefusal.BACKUP_RUNNING,
         "(^|: )backup is in progress$",
         "backup is in progress",
@@ -304,6 +329,9 @@ PBM_KNOWN_ERRORS = (
             "unable to obtain node info",
             "get operation lock",
             "get cluster time",
+            "get epoch",
+            "get backup data",
+            "backup didn't finish successfully",
             "backup pre-check",
             "backup cannot be deleted",
             "Removing a single incremental backup is not allowed",
@@ -316,6 +344,64 @@ PBM_KNOWN_ERRORS = (
     *(
         PbmKnownError(PbmRefusal.OTHER, error.pattern, error.text)
         for error in _BACKUP_ERRORS
+    ),
+)
+
+
+class PbmRestoreErrorCode(StrEnum):
+    """Name why a restore failed, by the error PBM recorded for it.
+
+    :cvar PRIMARY_CHANGED: The replica set's primary changed during the restore.
+    :cvar STORAGE_LOST: PBM could not read the storage any more.
+    :cvar BACKUP_UNREADABLE: PBM read the backup's files and could not make sense of them.
+    :cvar AGENT_LOST: The agent that ran the restore gave no sign of life. It may still go
+        on.
+    :cvar NAMESPACE_FAILED: The restore of one namespace failed.
+    :cvar FAILED: Any other error.
+    """
+
+    PRIMARY_CHANGED = "primary_changed"
+    STORAGE_LOST = "storage_lost"
+    BACKUP_UNREADABLE = "backup_unreadable"
+    AGENT_LOST = "agent_lost"
+    NAMESPACE_FAILED = "namespace_failed"
+    FAILED = "failed"
+
+
+class PbmRestoreError(NamedTuple):
+    """Name one error PBM records for a restore, by its fixed text.
+
+    :param code: What the error says.
+    :param pattern: The regular expression that finds it in PBM's error text, in the
+        syntax Python and JavaScript share.
+    """
+
+    code: PbmRestoreErrorCode
+    pattern: str
+
+
+#: The errors PBM records for a restore that a reader tells apart, tried in order. PBM
+#: calls an archive corrupt also when it could not download the rest of it, so the storage
+#: comes before the archive. A failed namespace is named in the pattern's group.
+PBM_RESTORE_ERRORS = (
+    PbmRestoreError(
+        PbmRestoreErrorCode.PRIMARY_CHANGED,
+        "InterruptedDueToReplStateChange|NotWritablePrimary|PrimarySteppedDown"
+        "|not (master|primary)",
+    ),
+    PbmRestoreError(PbmRestoreErrorCode.AGENT_LOST, "^lost agent"),
+    PbmRestoreError(
+        PbmRestoreErrorCode.STORAGE_LOST,
+        "SourceReader: |download '|GetObject|exceeded maximum number of attempts"
+        "|get object|storage: ",
+    ),
+    PbmRestoreError(
+        PbmRestoreErrorCode.BACKUP_UNREADABLE,
+        "corruption found in archive|error reading length or terminator",
+    ),
+    PbmRestoreError(
+        PbmRestoreErrorCode.NAMESPACE_FAILED,
+        r"fails: [0-9]+\): ([^.]+\..+?): error restoring",
     ),
 )
 
@@ -470,11 +556,14 @@ class PbmRunningOp:
     :param status: PBM's status text for the operation, or ``None`` when absent.
     :param name: The backup being taken or restored, or ``None`` when the operation
         names none.
+    :param op_id: PBM's id of the operation, which its locks carry too, or ``None`` when
+        absent.
     """
 
     op_type: str | None
     status: str | None
     name: str | None
+    op_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1028,7 +1117,67 @@ def _parse_running(running: Mapping[str, Any]) -> PbmRunningOp | None:
         op_type=_as_optional_str(running.get("type")),
         status=_as_optional_str(running.get("status")),
         name=_as_optional_str(running.get("name")) or None,
+        op_id=_as_optional_str(running.get("opID")) or None,
     )
+
+
+def unrecorded_restore(reading: Any) -> PbmRunningOp:
+    """Return the restore ``pbm status`` failed on with :data:`PBM_UNRECORDED_RESTORE`.
+
+    :param reading: The locks, as :func:`operation_stalled` takes them.
+    :return: The restore, with its id when the locks of exactly one were read.
+    """
+    locks = map(_as_mapping, _as_sequence(_as_mapping(reading).get("locks")))
+    ids = {lock.get("id") for lock in locks if lock.get("type") == _RESTORE_LOCK}
+    return PbmRunningOp(
+        op_type=_RESTORE_LOCK,
+        status=None,
+        name=None,
+        op_id=_as_optional_str(ids.pop()) if len(ids) == 1 else None,
+    )
+
+
+def operation_stalled(running: PbmRunningOp, reading: Any) -> bool:
+    """Return whether the operation PBM reports running gives no sign of life.
+
+    PBM reports an operation as long as a lock of it exists, also one a killed agent
+    left. An operation is stalled when it has a lock and neither one of its own nor one
+    of another operation, but for point-in-time recovery's, had a heartbeat within
+    :data:`PBM_HEARTBEAT_MAX_S` seconds of the cluster time.
+
+    It may still go on: a frozen agent can continue, and for a few seconds after a longer
+    time without a primary, when no agent could renew its lock, a live operation looks
+    stalled too.
+
+    :param running: The operation.
+    :param reading: The locks as the host read them: a mapping of ``cluster_time``, in
+        seconds, and ``locks``, each with ``id``, ``type`` and ``heartbeat_at``, or
+        ``None`` when they were not read.
+    :return: ``True`` when it is stalled, ``False`` when it is not or that is not known.
+    """
+    locks = _as_mapping(reading).get("locks")
+    now = _as_seconds(_as_mapping(reading).get("cluster_time"))
+    if running.op_id is None or now is None or not isinstance(locks, list):
+        return False
+    is_found = False
+    for lock in map(_as_mapping, locks):
+        is_own = lock.get("id") == running.op_id
+        if not is_own and lock.get("type") == _PITR_LOCK:
+            continue
+        heartbeat_at = _as_seconds(lock.get("heartbeat_at"))
+        if heartbeat_at is None or now - heartbeat_at <= PBM_HEARTBEAT_MAX_S:
+            return False
+        is_found = is_found or is_own
+    return is_found
+
+
+def _as_seconds(value: Any) -> int | None:
+    """Return a time in whole seconds, or ``None`` for anything else.
+
+    :param value: The parsed JSON value.
+    :return: The value when it is a positive integer.
+    """
+    return value if type(value) is int and value > 0 else None
 
 
 def _parse_location(settings: Mapping[str, Any]) -> PbmStorageLocation:

@@ -26,7 +26,7 @@ from io import SEEK_END
 from os import PathLike
 from pathlib import Path
 from string import Template
-from typing import Annotated, Any, ClassVar, NamedTuple, Self, TYPE_CHECKING
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, Self, TYPE_CHECKING
 
 import aiofiles
 import yaml
@@ -88,7 +88,10 @@ from app.extensions.snippets.models.meta import (
     SnippetMetaParametersValidationResult,
 )
 from app.extensions.snippets.utils import generate_unique_identifiers, guess_mime_type
-from app.tasks.execution_request_secrets import MASKED_ARGS_META_KEY
+from app.tasks.execution_request_secrets import (
+    MASKED_ARGS_META_KEY,
+    RESTRICTED_OUTPUT_META_KEY,
+)
 
 _ONE_HOUR = 60 * 60
 _SEVEN_DAYS = 7 * 24 * _ONE_HOUR
@@ -966,6 +969,8 @@ class SnippetExecutionMeta(BaseModel):
         masked, which task history shows in their place. ``None`` when the run
         has no arguments or they could not be masked, in which case history
         withholds them.
+    :param restricted_output: ``True`` for a run whose output only an admin or the
+        service principal may read, otherwise ``None``.
     """
 
     target: NonEmptyStr
@@ -977,6 +982,9 @@ class SnippetExecutionMeta(BaseModel):
     requirements: NonEmptyStr | EmptyStrToNone = None
     masked_args: NonEmptyStr | None = Field(
         default=None, serialization_alias=MASKED_ARGS_META_KEY
+    )
+    restricted_output: Literal[True] | None = Field(
+        default=None, serialization_alias=RESTRICTED_OUTPUT_META_KEY
     )
 
     @computed_field

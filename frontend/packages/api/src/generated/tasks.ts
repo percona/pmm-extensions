@@ -1630,7 +1630,10 @@ export interface components {
      *     copy the submitter recorded under ``meta._masked_args``, which equals the
      *     arguments only when none of them is a credential, or ``<withheld>`` when the
      *     run recorded arguments and no such copy. Arguments this deployment could not
-     *     read stay ``null``, and an empty value is published as it stands.
+     *     read stay ``null``, and an empty value is published as it stands. For a run
+     *     whose output is restricted, ``execution_request.tracking`` carries only the
+     *     executor's identifiers, ``meta`` no reference to the run's script, and the request
+     *     no key but the fields described here.
      *
      *     :param execution_request: The request that triggered the task execution.
      *     :param status: The status of the task execution.

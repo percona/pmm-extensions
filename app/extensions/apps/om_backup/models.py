@@ -29,6 +29,7 @@ literally. The shared OM modules it imports run no framework code.
 """
 
 import json
+import re
 from collections.abc import Iterator, Mapping
 from enum import StrEnum
 from typing import Annotated, Any, Literal
@@ -60,6 +61,7 @@ from app.extensions.apps.shared.om.pbm import (
     pbm_version,
     PbmBackupErrorCode,
     PbmBackupStatus,
+    PbmRestoreErrorCode,
 )
 from app.extensions.apps.shared.om.percona_release import OperatingSystem
 from app.extensions.apps.shared.om.secret_route import StepPassword
@@ -69,6 +71,8 @@ __all__ = [
     "CONFIG_SECTIONS",
     "CONNECTION_FILE_PATHS",
     "MAX_MEMBER_NO",
+    "MAX_PBM_TEXT",
+    "MAX_SETTLED_COMMANDS",
     "MIN_INSTALL_RELEASE",
     "OM_SCHEMA",
     "PBM_MASK",
@@ -79,12 +83,20 @@ __all__ = [
     "BackupManifestStepWrite",
     "BackupStepKind",
     "BackupStepResult",
+    "ClusterClient",
+    "ClusterDatabase",
+    "ClusterInventoryResult",
+    "ClusterInventoryStepWrite",
+    "ClusterMember",
+    "ClusterMemberState",
     "ConfigDocument",
     "ConnectionFileForm",
     "HostStepBase",
     "HostStepObservation",
     "HostStepReason",
     "HostStepWrite",
+    "LiveChangesDocument",
+    "LiveInventoryDocument",
     "LiveManifestDocument",
     "LiveNamespaceDocument",
     "ManifestIndex",
@@ -93,12 +105,18 @@ __all__ = [
     "ManifestOptions",
     "ManifestTimeseries",
     "ManifestWarning",
+    "NamespaceState",
     "NamespacesSource",
+    "PbmAgentAction",
     "PbmAgentDocument",
     "PbmAgentHeartbeat",
+    "PbmAgentRestartParams",
+    "PbmAgentRestartResult",
+    "PbmAgentRestartStepWrite",
     "PbmAgentsDocument",
     "PbmAgentsResult",
     "PbmAgentsStepWrite",
+    "PbmBackupNamespace",
     "PbmBackupParams",
     "PbmBackupStartResult",
     "PbmBackupStartStepWrite",
@@ -107,6 +125,7 @@ __all__ = [
     "PbmConfigApplyStepWrite",
     "PbmDeleteBackupResult",
     "PbmDeleteBackupStepWrite",
+    "PbmDescribeBackupParams",
     "PbmDescribeBackupResult",
     "PbmDescribeBackupStepWrite",
     "PbmFsCheckParams",
@@ -117,6 +136,12 @@ __all__ = [
     "PbmInstallStepWrite",
     "PbmOperationKind",
     "PbmReplsetBackup",
+    "PbmRestoreStartParams",
+    "PbmRestoreStartResult",
+    "PbmRestoreStartStepWrite",
+    "PbmRestoreWithdrawParams",
+    "PbmRestoreWithdrawResult",
+    "PbmRestoreWithdrawStepWrite",
     "PbmRunningOperation",
     "PbmSnapshot",
     "PbmStatusAgent",
@@ -124,6 +149,25 @@ __all__ = [
     "PbmStatusStepWrite",
     "PbmStepParams",
     "PbmUninstallStepWrite",
+    "RestoreCommand",
+    "RestoreLock",
+    "RestoreRecord",
+    "RestoreStateParams",
+    "RestoreStateResult",
+    "RestoreStateStepWrite",
+    "RoleGrant",
+    "RolesMode",
+    "UserLoginParams",
+    "UserLoginResult",
+    "UserLoginStepWrite",
+    "UsersUpsertParams",
+    "UsersUpsertResult",
+    "UsersUpsertStepWrite",
+    "WriteBlockAction",
+    "WriteBlockLogin",
+    "WriteBlockParams",
+    "WriteBlockResult",
+    "WriteBlockStepWrite",
 ]
 
 #: The symbolic schema this table declares, the ``om`` schema every OM app shares,
@@ -131,13 +175,16 @@ __all__ = [
 #: without the package ``__init__``.
 OM_SCHEMA = "om_schema"
 
-#: The oldest PBM release the install accepts: the agents step reads
-#: ``admin.pbmAgents`` in the shape recorded from it, and no older release has one.
-MIN_INSTALL_RELEASE = (2, 17, 0)
+#: The oldest PBM release the install accepts, as PMM restores with no older one. Only
+#: the install is held to it: a member that runs an older one is still backed up.
+MIN_INSTALL_RELEASE = (2, 18, 0)
 #: The longest text a step may report for one field PBM names.
-_MAX_PBM_TEXT = 512
+MAX_PBM_TEXT = 512
 #: The latest time a BSON timestamp's seconds hold.
 MAX_TIMESTAMP = 2**32 - 1
+#: The most restore commands a step can be told to pass over. Their ids reach the step's
+#: query in one environment variable, which Linux limits to 128 KiB.
+MAX_SETTLED_COMMANDS = 4000
 #: What ``pbm config`` prints in place of each stored key. A document holding it as a
 #: value would store it as the key.
 PBM_MASK = "***"
@@ -160,6 +207,9 @@ class PbmOperationKind(StrEnum):
     CONFIGURE = "pbm.configure"
     BACKUP_RUN = "backup.run"
     BACKUP_DELETE = "backup.delete"
+    RESTORE_CHECK = "restore.check"
+    RESTORE_RUN = "restore.run"
+    CLUSTER_ALLOW_WRITES = "cluster.allow_writes"
 
 
 class BackupStepKind(StrEnum):
@@ -190,6 +240,22 @@ class BackupStepKind(StrEnum):
     :cvar PBM_DELETE_BACKUP: Delete one backup and its files.
     :cvar BACKUP_MANIFEST: Read a finished backup's namespaces and the indexes and
         options the member has for them.
+    :cvar CLUSTER_INVENTORY: Read what the replica set's primary has now, and who is
+        connected to it, without changing anything.
+    :cvar PBM_RESTORE_START: Send PBM one logical restore, without waiting for it. As a
+        backup's start, a repeat under another dispatch key does not converge: it sends
+        another restore.
+    :cvar RESTORE_STATE: Read PBM's restore commands, records and locks, and the state of
+        the replica set they are about.
+    :cvar PBM_RESTORE_WITHDRAW: Delete a restore command that no agent took yet.
+    :cvar PBM_AGENT_RESTART: Read since when the member's pbm-agent runs, or kill it and
+        start another.
+    :cvar WRITE_BLOCK: Read, or switch on or off, whether the cluster refuses the writes
+        of users who may not bypass that.
+    :cvar USERS_UPSERT: Create one user, or set the password and roles of an existing one,
+        as PBM's user.
+    :cvar USER_LOGIN: Try whether one user can log in with a password, without changing
+        anything.
     """
 
     PBM_INSTALL_MEMBER = "pbm_install_member"
@@ -204,9 +270,18 @@ class BackupStepKind(StrEnum):
     PBM_DESCRIBE_BACKUP = "pbm_describe_backup"
     PBM_DELETE_BACKUP = "pbm_delete_backup"
     BACKUP_MANIFEST = "backup_manifest"
+    CLUSTER_INVENTORY = "cluster_inventory"
+    PBM_RESTORE_START = "pbm_restore_start"
+    RESTORE_STATE = "restore_state"
+    PBM_RESTORE_WITHDRAW = "pbm_restore_withdraw"
+    PBM_AGENT_RESTART = "pbm_agent_restart"
+    WRITE_BLOCK = "write_block"
+    USERS_UPSERT = "users_upsert"
+    USER_LOGIN = "user_login"
 
 
-#: The steps each operation kind may dispatch; any other pairing is refused.
+#: The steps each operation kind may dispatch; any other pairing is refused. A restore's
+#: check may run ``write_block`` only to read.
 STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
     PbmOperationKind.INSTALL: frozenset(
         {BackupStepKind.PBM_INSTALL_MEMBER, BackupStepKind.PBM_AGENTS}
@@ -233,6 +308,31 @@ STEPS_BY_KIND: Mapping[PbmOperationKind, frozenset[BackupStepKind]] = {
     PbmOperationKind.BACKUP_DELETE: frozenset(
         {BackupStepKind.PBM_DELETE_BACKUP, BackupStepKind.PBM_STATUS}
     ),
+    PbmOperationKind.RESTORE_CHECK: frozenset(
+        {
+            BackupStepKind.PBM_AGENTS,
+            BackupStepKind.PBM_STATUS,
+            BackupStepKind.PBM_DESCRIBE_BACKUP,
+            BackupStepKind.CLUSTER_INVENTORY,
+            BackupStepKind.WRITE_BLOCK,
+        }
+    ),
+    PbmOperationKind.RESTORE_RUN: frozenset(
+        {
+            BackupStepKind.PBM_AGENTS,
+            BackupStepKind.PBM_STATUS,
+            BackupStepKind.PBM_DESCRIBE_BACKUP,
+            BackupStepKind.CLUSTER_INVENTORY,
+            BackupStepKind.PBM_RESTORE_START,
+            BackupStepKind.RESTORE_STATE,
+            BackupStepKind.PBM_RESTORE_WITHDRAW,
+            BackupStepKind.PBM_AGENT_RESTART,
+            BackupStepKind.WRITE_BLOCK,
+            BackupStepKind.USERS_UPSERT,
+            BackupStepKind.USER_LOGIN,
+        }
+    ),
+    PbmOperationKind.CLUSTER_ALLOW_WRITES: frozenset({BackupStepKind.WRITE_BLOCK}),
 }
 
 
@@ -265,7 +365,7 @@ CONNECTION_FILE_PATHS: Mapping[ConnectionFileForm, str] = {
 def _installable_release(version: str) -> str:
     """Accept a PBM release this app can install and parse.
 
-    :param version: The release, such as ``2.17.0``.
+    :param version: The release, such as ``2.18.0``.
     :return: The release, unchanged.
     :raises ValueError: When the parser does not support the release, or it is older
         than :data:`MIN_INSTALL_RELEASE`.
@@ -384,7 +484,7 @@ class PbmStepParams(BaseModel):
 class PbmInstallParams(PbmStepParams):
     """Carry what an install step needs beyond the member's OS.
 
-    :param pbm_version: The PBM release to install, such as ``2.17.0``: 2.17.0 or
+    :param pbm_version: The PBM release to install, such as ``2.18.0``: 2.18.0 or
         later.
     :param mongod_port: The port the member's mongod listens on; the agent connects
         to it on ``localhost``.
@@ -477,6 +577,16 @@ class PbmBackupParams(PbmStepParams):
     name: _BackupName
 
 
+class PbmDescribeBackupParams(PbmBackupParams):
+    """Carry what a describe step needs beyond the backup's name.
+
+    :param with_namespaces: Whether to read the backup's namespaces from its files too,
+        which takes longer. A backup whose files cannot be read is still described.
+    """
+
+    with_namespaces: bool = False
+
+
 class BackupManifestParams(PbmBackupParams):
     """Carry what a manifest step needs beyond the backup's name.
 
@@ -488,6 +598,202 @@ class BackupManifestParams(PbmBackupParams):
 
     start_ts: _BackupTimestamp
     last_write_ts: _BackupTimestamp
+
+
+#: A PBM restore's name: its start time in UTC, with up to nine digits of a fraction.
+_RestoreName = Annotated[
+    str,
+    StringConstraints(
+        pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]{1,9})?Z$"
+    ),
+]
+#: The id of a PBM command, which its record and its lock carry too.
+_CommandId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{24}$")]
+#: A host's time in whole seconds, up to the year 2100, so one in milliseconds is refused.
+_HostTime = Annotated[int, Field(gt=0, le=4102444800)]
+#: The restore commands without a record that a step passes over.
+_SettledCommands = Annotated[list[_CommandId], Field(max_length=MAX_SETTLED_COMMANDS)]
+#: The name of a MongoDB user, role or database, without control characters.
+_SafeName = Annotated[
+    str,
+    StringConstraints(
+        min_length=1, max_length=MAX_PBM_TEXT, pattern=r"^[^\x00-\x1f\x7f]+$"
+    ),
+]
+#: The longest password a user can be given, and what no password may hold: MongoDB
+#: refuses a control character in one.
+_MAX_USER_PASSWORD = 1024
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+#: The user PBM's agents log in as, which no step may change.
+_PBM_USERNAME = "om_pbm"
+
+
+def _changeable_user(username: str) -> str:
+    """Accept the name of a user that a step may create or change.
+
+    :param username: The user's name.
+    :return: The name, unchanged.
+    :raises ValueError: When it is the user the step itself logs in as.
+    """
+    if username == _PBM_USERNAME:
+        raise ValueError(f"{_PBM_USERNAME} is the user the step logs in as")
+    return username
+
+
+def _storable_password(password: SecretStr) -> SecretStr:
+    """Accept a password MongoDB stores, however short.
+
+    :param password: The password.
+    :return: The password, unchanged.
+    :raises ValueError: When it is empty, longer than :data:`_MAX_USER_PASSWORD` or holds a
+        control character. The text is the same for each, so it tells nothing of it.
+    """
+    value = password.get_secret_value()
+    if not 0 < len(value) <= _MAX_USER_PASSWORD or _CONTROL_CHARACTER.search(value):
+        raise ValueError("MongoDB would not take the password")
+    return password
+
+
+#: The password of a user that PMM did not choose, so of any length MongoDB takes.
+_UserPassword = Annotated[SecretStr, AfterValidator(_storable_password)]
+
+
+class PbmRestoreStartParams(PbmBackupParams):
+    """Carry what a restore's start needs beyond the backup's name.
+
+    :param settled_commands: The ids of the restore commands that are settled: once seen
+        with a record, also when PBM deleted that record since, or not to be taken by any
+        agent any more. Any other command without a record refuses the start.
+    :param send_before: The Unix time, by the clock of the host the step runs on, from
+        which on it sends nothing.
+    """
+
+    settled_commands: _SettledCommands = []
+    send_before: _HostTime
+
+
+class RestoreStateParams(PbmStepParams):
+    """Carry what a reading of PBM's restores needs beyond the member's OS.
+
+    :param name: The restore whose record is to be in the result however old it is, or
+        ``None``.
+    """
+
+    name: _RestoreName | None = None
+
+
+class PbmRestoreWithdrawParams(PbmStepParams):
+    """Carry what withdrawing a restore needs beyond the member's OS.
+
+    :param name: The restore's name, such as ``2026-12-26T10:31:07.178024080Z``.
+    """
+
+    name: _RestoreName
+
+
+class PbmAgentAction(StrEnum):
+    """Name what a ``pbm_agent_restart`` step does.
+
+    :cvar READ: Read since when pbm-agent runs, and nothing else.
+    :cvar RESTART: Kill pbm-agent, a frozen one too, and start another.
+    """
+
+    READ = "read"
+    RESTART = "restart"
+
+
+class PbmAgentRestartParams(PbmStepParams):
+    """Carry what a ``pbm_agent_restart`` step needs beyond the member's OS.
+
+    :param action: What to do.
+    :param settled_commands: For a restart, the settled restore commands, as for a
+        restore's start. Any other one without a record refuses the restart.
+    """
+
+    action: PbmAgentAction
+    settled_commands: _SettledCommands = []
+
+
+class WriteBlockAction(StrEnum):
+    """Name what a ``write_block`` step does.
+
+    :cvar READ: Read whether writes are blocked, and nothing else.
+    :cvar ON: Block the writes of every user who may not bypass that.
+    :cvar OFF: Allow all writes again.
+    """
+
+    READ = "read"
+    ON = "on"
+    OFF = "off"
+
+
+class WriteBlockLogin(BaseModel):
+    """Name the user a ``write_block`` step logs in as in place of PBM's.
+
+    :param username: The user, in ``admin``.
+    :param mongod_port: The port the member's mongod listens on.
+    """
+
+    username: _SafeName
+    mongod_port: int = Field(gt=0, le=65535)
+
+
+class WriteBlockParams(PbmStepParams):
+    """Carry what a ``write_block`` step needs beyond the member's OS.
+
+    :param action: What to do.
+    :param login: The user to log in as, or ``None`` for PBM's, whose connection string
+        the member holds.
+    """
+
+    action: WriteBlockAction
+    login: WriteBlockLogin | None = None
+
+
+class RoleGrant(BaseModel):
+    """Name one role to give a user.
+
+    :param role: The role's name.
+    :param db: The database the role is defined on.
+    """
+
+    role: _SafeName
+    db: _SafeName
+
+
+class RolesMode(StrEnum):
+    """Name what a ``users_upsert`` step does with the roles of an existing user.
+
+    :cvar REPLACE: Give it the given roles in place of its own.
+    :cvar ADD: Give it the given roles it lacks, and take none away.
+    """
+
+    REPLACE = "replace"
+    ADD = "add"
+
+
+class UsersUpsertParams(PbmStepParams):
+    """Carry what a ``users_upsert`` step needs beyond the member's OS.
+
+    :param username: The user to create or change, in ``admin``; not PBM's own.
+    :param roles: The roles the user is to have, all of them with ``replace``.
+    :param roles_mode: What becomes of the other roles of an existing user: ``replace``
+        takes them away and ``add`` keeps them.
+    """
+
+    username: Annotated[_SafeName, AfterValidator(_changeable_user)]
+    roles: Annotated[list[RoleGrant], Field(min_length=1, max_length=50)]
+    roles_mode: RolesMode = RolesMode.REPLACE
+
+
+class UserLoginParams(PbmStepParams):
+    """Carry what a ``user_login`` step needs beyond the member's OS.
+
+    :param username: The user to log in as, in ``admin``.
+    """
+
+    username: _SafeName
 
 
 class HostStepBase(BaseModel):
@@ -659,12 +965,13 @@ class PbmDescribeBackupStepWrite(HostStepBase):
     """Request one ``pbm_describe_backup`` step; it carries no secret.
 
     :param step_kind: ``pbm_describe_backup``.
-    :param params: The member's OS and the backup's name.
+    :param params: The member's OS, the backup's name and whether to list its
+        namespaces.
     :param secret: Always ``None``: the step reads no secret from the request.
     """
 
     step_kind: Literal[BackupStepKind.PBM_DESCRIBE_BACKUP]
-    params: PbmBackupParams
+    params: PbmDescribeBackupParams
     secret: None = None
 
 
@@ -694,6 +1001,145 @@ class BackupManifestStepWrite(HostStepBase):
     secret: None = None
 
 
+class ClusterInventoryStepWrite(HostStepBase):
+    """Request one ``cluster_inventory`` step; it carries no secret.
+
+    :param step_kind: ``cluster_inventory``.
+    :param params: The member's OS.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.CLUSTER_INVENTORY]
+    params: PbmStepParams
+    secret: None = None
+
+
+class PbmRestoreStartStepWrite(HostStepBase):
+    """Request one ``pbm_restore_start`` step; it carries no secret.
+
+    A repeat under the same ``idempotency_key`` returns the first submission. One under
+    another key sends another restore.
+
+    :param step_kind: ``pbm_restore_start``.
+    :param params: The member's OS, the backup to restore and the settled commands. The
+        member must be the primary.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.PBM_RESTORE_START]
+    params: PbmRestoreStartParams
+    secret: None = None
+
+
+class RestoreStateStepWrite(HostStepBase):
+    """Request one ``restore_state`` step; it carries no secret.
+
+    :param step_kind: ``restore_state``.
+    :param params: The member's OS and the restore to report in any case.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.RESTORE_STATE]
+    params: RestoreStateParams
+    secret: None = None
+
+
+class PbmRestoreWithdrawStepWrite(HostStepBase):
+    """Request one ``pbm_restore_withdraw`` step; it carries no secret.
+
+    :param step_kind: ``pbm_restore_withdraw``.
+    :param params: The member's OS and the restore's name.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.PBM_RESTORE_WITHDRAW]
+    params: PbmRestoreWithdrawParams
+    secret: None = None
+
+
+class PbmAgentRestartStepWrite(HostStepBase):
+    """Request one ``pbm_agent_restart`` step; it carries no secret.
+
+    :param step_kind: ``pbm_agent_restart``.
+    :param params: The member's OS, what to do and the settled commands.
+    :param secret: Always ``None``: the step reads no secret from the request.
+    """
+
+    step_kind: Literal[BackupStepKind.PBM_AGENT_RESTART]
+    params: PbmAgentRestartParams
+    secret: None = None
+
+
+class WriteBlockStepWrite(HostStepBase):
+    """Request one ``write_block`` step.
+
+    :param step_kind: ``write_block``.
+    :param params: The member's OS, what to do and the user to log in as. With the kind
+        ``restore.check`` the action must be ``read``.
+    :param secret: The password of the user ``params.login`` names, or ``None`` without
+        one. Never echoed, logged or stored.
+    """
+
+    step_kind: Literal[BackupStepKind.WRITE_BLOCK]
+    params: WriteBlockParams
+    secret: StepPassword | None = None
+
+    @model_validator(mode="after")
+    def _check_login_has_its_password(self) -> WriteBlockStepWrite:
+        """Refuse a login without its password, or a password without its login.
+
+        :return: The validated request.
+        :raises ValueError: When only one of the two is given.
+        """
+        if (self.params.login is None) is not (self.secret is None):
+            raise ValueError("a login and its password come together")
+        return self
+
+    @model_validator(mode="after")
+    def _check_a_check_only_reads(self) -> WriteBlockStepWrite:
+        """Refuse to switch the block within a restore's check.
+
+        :return: The validated request.
+        :raises ValueError: When a check asks for more than a reading.
+        """
+        if (
+            self.kind is PbmOperationKind.RESTORE_CHECK
+            and self.params.action is not WriteBlockAction.READ
+        ):
+            raise ValueError(f"{self.kind} only reads the write block")
+        return self
+
+
+class UsersUpsertStepWrite(HostStepBase):
+    """Request one ``users_upsert`` step.
+
+    :param step_kind: ``users_upsert``.
+    :param params: The member's OS, the user and its roles. The member must be the
+        primary.
+    :param secret: The password the user is to have, 1 to 1024 characters without control
+        characters. Never echoed, logged or stored.
+    """
+
+    step_kind: Literal[BackupStepKind.USERS_UPSERT]
+    params: UsersUpsertParams
+    secret: _UserPassword
+
+
+class UserLoginStepWrite(HostStepBase):
+    """Request one ``user_login`` step.
+
+    :param step_kind: ``user_login``.
+    :param params: The member's OS and the user. Any member that holds data can tell, but
+        a secondary may not know a change of the user yet.
+    :param secret: The password to try, as for ``users_upsert``. Never echoed, logged or
+        stored.
+    """
+
+    step_kind: Literal[BackupStepKind.USER_LOGIN]
+    params: UserLoginParams
+    secret: _UserPassword
+
+
 #: One PBM host step request, told apart by ``step_kind``.
 HostStepWrite = Annotated[
     PbmInstallStepWrite
@@ -705,7 +1151,15 @@ HostStepWrite = Annotated[
     | PbmBackupStartStepWrite
     | PbmDescribeBackupStepWrite
     | PbmDeleteBackupStepWrite
-    | BackupManifestStepWrite,
+    | BackupManifestStepWrite
+    | ClusterInventoryStepWrite
+    | PbmRestoreStartStepWrite
+    | RestoreStateStepWrite
+    | PbmRestoreWithdrawStepWrite
+    | PbmAgentRestartStepWrite
+    | WriteBlockStepWrite
+    | UsersUpsertStepWrite
+    | UserLoginStepWrite,
     Field(discriminator="step_kind"),
 ]
 
@@ -763,7 +1217,7 @@ def _timestamp_seconds(value: Any) -> Any:
 #: A BSON timestamp's seconds, read from its canonical Extended JSON form.
 _TimestampSeconds = Annotated[NonNegativeInt, BeforeValidator(_timestamp_seconds)]
 #: One text field PBM names, bounded.
-_PbmText = Annotated[str, StringConstraints(min_length=1, max_length=_MAX_PBM_TEXT)]
+_PbmText = Annotated[str, StringConstraints(min_length=1, max_length=MAX_PBM_TEXT)]
 
 
 class PbmCheckDocument(BaseModel):
@@ -842,7 +1296,9 @@ class PbmFsCheckResult(BaseModel):
 _PbmStatusWord = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,20}$")]
 #: A namespace as ``<database>.<collection>``, at most the 63 bytes of a database's name
 #: and the 255 of a namespace, with room to spare.
-_Namespace = Annotated[str, StringConstraints(min_length=1, max_length=_MAX_PBM_TEXT)]
+_Namespace = Annotated[str, StringConstraints(min_length=1, max_length=MAX_PBM_TEXT)]
+#: A user or role as ``<database>.<name>``. A database's name holds no dot, a user's may.
+_AccountName = Annotated[str, StringConstraints(min_length=1, max_length=MAX_PBM_TEXT)]
 
 
 class PbmStatusAgent(BaseModel):
@@ -870,18 +1326,23 @@ class PbmStatusAgent(BaseModel):
 class PbmRunningOperation(BaseModel):
     """Report the operation PBM is running.
 
-    PBM names a backup whose agent died here until another operation runs; its snapshot
-    then has the error code ``stalled``.
+    PBM goes on naming an operation whose agent was killed; ``stalled`` marks one that
+    gives no sign of life. A backup's snapshot has an error code of that name too.
 
     :param type: The operation, such as ``backup``, ``restore`` or ``resync``, or
         ``None`` when PBM names none.
     :param name: The backup it takes or restores, or ``None`` when it names none.
+    :param stalled: Whether the operation gave no sign of life for more than 30 seconds of
+        the cluster's time, while nothing else runs but point-in-time recovery. An agent
+        that was only frozen may still go on with it. ``False`` also when that could not
+        be read.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     type: _PbmText | None
     name: _PbmText | None
+    stalled: bool = False
 
 
 class PbmSnapshot(BaseModel):
@@ -973,6 +1434,17 @@ class PbmReplsetBackup(BaseModel):
     node: _PbmText | None
 
 
+class PbmBackupNamespace(BaseModel):
+    """Name one namespace a backup's files hold.
+
+    :param ns: The namespace, ``<database>.<collection>``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ns: _Namespace
+
+
 class PbmDescribeBackupResult(BaseModel):
     """Report where one backup stands, without PBM's error text.
 
@@ -994,6 +1466,11 @@ class PbmDescribeBackupResult(BaseModel):
     :param has_error: Whether PBM recorded an error.
     :param selective: Whether the backup holds only some namespaces, or ``None`` when
         that could not be read.
+    :param namespaces: The namespaces the backup's files hold, sorted, those a manifest
+        would list; ``None`` when they were not asked for or could not be read.
+    :param namespace_count: How many there are, listed or not, or ``None`` as
+        ``namespaces``.
+    :param truncated: Whether namespaces were left out, or ``None`` as ``namespaces``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1013,6 +1490,9 @@ class PbmDescribeBackupResult(BaseModel):
     replsets: list[PbmReplsetBackup]
     has_error: bool
     selective: bool | None
+    namespaces: list[PbmBackupNamespace] | None = None
+    namespace_count: NonNegativeInt | None = None
+    truncated: bool | None = None
 
 
 class PbmDeleteBackupResult(BaseModel):
@@ -1045,10 +1525,11 @@ class NamespacesSource(StrEnum):
 class ManifestWarning(StrEnum):
     """Name what a reader of a manifest should know about it.
 
-    :cvar DDL_DURING_BACKUP: A collection or database was dropped or renamed while the
-        backup ran.
+    :cvar DDL_DURING_BACKUP: A collection or database was dropped or renamed, or a
+        collection's indexes or options were changed, while the backup ran.
     :cvar DDL_UNKNOWN: The member's oplog no longer reaches back to the backup's start,
-        or could not be read in time, so neither drops and renames nor missing namespaces are known.
+        or could not be read in time, or the member lagged behind the backup's last
+        write, so neither those changes nor missing namespaces are known.
     :cvar NAMESPACES_FROM_LIVE_READ: PBM could not read the backup's files, so the
         namespaces are the member's own and no missing one is known.
     :cvar MANIFEST_TRUNCATED: The manifest was too large, so it holds names and types
@@ -1091,6 +1572,10 @@ class ManifestIndex(BaseModel):
     :param partial_filter_fields: The fields a partial index's filter names, sorted.
     :param expire_after_seconds: The TTL of a TTL index, or ``None``.
     :param collation: The index's collation, or ``None`` for the simple one.
+    :param other_options: The names, sorted, of the options that are set and that no
+        other field carries whole, MongoDB's own spelling: two indexes that differ only
+        in one of these read alike. ``key`` among them means that the order of ``key``'s
+        fields is not certain. ``None`` in a manifest that does not record them.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1104,6 +1589,7 @@ class ManifestIndex(BaseModel):
     partial_filter_fields: list[str]
     expire_after_seconds: int | None
     collation: dict[str, JsonValue] | None
+    other_options: list[_PbmText] | None = None
 
 
 class ManifestTimeseries(BaseModel):
@@ -1136,6 +1622,10 @@ class ManifestOptions(BaseModel):
     :param clustered: Whether it is clustered.
     :param has_validator: Whether it validates documents; the rules are not carried.
     :param has_collation: Whether it has a collation of its own.
+    :param other_options: The names of the options that are set and that no other field
+        carries whole, MongoDB's own spelling, those of a time series as
+        ``timeseries.<name>``: two collections that differ only in one of these read
+        alike. ``None`` in a manifest that does not record them.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1146,6 +1636,7 @@ class ManifestOptions(BaseModel):
     clustered: bool
     has_validator: bool
     has_collation: bool
+    other_options: list[_PbmText] | None = None
 
 
 class ManifestNamespace(BaseModel):
@@ -1180,10 +1671,50 @@ class BackupManifestResult(BaseModel):
     :param index_count: How many indexes the member has on them, listed or not.
     :param missing_namespaces: The namespaces the member has, that existed when the
         backup started and that the backup's files lack, sorted.
-    :param ddl_count: How many drops and renames ran while the backup did, or ``None``
-        when the oplog no longer reaches back to its start or was not read in time.
+    :param ddl_count: How many drops, renames and changes of indexes and options the
+        oplog holds from the backup's start to its last write, or ``None`` when it no
+        longer reaches back to the start or was not read in time, or the member was not
+        seen past the last write. One command can count more than once.
     :param warnings: What a reader should know about the manifest.
     :param truncated: Whether options and indexes were left out.
+    :param users: The users the member had when the step ran, sorted, without PBM's own,
+        or ``None`` when they were not recorded or do not all fit.
+    :param roles: The roles defined on the member then, sorted, without the one of PBM's
+        user, or ``None`` as for ``users``.
+    :param structure_changes_after: How many changes of collections, their options and
+        their indexes the oplog holds from the backup's last write to this reading, which
+        the backup may lack though the manifest shows them. One command can count more
+        than once. ``None`` when they were not recorded, the oplog could not tell or
+        the member was not seen past the last write.
+    :param account_changes_after: How many changes of users and roles it holds since
+        then, or ``None`` as for ``structure_changes_after``.
+    :param namespaces_created: The namespaces created, or renamed to, while the backup
+        ran, that existed at its last write and that its files lack, sorted. A restore
+        brings them back too. ``None`` when they were not recorded or do not all fit,
+        the backup's files could not be read or hold a selection, the oplog does not
+        reach back to a minute before the start, a database was dropped since the last
+        write, or as ``ddl_count``.
+    :param namespaces_removed: Those of ``namespaces`` that were dropped or renamed away
+        by the backup's last write, sorted. A restore does not leave them. ``None`` as
+        for ``namespaces_created``.
+    :param namespaces_unsettled: The namespaces that a restore may or may not leave,
+        sorted, as they changed in the very second of the backup's last write, can be a
+        view whose definition was dropped, or were renamed from a collection that the
+        backup's files lack. ``None`` as for ``namespaces_created``.
+    :param namespaces_at_risk: The namespaces at the backup's last write whose
+        collection is older than the changes the backup holds and got its name while
+        the backup ran, by one or more renames, sorted. Whether the backup holds all of
+        their data is not confirmed. One can also be in ``namespaces`` or
+        ``namespaces_created``. ``None`` means not known, never none: the backup holds
+        a selection or is not known to hold everything, PBM's record of the backup or a
+        part of the oplog since the first of those changes was not read, those changes
+        begin more than a minute before the backup's start, or the names do not all fit.
+    :param restore_may_stop: The namespaces whose collection is older than those
+        changes and was dropped or renamed while the backup ran, and that the backup's
+        files hold under no name it had until then, sorted. A restore can stop with an
+        error at a change of one, after it removed the cluster's data. ``None``, not
+        known, as for ``namespaces_at_risk`` and when the backup's files could not be
+        read.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1197,6 +1728,60 @@ class BackupManifestResult(BaseModel):
     ddl_count: NonNegativeInt | None
     warnings: list[ManifestWarning]
     truncated: bool
+    users: list[_AccountName] | None = None
+    roles: list[_AccountName] | None = None
+    structure_changes_after: NonNegativeInt | None = None
+    account_changes_after: NonNegativeInt | None = None
+    namespaces_created: list[_Namespace] | None = None
+    namespaces_removed: list[_Namespace] | None = None
+    namespaces_unsettled: list[_Namespace] | None = None
+    namespaces_at_risk: list[_Namespace] | None = None
+    restore_may_stop: list[_Namespace] | None = None
+
+
+class NamespaceState(StrEnum):
+    """Name what the changes made during a backup left of a namespace.
+
+    :cvar PRESENT: It was created, or renamed to its name.
+    :cvar GONE: It was dropped, or renamed away.
+    :cvar UNSETTLED: The changes do not tell.
+    """
+
+    PRESENT = "present"
+    GONE = "gone"
+    UNSETTLED = "unsettled"
+
+
+class LiveChangesDocument(BaseModel):
+    """Read what the manifest step's query found of the changes during the backup.
+
+    :param namespaces: What the last change up to the backup's last write left of each
+        namespace created, dropped or renamed.
+    :param databases: The same of each database dropped, or whose views were, for its
+        namespaces that ``namespaces`` does not name.
+    :param former_names: For each present namespace whose collection is older than the
+        backup, the names it had before, the oldest first.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    namespaces: dict[_Namespace, NamespaceState]
+    databases: dict[_PbmText, NamespaceState]
+    former_names: dict[_Namespace, list[_Namespace]]
+
+
+class OlderCollectionsDocument(BaseModel):
+    """Read what became of collections older than the changes a backup holds.
+
+    :param renamed: The names such collections were renamed to and kept.
+    :param left: The names such collections were dropped or renamed from, each with the
+        names the collection had before, once for each collection.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    renamed: list[_Namespace]
+    left: dict[_Namespace, list[list[_Namespace]]]
 
 
 class LiveNamespaceDocument(BaseModel):
@@ -1227,10 +1812,30 @@ class LiveManifestDocument(BaseModel):
     :param namespaces: The member's namespaces, or as many of them as fit.
     :param namespace_count: How many namespaces the member has.
     :param index_count: How many indexes the member has on them.
-    :param ddl_count: The drops and renames between the backup's start and last write.
+    :param ddl_count: The changes of namespaces, their options and indexes between the
+        backup's start and last write, creations aside.
     :param oplog_complete: Whether the oplog reaches back to the backup's start and was
-        read whole, without which ``created`` and ``ddl_count`` say nothing.
+        read whole, by a member that was past the backup's last write before anything was
+        read, without which ``created``, ``ddl_count`` and ``changed_during`` say
+        nothing.
     :param truncated: Whether options and indexes were left out.
+    :param users: The member's users, or ``None`` when they do not all fit or the step
+        did not read them.
+    :param roles: The roles defined on the member, or ``None`` as for ``users``.
+    :param structure_changes_after: The changes of namespaces, their options and indexes
+        since the backup's last write, creations included, or ``None`` when the oplog
+        does not reach back to it or was not read whole, or the member was not past that
+        write.
+    :param account_changes_after: The changes of users and roles since then, or ``None``
+        as for ``structure_changes_after``.
+    :param changed_during: What the changes during the backup left, or ``None`` when the
+        names do not all fit, some changes could not be read, or the step did not read
+        them.
+    :param older_collections: What became of older collections while the backup ran, or
+        ``None`` when the names do not all fit, the oplog was not read back to the
+        first change the backup holds, or that change is not known.
+    :param selective: Whether the backup holds only some namespaces, by PBM's record of
+        it, or ``None`` when that is not known.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1241,15 +1846,437 @@ class LiveManifestDocument(BaseModel):
     ddl_count: NonNegativeInt
     oplog_complete: bool
     truncated: bool
+    users: list[_AccountName] | None = None
+    roles: list[_AccountName] | None = None
+    structure_changes_after: NonNegativeInt | None = None
+    account_changes_after: NonNegativeInt | None = None
+    changed_during: LiveChangesDocument | None = None
+    older_collections: OlderCollectionsDocument | None = None
+    selective: bool | None = None
 
 
-#: What a backup step that finished reports, told apart by ``kind``.
+class ClusterDatabase(BaseModel):
+    """Describe one database of a cluster.
+
+    :param name: Its name.
+    :param size: Its size on disk in bytes, or ``None`` when the server gave none.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: _PbmText
+    size: NonNegativeInt | None
+
+
+class ClusterClient(BaseModel):
+    """Count the open connections one application has to the primary as one user.
+
+    :param application: The name the application gave itself, or ``None``. Anyone who can
+        connect chooses it, so it proves nothing.
+    :param user: The user it is logged in as, or ``None`` when it is not. A driver keeps
+        such connections, to watch the server, beside those it logged in.
+    :param connections: How many connections it has, idle ones included.
+    :param active: How many of them were running an operation. A driver's connection that
+        only watches the server may count as active.
+    :param name_cut: Whether ``application`` or ``user`` was too long and is cut.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    application: _PbmText | None
+    user: _AccountName | None
+    connections: PositiveInt
+    active: NonNegativeInt
+    name_cut: bool
+
+
+class ClusterMemberState(StrEnum):
+    """Name a replica set member's state, as MongoDB does.
+
+    :cvar DOWN: The primary cannot reach the member.
+    """
+
+    STARTUP = "STARTUP"
+    PRIMARY = "PRIMARY"
+    SECONDARY = "SECONDARY"
+    RECOVERING = "RECOVERING"
+    STARTUP2 = "STARTUP2"
+    UNKNOWN = "UNKNOWN"
+    ARBITER = "ARBITER"
+    DOWN = "DOWN"
+    ROLLBACK = "ROLLBACK"
+    REMOVED = "REMOVED"
+
+
+class ClusterMember(BaseModel):
+    """Report one replica set member as the primary sees it.
+
+    :param host: The member, ``host:port``, as the replica set's configuration names it.
+    :param state: Its state.
+    :param arbiter: Whether it is configured as an arbiter, known of one that is down too.
+    :param healthy: Whether the primary reaches it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: _PbmText
+    state: ClusterMemberState
+    arbiter: bool
+    healthy: bool
+
+
+#: MongoDB's number for whether it blocks users' writes.
+_WriteBlockMode = Annotated[int, Field(ge=1, le=3)]
+
+
+class _ClientsReading(BaseModel):
+    """Carry who is connected to a replica set's primary.
+
+    :param clients: Who is connected to the primary, the most connections first, without
+        the replica set's own members, PBM, PMM's monitoring and the step itself; ``None``
+        when the connections could not be read, so who is connected is not known.
+    :param clients_truncated: Whether clients were left out.
+    :param client_connections: How many connections those clients have, listed or not, or
+        ``None`` as ``clients``.
+    :param connections_left_out: How many connections of PBM, PMM's monitoring and the
+        step itself are not in ``clients``, or ``None`` as ``clients``. One that is not
+        logged in counts by the name it gives itself. Only when the cluster enforces
+        authentication do these count as well: those of the ``pbm`` command, and, in
+        ``restore_state``, those that load the data and those that have not introduced
+        themselves to the server yet.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    clients: list[ClusterClient] | None
+    clients_truncated: bool
+    client_connections: NonNegativeInt | None
+    connections_left_out: NonNegativeInt | None
+
+
+class _ClusterReading(_ClientsReading):
+    """Carry what an inventory step read, except the namespaces.
+
+    Every list that does not fit is shortened, never without its ``truncated`` flag. No
+    list but ``clients`` is ever ``None``: the step fails when it cannot read another.
+
+    :param member: The primary everything was read from, ``host:port``.
+    :param replica_set: Its replica set.
+    :param read_started_at: The primary's clock before the read, as a Unix timestamp.
+    :param read_ended_at: The primary's clock after the read, when it was still primary.
+    :param mongodb_version: The primary's MongoDB release.
+    :param fcv: The cluster's feature compatibility version.
+    :param fcv_target: The version it is changing to, or ``None`` when no change is in
+        progress. A change that failed stays in progress until it is repeated.
+    :param databases: Every database but ``admin``, ``config`` and ``local``, one that
+        holds only empty collections included, sorted.
+    :param database_count: How many databases there are, listed or not.
+    :param databases_truncated: Whether databases were left out.
+    :param namespace_count: How many namespaces there are, listed or not.
+    :param namespaces_truncated: Whether namespaces were left out.
+    :param index_count: How many indexes there are on them, listed or not.
+    :param truncated: Whether the namespaces' options and indexes were left out.
+    :param changed_during_read: How many namespaces appeared or vanished during the read,
+        one renamed, or dropped and created again, counted twice. Above zero,
+        ``namespaces`` may miss one. A view or a time series has no identity, so one
+        created again after it was read is not counted, and is listed as it was read.
+    :param users: Every user, sorted, without PBM's own.
+    :param users_truncated: Whether users were left out.
+    :param roles: Every role defined on the cluster, sorted, without the one of PBM's user.
+    :param roles_truncated: Whether roles were left out.
+    :param members: The replica set's members.
+    :param last_write: The newest write to anything but PBM's and the server's own
+        collections, as a Unix timestamp, or ``None`` when the oplog holds none or was
+        not read in time.
+    """
+
+    member: _PbmText
+    replica_set: _PbmText
+    read_started_at: PositiveInt
+    read_ended_at: PositiveInt
+    mongodb_version: _PbmText
+    fcv: _PbmText
+    fcv_target: _PbmText | None
+    databases: list[ClusterDatabase]
+    database_count: NonNegativeInt
+    databases_truncated: bool
+    namespace_count: NonNegativeInt
+    namespaces_truncated: bool
+    index_count: NonNegativeInt
+    truncated: bool
+    changed_during_read: NonNegativeInt
+    users: list[_AccountName]
+    users_truncated: bool
+    roles: list[_AccountName]
+    roles_truncated: bool
+    members: list[ClusterMember]
+    last_write: PositiveInt | None
+
+
+class ClusterInventoryResult(_ClusterReading):
+    """Report what a replica set's primary has, and who is connected to it.
+
+    :param kind: ``cluster_inventory``.
+    :param namespaces: The namespaces a manifest would list, sorted by name, each with
+        its options and indexes unless ``truncated``.
+    """
+
+    kind: Literal[BackupStepKind.CLUSTER_INVENTORY]
+    namespaces: list[ManifestNamespace]
+
+
+class LiveInventoryDocument(_ClusterReading):
+    """Read the one line the inventory step's query writes.
+
+    :param namespaces: The primary's namespaces, or as many of them as fit.
+    """
+
+    namespaces: list[LiveNamespaceDocument]
+
+
+class PbmRestoreStartResult(BaseModel):
+    """Report the restore a start step sent.
+
+    :param kind: ``pbm_restore_start``.
+    :param name: The restore's name, or ``None`` when PBM may have sent one and gave no
+        name.
+    :param backup: The backup it restores.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.PBM_RESTORE_START]
+    name: _RestoreName | None
+    backup: _BackupName
+
+
+class RestoreCommand(BaseModel):
+    """Describe one restore command sent to PBM's agents.
+
+    :param id: The command's id.
+    :param name: The restore's name.
+    :param backup: The backup to restore, or ``None`` when the command names none.
+    :param sent_at: When it was sent, as a Unix timestamp by the sending host's clock.
+    :param has_record: Whether PBM has a record of the restore, which an agent writes when
+        it takes the command.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: _CommandId
+    name: _PbmText
+    backup: _PbmText | None
+    sent_at: NonNegativeInt
+    has_record: bool
+
+
+class RestoreRecord(BaseModel):
+    """Describe one restore as PBM recorded it, without PBM's error text.
+
+    :param id: The id of the command that started it, or ``None`` when the record holds
+        none. The record's name is the command's too.
+    :param name: The restore's name.
+    :param backup: The backup it restores, or ``None`` when the record names none.
+    :param type: The backup's type, such as ``logical``, or ``None``.
+    :param status: PBM's word for where it stands, such as ``dumpDone``. The words
+        ``done``, ``partlyDone``, ``canceled`` and ``error`` end a restore; ``unknown``
+        stands for a text that is no word.
+    :param started_at: When it started, as a Unix timestamp, or ``None``.
+    :param changed_at: When its status last changed, or ``None``.
+    :param heartbeat_at: The agent's last sign of life, in the seconds of the cluster
+        time, or ``None``. A restore whose agent died keeps its status.
+    :param data_dropped: Whether it ever got as far as dropping the cluster's data, also
+        when it failed later.
+    :param error_code: Why it failed, or ``None`` when PBM recorded no error.
+    :param error_namespace: The namespace that error is about, or ``None``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: _CommandId | None
+    name: _PbmText
+    backup: _PbmText | None
+    type: _PbmText | None
+    status: _PbmText
+    started_at: NonNegativeInt | None
+    changed_at: NonNegativeInt | None
+    heartbeat_at: NonNegativeInt | None
+    data_dropped: bool
+    error_code: PbmRestoreErrorCode | None
+    error_namespace: _Namespace | None
+
+
+class RestoreLock(BaseModel):
+    """Describe one lock a PBM operation holds, or left behind when its agent died.
+
+    :param id: The id of the command that started the operation, or ``None`` when the
+        lock names none, as one of the point-in-time recovery's slicing does.
+    :param type: PBM's word for the operation, such as ``restore`` or ``backup``.
+    :param replica_set: The replica set it is for.
+    :param node: The member whose agent holds it, ``host:port``.
+    :param heartbeat_at: The agent's last sign of life, in the seconds of the cluster time.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: _CommandId | None
+    type: _PbmText
+    replica_set: _PbmText | None
+    node: _PbmText | None
+    heartbeat_at: NonNegativeInt
+
+
+class RestoreStateResult(_ClientsReading):
+    """Report PBM's restores as a replica set's primary knows them.
+
+    :param kind: ``restore_state``.
+    :param read_at: The clock of the host the step ran on, before it read anything.
+    :param member: The primary everything was read from, ``host:port``.
+    :param replica_set: Its replica set.
+    :param cluster_time: The cluster time in seconds, read last. A heartbeat's age is the
+        time from it to this one.
+    :param commands: The restore commands PBM still holds, the newest first.
+    :param commands_truncated: Whether older commands were left out.
+    :param records: The newest restores PBM recorded and the one asked for, the newest
+        first.
+    :param locks: Every lock of a PBM operation.
+    :param members: The replica set's members.
+    :param write_block_mode: Whether users' writes are blocked, as MongoDB counts it: 1 for
+        allowed, 2 for blocked, 3 for blocked as a sharded cluster does; ``None`` for a
+        release without that mode.
+    """
+
+    kind: Literal[BackupStepKind.RESTORE_STATE]
+    read_at: PositiveInt
+    member: _PbmText
+    replica_set: _PbmText
+    cluster_time: PositiveInt
+    commands: list[RestoreCommand]
+    commands_truncated: bool
+    records: list[RestoreRecord]
+    locks: list[RestoreLock]
+    members: list[ClusterMember]
+    write_block_mode: _WriteBlockMode | None
+
+
+class PbmRestoreWithdrawResult(BaseModel):
+    """Report that no command of a restore is left for an agent to take.
+
+    :param kind: ``pbm_restore_withdraw``.
+    :param deleted: How many commands the step deleted; ``0`` when there was none.
+    :param id: The id of the deleted command, or ``None``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.PBM_RESTORE_WITHDRAW]
+    deleted: NonNegativeInt
+    id: _CommandId | None
+
+
+class PbmAgentRestartResult(BaseModel):
+    """Report the process pbm-agent's systemd unit runs.
+
+    :param kind: ``pbm_agent_restart``.
+    :param running: Whether the unit has a main process.
+    :param pid: That process's id, or ``None``.
+    :param started_at: When systemd recorded its start, as a Unix timestamp by the host's
+        clock, or ``None``.
+    :param other_processes: How many other pbm-agent processes of root or the unit's user
+        run on the host, such as one started by hand. With one, a restart fails.
+    :param foreign_processes: How many processes of that name run as any other user.
+    :param read_at: The host's clock when the step read this.
+    :param previous_pid: The process a restart killed, or ``None``.
+    :param previous_started_at: When that one had started, or ``None``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.PBM_AGENT_RESTART]
+    running: bool
+    pid: PositiveInt | None
+    started_at: PositiveInt | None
+    other_processes: NonNegativeInt
+    foreign_processes: NonNegativeInt
+    read_at: PositiveInt
+    previous_pid: PositiveInt | None
+    previous_started_at: PositiveInt | None
+
+
+class WriteBlockResult(BaseModel):
+    """Report whether a cluster blocks users' writes.
+
+    A mode is MongoDB's number: 1 for allowed, 2 for blocked, 3 for blocked as a sharded
+    cluster does; ``None`` for a release without that mode.
+
+    :param kind: ``write_block``.
+    :param mode_before: The mode the step found.
+    :param mode: The mode read after a switch, or the same one.
+    :param can_switch: Whether the server has that mode, at its release and feature
+        compatibility version, and the step's user may switch it.
+    :param auth_enforced: Whether the primary enforces authentication, or ``None`` when
+        that could not be read. When it does not, a block holds only clients that did not
+        log in: a logged-in user can write past it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.WRITE_BLOCK]
+    mode_before: _WriteBlockMode | None
+    mode: _WriteBlockMode | None
+    can_switch: bool
+    auth_enforced: bool | None = None
+
+
+class UsersUpsertResult(BaseModel):
+    """Report a user that has the password and at least the roles asked for.
+
+    :param kind: ``users_upsert``.
+    :param username: The user, in ``admin``.
+    :param created: Whether it was missing.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.USERS_UPSERT]
+    username: _SafeName
+    created: bool
+
+
+class UserLoginResult(BaseModel):
+    """Report whether a member let a user log in.
+
+    :param kind: ``user_login``.
+    :param username: The user, in ``admin``.
+    :param logged_in: Whether the login worked from the member itself; ``false`` only when
+        the member refused it twice, a few seconds apart.
+    :param primary: Whether the member was the primary then. A secondary may still know
+        the users of before a restore.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[BackupStepKind.USER_LOGIN]
+    username: _SafeName
+    logged_in: bool
+    primary: bool
+
+
+#: What a backup or restore step that finished reports, told apart by ``kind``.
 BackupStepResult = Annotated[
     PbmStatusResult
     | PbmBackupStartResult
     | PbmDescribeBackupResult
     | PbmDeleteBackupResult
-    | BackupManifestResult,
+    | BackupManifestResult
+    | ClusterInventoryResult
+    | PbmRestoreStartResult
+    | RestoreStateResult
+    | PbmRestoreWithdrawResult
+    | PbmAgentRestartResult
+    | WriteBlockResult
+    | UsersUpsertResult
+    | UserLoginResult,
     Field(discriminator="kind"),
 ]
 
@@ -1289,8 +2316,8 @@ class HostStepReason(StrEnum):
     :cvar NOT_CONFIGURED: PBM has no storage configuration.
     :cvar PBM_UNREAD: ``pbm`` gave no answer that could be read; a later try may.
     :cvar BACKUP_REFUSED: PBM did not start the backup, or its start failed at once.
-    :cvar START_UNCONFIRMED: PBM may have started a backup and did not confirm it; the
-        result names the backup when PBM did.
+    :cvar START_UNCONFIRMED: PBM may have started the backup or restore and did not
+        confirm it; the result names it when PBM did.
     :cvar BACKUP_MISSING: PBM does not know the backup.
     :cvar BACKUP_RUNNING: PBM did not delete the backup, as it still runs.
     :cvar PITR_BASE: PBM did not delete the backup, the last base of its point-in-time
@@ -1299,6 +2326,38 @@ class HostStepReason(StrEnum):
         delete.
     :cvar MANIFEST_UNREADABLE: ``mongosh`` did not read the member's namespaces and
         indexes.
+    :cvar INVENTORY_UNREADABLE: ``mongosh`` did not reach the replica set's primary, or
+        did not read what it has.
+    :cvar INVENTORY_TIMED_OUT: Reading what the replica set's primary has took too long,
+        as on a loaded one. A later try may succeed.
+    :cvar NO_PRIMARY: The member knows no primary of its replica set, or the primary
+        changed during the read. A later try may succeed.
+    :cvar NOT_PRIMARY: The member is not its replica set's primary, so the step did
+        nothing.
+    :cvar LOGIN_FAILED: The user the step logs in as could not log in to MongoDB.
+    :cvar CLUSTER_UNREADABLE: ``mongosh`` did not reach the primary, or did not read what
+        the step needs.
+    :cvar AGENT_NOT_READY: PBM was sent no restore, as the primary's pbm-agent is missing,
+        reports an error or gave no sign of life for 30 seconds.
+    :cvar START_NOT_RECORDED: PBM was sent no restore, as the member could not record on
+        its disk that one is sent.
+    :cvar START_TOO_LATE: PBM was sent no restore, as the member's clock had reached the
+        time to send it before.
+    :cvar RESTORE_WAITING: The step did nothing, as PBM holds a restore command that has
+        no record and that the step was not told to pass over. An agent may still take it,
+        or PBM deleted its record. A reading of the restores lists it.
+    :cvar RESTORE_REFUSED: PBM refused the restore before it sent anything.
+    :cvar RESTORE_STARTED: The restore was not withdrawn, as PBM recorded its start.
+    :cvar WITHDRAW_UNSUPPORTED: This release of MongoDB cannot delete PBM's command.
+    :cvar WITHDRAW_FAILED: The restore's command was not deleted for certain.
+    :cvar PBM_BUSY_ELSEWHERE: pbm-agent was not restarted, as a PBM operation runs.
+    :cvar AGENT_NOT_RESTARTED: pbm-agent was not seen replaced by a new process that keeps
+        running, or another pbm-agent runs on the host outside its systemd unit.
+    :cvar WRITE_BLOCK_UNAVAILABLE: The server cannot block users' writes, the step's
+        user may not switch that, or the step is one of a restore's check.
+    :cvar WRITE_BLOCK_FAILED: The switch failed, or did not have its effect.
+    :cvar USERS_NOT_RESTORED: The user could not be created or changed, or cannot log in
+        with its password after that.
     :cvar NO_OUTCOME: The script stopped before it reported an outcome.
     :cvar INVALID_RESULT: The script's result did not validate.
     """
@@ -1335,6 +2394,25 @@ class HostStepReason(StrEnum):
     PITR_BASE = "pitr_base"
     DELETE_REFUSED = "delete_refused"
     MANIFEST_UNREADABLE = "manifest_unreadable"
+    INVENTORY_UNREADABLE = "inventory_unreadable"
+    INVENTORY_TIMED_OUT = "inventory_timed_out"
+    NO_PRIMARY = "no_primary"
+    NOT_PRIMARY = "not_primary"
+    LOGIN_FAILED = "login_failed"
+    CLUSTER_UNREADABLE = "cluster_unreadable"
+    AGENT_NOT_READY = "agent_not_ready"
+    START_NOT_RECORDED = "start_not_recorded"
+    START_TOO_LATE = "start_too_late"
+    RESTORE_WAITING = "restore_waiting"
+    RESTORE_REFUSED = "restore_refused"
+    RESTORE_STARTED = "restore_started"
+    WITHDRAW_UNSUPPORTED = "withdraw_unsupported"
+    WITHDRAW_FAILED = "withdraw_failed"
+    PBM_BUSY_ELSEWHERE = "pbm_busy_elsewhere"
+    AGENT_NOT_RESTARTED = "agent_not_restarted"
+    WRITE_BLOCK_UNAVAILABLE = "write_block_unavailable"
+    WRITE_BLOCK_FAILED = "write_block_failed"
+    USERS_NOT_RESTORED = "users_not_restored"
     NO_OUTCOME = "no_outcome"
     INVALID_RESULT = "invalid_result"
 
@@ -1350,14 +2428,15 @@ class HostStepObservation(BaseModel):
     :param task_history_id: The Tasks history id backing the step, or ``None``.
     :param result: For a finished ``pbm_agents`` step, the agents it read; for a
         finished ``pbm_install_member`` step, where it stored the connection string;
-        for a finished backup step, what it read or did, named by ``kind``, and for a
-        start that failed as ``start_unconfirmed`` the backup ``pbm`` named, if any;
+        for a finished backup, inventory or restore step, what it read or did, named by
+        ``kind``, and for a start that failed as ``start_unconfirmed`` the backup or
+        restore ``pbm`` named, if any;
         for a clean-up that ended with ``storage_owner_mismatch``, the members it
         names; otherwise ``None``.
-    :param command_started_at: For a ``pbm_backup_start`` step that ended, the member's
-        clock just before it ran ``pbm backup``, as a Unix timestamp. PBM names a backup
-        by the same clock. ``None`` when the step's log does not hold it, which does not
-        prove that the command never ran.
+    :param command_started_at: For a ``pbm_backup_start`` or ``pbm_restore_start`` step
+        that ended, the member's clock just before it ran ``pbm``, as a Unix timestamp.
+        PBM names a backup or restore by the same clock. ``None`` when the step's log does
+        not hold it, which does not prove that the command never ran.
     :param command_ended_at: The member's clock just after that command ended, or
         ``None``, also when the step was stopped while the command ran.
     """

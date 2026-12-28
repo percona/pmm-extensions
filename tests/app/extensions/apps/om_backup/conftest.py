@@ -87,6 +87,38 @@ BACKUP_PARAMS: Mapping[BackupStepKind, Mapping[str, str | int]] = {
         "last_write_ts": LAST_WRITE_TS,
     },
 }
+#: The restore every body of a step on one restore names, as PBM names one, and the id of
+#: a waiting command.
+RESTORE_NAME = "2026-12-26T10:31:07.178024080Z"
+COMMAND_ID = "6b2f907744b342833bed0ab7"
+#: A time to send a restore before that no test reaches.
+SEND_BEFORE = 4102444800
+#: The user every ``users_upsert`` body names, with a password shorter than PMM's own.
+USER_NAME = "it's a.user"
+USER_PASSWORD = "Zq7~"
+#: The parameters each restore step takes beyond the member's OS.
+RESTORE_PARAMS: Mapping[BackupStepKind, Mapping[str, Any]] = {
+    BackupStepKind.PBM_RESTORE_START: {
+        "name": BACKUP_NAME,
+        "settled_commands": [COMMAND_ID],
+        "send_before": SEND_BEFORE,
+    },
+    BackupStepKind.RESTORE_STATE: {"name": RESTORE_NAME},
+    BackupStepKind.PBM_RESTORE_WITHDRAW: {"name": RESTORE_NAME},
+    BackupStepKind.PBM_AGENT_RESTART: {
+        "action": "restart",
+        "settled_commands": [COMMAND_ID],
+    },
+    BackupStepKind.WRITE_BLOCK: {"action": "on", "login": None},
+    BackupStepKind.USERS_UPSERT: {
+        "username": USER_NAME,
+        "roles": [{"role": "readWrite", "db": "shop"}],
+        "roles_mode": "add",
+    },
+    BackupStepKind.USER_LOGIN: {"username": USER_NAME},
+}
+#: The steps whose secret is the password of a user in MongoDB.
+USER_STEPS = (BackupStepKind.USERS_UPSERT, BackupStepKind.USER_LOGIN)
 #: The line the agents step's query wrote on a three-member replica set with no PBM
 #: storage configuration, read from a secondary; recorded with PBM 2.17.0.
 AGENTS_UNCONFIGURED = (
@@ -141,7 +173,7 @@ def install_body(**overrides: Any) -> dict[str, Any]:
         "target": "node01",
         "measured": "root",
         "step_kind": BackupStepKind.PBM_INSTALL_MEMBER.value,
-        "params": {"os": "ubuntu", "pbm_version": "2.17.0", "mongod_port": 27017},
+        "params": {"os": "ubuntu", "pbm_version": "2.18.0", "mongod_port": 27017},
         "secret": PASSWORD,
     } | overrides
 
@@ -217,3 +249,16 @@ def backup_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]:
         ),
         **overrides,
     }
+
+
+def restore_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]:
+    """Build a valid body of one restore step, with fields overridden.
+
+    :param step_kind: The step, one of :data:`RESTORE_PARAMS`.
+    :param overrides: Fields to replace.
+    :return: The JSON-shaped body.
+    """
+    body = plain_body(step_kind, params={"os": "rocky", **RESTORE_PARAMS[step_kind]})
+    if step_kind in USER_STEPS:
+        body["secret"] = USER_PASSWORD
+    return body | {"kind": PbmOperationKind.RESTORE_RUN.value, **overrides}

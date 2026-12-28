@@ -39,12 +39,17 @@ from typing import Any
 
 from app.extensions.apps.shared.om.classification import FactClass
 from app.extensions.apps.shared.om.pbm import (
+    operation_stalled,
     parse_status,
+    PBM_UNRECORDED_RESTORE,
     PbmBackup,
     PbmError,
     PbmErrorKind,
+    PbmRunningOp,
+    PbmStatus,
     read_pbm_json,
     storage_not_initialized,
+    unrecorded_restore,
 )
 
 __all__ = [
@@ -188,6 +193,24 @@ def _merged_status(pbm_cluster: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _running_operation(
+    pbm_cluster: Mapping[str, Any], status: PbmStatus
+) -> PbmRunningOp | None:
+    """Return the operation that runs, also a restore that has no record yet.
+
+    :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
+    :param status: The status its sections make up.
+    :return: The operation, or ``None`` when PBM names none or was not read.
+    """
+    section = (pbm_cluster.get("sections") or {}).get("running") or {}
+    answer = read_pbm_json(
+        section.get("exit"), section.get("stdout"), section.get("stderr")
+    )
+    if isinstance(answer, PbmError) and answer.message == PBM_UNRECORDED_RESTORE:
+        return unrecorded_restore(pbm_cluster.get("locks"))
+    return status.running
+
+
 def _storage_location(config: Mapping[str, Any] | None, fallback: str | None) -> Any:
     """Return the storage location as endpoint, bucket and prefix, or a path.
 
@@ -263,20 +286,25 @@ def pbm_cluster_facts(
 ) -> tuple[dict[str, Any], dict[str, FactClass]]:
     """Return a cluster's ``pbm.cluster.*`` facts and classes from the reader's record.
 
-    Every attempt records ``attempted_at``, ``reader``, ``state`` and ``reason``; a
-    successful read adds the storage, agents, running operation, PITR, backups, the
-    reduced config and ``storage_not_initialized``, whether PBM's newest resync failed to
-    write its init file to the storage, which no agent reports as an error. That flag is
-    ``None`` when the resync log was not read, never ``False``, so an unread log does not
-    pass for an initialized storage. ``snapshots`` holds the newest
-    :data:`PBM_SNAPSHOTS_CAP` backups PBM lists, failed and running ones included, and is
-    ``None`` when the backups were not read, never empty, so an unread list does not pass
-    for a cluster without backups. A backup's ``error_code`` tells apart why PBM lists it
-    as ``error``: only a ``failed`` one failed, and PBM before 2.16.0 also lists a finished
-    backup so whose size it cannot read. ``backups_truncated`` says that there are more than
-    ``snapshots`` holds, or that the reader cut PBM's output. The storage location and the
-    reduced config name internal infrastructure and are admin-only; every other fact is
-    public, and no credential reaches this layer.
+    Every attempt records ``attempted_at``, ``reader``, ``state``, ``reason`` and
+    ``write_block_mode``, MongoDB's number for whether it blocks users' writes: 1 for
+    allowed, 2 or 3 for blocked, and ``None`` when that is not known, never 1. It does
+    not depend on PBM, so it is there when the PBM read failed too. A successful read
+    adds the storage, agents, running operation, PITR, backups, the reduced config and
+    ``storage_not_initialized``, whether PBM's newest resync failed to write its init
+    file to the storage, which no agent reports as an error. That flag is ``None`` when
+    the resync log was not read, never ``False``, so an unread log does not pass for an
+    initialized storage. ``snapshots`` holds the newest :data:`PBM_SNAPSHOTS_CAP`
+    backups PBM lists, failed and running ones included, and is ``None`` when the
+    backups were not read, never empty, so an unread list does not pass for a cluster
+    without backups. A backup's ``error_code`` tells apart why PBM lists it as
+    ``error``: only a ``failed`` one failed, and PBM before 2.16.0 also lists a finished
+    backup so whose size it cannot read. ``backups_truncated`` says that there are more
+    than ``snapshots`` holds, or that the reader cut PBM's output. The running operation's
+    ``stalled`` is ``True`` when it gave no sign of life for more than 30 seconds, though
+    it may still go on, and ``False`` also when its locks were not read. The storage
+    location and the reduced config name internal infrastructure and are admin-only; every
+    other fact is public, and no credential reaches this layer.
 
     :param pbm_cluster: The reader's ``pbm_cluster`` probe record.
     :param attempted_at: When the read was attempted, recorded on every attempt.
@@ -289,6 +317,7 @@ def pbm_cluster_facts(
         "pbm.cluster.reader": reader,
         "pbm.cluster.state": state,
         "pbm.cluster.reason": reason,
+        "pbm.cluster.write_block_mode": pbm_cluster.get("write_block_mode"),
     }
     if state != CLUSTER_READ:
         return facts, dict.fromkeys(facts, FactClass.PUBLIC)
@@ -297,13 +326,15 @@ def pbm_cluster_facts(
     status = parse_status(document)
     config = pbm_cluster.get("config")
     backups = (pbm_cluster.get("sections") or {}).get("backups") or {}
+    operation = _running_operation(pbm_cluster, status)
     running = (
         {
-            "type": status.running.op_type,
-            "name": status.running.name,
-            "status": status.running.status,
+            "type": operation.op_type,
+            "name": operation.name,
+            "status": operation.status,
+            "stalled": operation_stalled(operation, pbm_cluster.get("locks")),
         }
-        if status.running is not None
+        if operation is not None
         else None
     )
     last_backup = (

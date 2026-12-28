@@ -92,6 +92,7 @@ from app.tasks.execution.nomad_lifecycle import (
 from app.tasks.execution_request_secrets import (
     DISPLAY_ONLY_META_KEYS,
     ENCRYPTED_META_KEYS,
+    RESTRICTED_OUTPUT_META_KEY,
 )
 from app.tasks.logs.log_writer import TaskHistoryLogWriter
 from app.tasks.models import (
@@ -1326,7 +1327,8 @@ async def _dispatch_chained_task(
     Load the task by name, build a new TaskHistory inheriting the parent's executor
     target, and call ``dispatch_queue_item``. Any ``chain_task_names`` in the chained
     task's static ``data["meta"]`` is stripped to prevent unintended multi-level
-    chaining; the ``remaining_chain`` is set as the next chain steps.
+    chaining; the ``remaining_chain`` is set as the next chain steps. A parent whose
+    output is restricted restricts the chained run's too.
 
     :param chain_task_name: The name of the next task to dispatch.
     :type chain_task_name: str
@@ -1374,6 +1376,8 @@ async def _dispatch_chained_task(
         chain_meta["_chain_depth"] = (
             parent.execution_request.meta.get("_chain_depth", 0) + 1
         )
+        if RESTRICTED_OUTPUT_META_KEY in (parent.execution_request.meta or {}):
+            chain_meta[RESTRICTED_OUTPUT_META_KEY] = True
         chain_history = TaskHistory(
             task_id=chain_task.id,
             task=chain_task,

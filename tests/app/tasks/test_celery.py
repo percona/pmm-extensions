@@ -79,6 +79,7 @@ from app.tasks.execution_request_secrets import (
     ENCRYPTED_META_KEYS,
     MASKED_ARGS_META_KEY,
     PAYLOAD_LEAF,
+    RESTRICTED_OUTPUT_META_KEY,
 )
 from app.tasks.logs.log_writer import TaskHistoryLogWriter
 from app.tasks.models import (
@@ -3497,7 +3498,41 @@ class TestDispatchChainedTask:
         dispatched_history = mock_dispatch.call_args[0][0]
         assert dispatched_history.execution_request.target == "host1"
         assert dispatched_history.execution_request.meta.get("_chain_depth") == 1
+        assert RESTRICTED_OUTPUT_META_KEY not in (
+            dispatched_history.execution_request.meta
+        )
         assert mock_dispatch.await_args.kwargs.get("await_annotations") is True
+
+    @pytest.mark.asyncio
+    async def test_a_restricted_parent_restricts_the_chained_run(self) -> None:
+        """Hand the restriction on to the chained run."""
+        chain_task = _make_chain_task("chain-task")
+        parent_history = _make_chain_history(
+            _make_chain_task("main-task"),
+            TaskHistoryStatusEnum.SUCCESS,
+            {
+                "_chain_task_names": [chain_task.name],
+                RESTRICTED_OUTPUT_META_KEY: True,
+            },
+        )
+        session_maker, _ = _make_chain_session_mock()
+
+        with (
+            patch(
+                "app.tasks.celery.get_async_session_maker", return_value=session_maker
+            ),
+            patch(
+                "app.tasks.celery.TaskManager.first", AsyncMock(return_value=chain_task)
+            ),
+            patch(
+                "app.tasks.celery.dispatch_queue_item", new_callable=AsyncMock
+            ) as mock_dispatch,
+        ):
+            await _dispatch_chained_task(chain_task.name, parent_history)
+
+        mock_dispatch.assert_awaited_once()
+        dispatched = mock_dispatch.call_args[0][0]
+        assert dispatched.execution_request.meta[RESTRICTED_OUTPUT_META_KEY] is True
 
     def test_unresolvable_payload_fails_terminally(self, mocker) -> None:
         """Assert a chained task with an unresolvable payload persists FAILED, never dispatching."""

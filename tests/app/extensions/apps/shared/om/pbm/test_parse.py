@@ -16,7 +16,7 @@
 """Parse recorded PBM output of every supported release into non-secret structured data.
 
 The parser is pure, so it runs over output recorded from each PBM release from 2.6.0 to
-2.17.0 (``fixtures/<release>/``, recorded by ``./om pbm fixtures``) rather than a live
+2.18.0 (``fixtures/<release>/``, recorded by ``./om pbm fixtures``) rather than a live
 host; ``23-logs-resync.json`` is the resync entries at info level and above of each
 release's recorded ``pbm logs``. Two cases the recordings miss are in
 ``fixtures/synthesized/``: a node whose storage check has failed, built from the design's
@@ -26,6 +26,7 @@ exist, the ``pbm logs`` entries PBM 2.17.0 logged on a live cluster.
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from app.extensions.apps.shared.om.pbm import (
     backup_status,
     is_supported_release,
     MIN_SUPPORTED_RELEASE,
+    operation_stalled,
     parse_backup_start,
     parse_config,
     parse_delete_backup,
@@ -43,9 +45,12 @@ from app.extensions.apps.shared.om.pbm import (
     parse_version,
     PBM_BUSY_TEXT,
     pbm_error_text,
+    PBM_HEARTBEAT_MAX_S,
     PBM_KNOWN_ERRORS,
     pbm_refusal,
+    PBM_RESTORE_ERRORS,
     PBM_UNRECOGNIZED_ERROR,
+    PBM_UNRECORDED_RESTORE,
     pbm_version,
     PbmBackupErrorCode,
     PbmBackupReplset,
@@ -54,9 +59,12 @@ from app.extensions.apps.shared.om.pbm import (
     PbmErrorKind,
     PbmKnownError,
     PbmRefusal,
+    PbmRestoreErrorCode,
+    PbmRunningOp,
     read_pbm_json,
     read_pbm_trailing_json,
     storage_not_initialized,
+    unrecorded_restore,
 )
 
 _FIXTURES = Path(__file__).parent / "fixtures"
@@ -81,9 +89,19 @@ _LIFECYCLE_RELEASE = (2, 16, 0)
 #: The release at which ``pbm describe-backup`` began reporting start and finish.
 _START_RELEASE = (2, 16, 0)
 
+#: The first release recorded on a newer MongoDB than the ones before it.
+_NEWER_SERVER_RELEASE = (2, 18, 0)
+
 #: The releases that failed to describe a backup canceled before it wrote its files.
 _CANCELED_UNREAD_RELEASES = [
     release for release in _RELEASES if (pbm_version(release) or (0, 0, 0)) < (2, 15, 0)
+]
+
+#: The releases whose output on a cluster without a configuration was recorded.
+_UNCONFIGURED_RELEASES = [
+    release
+    for release in _RELEASES
+    if (_FIXTURES / release / "28-unconfigured-config.json").exists()
 ]
 
 #: The resync log fixture of every release and the synthesized missing-bucket one.
@@ -173,6 +191,7 @@ def test_parse_status_backup_running(release: str) -> None:
 
     assert status.running is not None
     assert status.running.op_type == "backup"
+    assert re.fullmatch(r"[0-9a-f]{24}", status.running.op_id or "")
     assert status.backup_count >= 1
     assert status.last_backup is not None
 
@@ -279,16 +298,19 @@ def test_read_pbm_json_reads_the_error_channel(release: str) -> None:
     assert not result.message.startswith("Error:")
 
 
+@pytest.mark.parametrize("release", _UNCONFIGURED_RELEASES)
 @pytest.mark.parametrize(
     "filename",
     ["26-unconfigured-cluster-status.json", "27-unconfigured-backups-status.json"],
 )
-def test_read_pbm_json_reads_a_missing_config_as_not_configured(filename: str) -> None:
-    """Type the error 2.17.0 gives a status section that reads a config not yet set."""
-    stderr = _read("2.17.0", filename.replace(".json", ".err"))
+def test_read_pbm_json_reads_a_missing_config_as_not_configured(
+    filename: str, release: str
+) -> None:
+    """Type the error a status section that reads a config not yet set gives."""
+    stderr = _read(release, filename.replace(".json", ".err"))
 
     result = read_pbm_json(
-        _exit_code("2.17.0", filename), _read("2.17.0", filename), stderr
+        _exit_code(release, filename), _read(release, filename), stderr
     )
 
     assert isinstance(result, PbmError)
@@ -300,6 +322,7 @@ def test_read_pbm_json_reads_a_missing_config_as_not_configured(filename: str) -
     ("stdout", "stderr"),
     [
         ("", _read("2.17.0", "28-unconfigured-config.err")),
+        ("", _read("2.18.0", "28-unconfigured-config.err")),
         ("", "Error: get backup meta: get: mongo: no documents in result"),
         ("", "Error: get config: get: mongo: no documents in result; retrying"),
         (
@@ -307,7 +330,13 @@ def test_read_pbm_json_reads_a_missing_config_as_not_configured(filename: str) -
             None,
         ),
     ],
-    ids=["pbm-config-recorded", "other-read", "not-at-the-end", "stdout-form"],
+    ids=[
+        "pbm-config-2.17.0",
+        "pbm-config-2.18.0",
+        "other-read",
+        "not-at-the-end",
+        "stdout-form",
+    ],
 )
 def test_another_no_documents_error_stays_a_command_error(
     stdout: str, stderr: str | None
@@ -551,7 +580,8 @@ def test_parse_describe_backup_done(release: str) -> None:
     assert backup.size > 0
     assert backup.last_write is not None
     assert (backup.pbm_version, backup.fcv) == (release, "7.0")
-    assert backup.mongodb_version == "7.0.48-25"
+    recorded_on = "7.0.50-26" if numeric >= _NEWER_SERVER_RELEASE else "7.0.48-25"
+    assert backup.mongodb_version == recorded_on
     assert backup.replsets == (
         PbmBackupReplset(
             name="replicaset-single",
@@ -927,6 +957,13 @@ def test_a_recorded_failed_start_names_its_refusal(release: str) -> None:
             PbmRefusal.NOT_SENT,
         ),
         ("schedule delete: EOF", PbmRefusal.OTHER),
+        ("backup '2026-12-24T10:00:00Z' not found", PbmRefusal.BACKUP_NOT_FOUND),
+        (
+            "backup '2026-12-24T10:00:00Z' didn't finish successfully",
+            PbmRefusal.NOT_SENT,
+        ),
+        ("get epoch: EOF", PbmRefusal.NOT_SENT),
+        ("get backup data: EOF", PbmRefusal.NOT_SENT),
         ("wait for backup status: storage is full", PbmRefusal.OTHER),
     ],
 )
@@ -944,6 +981,96 @@ def test_the_kept_words_of_an_error_say_the_same(known: PbmKnownError) -> None:
 
     assert isinstance(error, PbmError)
     assert pbm_refusal(error) is known.refusal
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "namespace"),
+    [
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 40500 / fails: 0): big.c0: "
+                "error restoring from archive on stdin: bulk write exception: write concern "
+                "error: (InterruptedDueToReplStateChange) operation was interrupted"
+            ),
+            PbmRestoreErrorCode.PRIMARY_CHANGED,
+            "big.c0",
+        ),
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 25008 / fails: 0): corruption "
+                "found in archive; I/O error reading length or terminator ( compose: write "
+                "namespaces: split: read bson: SourceReader: download 'p/2026-12-25T22:29:02Z/"
+                "rs0/big.c1.s2': operation error S3: GetObject, exceeded maximum number of "
+                "attempts, 3, https response error StatusCode: 0"
+            ),
+            PbmRestoreErrorCode.STORAGE_LOST,
+            None,
+        ),
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 25008 / fails: 0): corruption "
+                "found in archive; I/O error reading length or terminator"
+            ),
+            PbmRestoreErrorCode.BACKUP_UNREADABLE,
+            None,
+        ),
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 0 / fails: 0): shop.capped: "
+                "error restoring from archive on stdin: received termination signal"
+            ),
+            PbmRestoreErrorCode.NAMESPACE_FAILED,
+            "shop.capped",
+        ),
+        (
+            (
+                "mongorestore: restore mongo dump (successes: 0 / fails: 0): shop.a.b: "
+                "error restoring from archive on stdin: EOF"
+            ),
+            PbmRestoreErrorCode.NAMESPACE_FAILED,
+            "shop.a.b",
+        ),
+        (
+            "lost agent, last heartbeat: 1798237995",
+            PbmRestoreErrorCode.AGENT_LOST,
+            None,
+        ),
+        ("check cluster: something else", None, None),
+    ],
+)
+def test_a_restores_recorded_error_has_one_code(
+    error: str, code: PbmRestoreErrorCode | None, namespace: str | None
+) -> None:
+    """Find the first pattern that names an error, and the namespace of any."""
+    found = [known for known in PBM_RESTORE_ERRORS if re.search(known.pattern, error)]
+    named = next(
+        re.search(known.pattern, error)
+        for known in PBM_RESTORE_ERRORS
+        if known.code is PbmRestoreErrorCode.NAMESPACE_FAILED
+    )
+
+    assert (found[0].code if found else None) is code
+    assert (named and named.group(1)) == namespace
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "SourceReader: unexpected EOF",
+        "download 'p/rs0/big.c1.s2': unexpected EOF",
+        "operation error S3: GetObject, https response error StatusCode: 500",
+        "exceeded maximum number of attempts, 3",
+        "get object: connection refused",
+        "storage: no such file",
+    ],
+)
+def test_each_word_of_a_lost_storage_is_enough(cause: str) -> None:
+    """Tell a storage error by any one of its words from a corrupt archive."""
+    error = f"restore mongo dump: corruption found in archive ( compose: {cause}"
+
+    found = [known for known in PBM_RESTORE_ERRORS if re.search(known.pattern, error)]
+
+    assert found[0].code is PbmRestoreErrorCode.STORAGE_LOST
 
 
 def test_an_unrecognized_error_names_no_refusal() -> None:
@@ -1017,11 +1144,116 @@ def test_pbm_refusal_reads_the_busy_document_older_releases_print() -> None:
     assert pbm_refusal(error) is PbmRefusal.BUSY
 
 
-def test_a_status_without_a_configuration_is_refused_as_not_configured() -> None:
+@pytest.mark.parametrize("release", _UNCONFIGURED_RELEASES)
+def test_a_status_without_a_configuration_is_refused_as_not_configured(
+    release: str,
+) -> None:
     """Name a status section's missing configuration as the start's own is named."""
     filename = "27-unconfigured-backups-status.json"
 
-    error = read_pbm_json(1, _read("2.17.0", filename), _stderr("2.17.0", filename))
+    error = read_pbm_json(1, _read(release, filename), _stderr(release, filename))
 
     assert isinstance(error, PbmError)
     assert pbm_refusal(error) is PbmRefusal.NOT_CONFIGURED
+
+
+_OP_ID = "6b188f0e8dc575cab31befe4"
+_NOW = 1_000
+_DEAD = _NOW - PBM_HEARTBEAT_MAX_S - 1
+_ALIVE = _NOW - PBM_HEARTBEAT_MAX_S
+
+
+def _lock(heartbeat_at: Any, op_id: str | None = _OP_ID, kind: str = "delete") -> dict:
+    """Return a lock as a host reports it."""
+    return {"id": op_id, "type": kind, "heartbeat_at": heartbeat_at}
+
+
+@pytest.mark.parametrize(
+    ("locks", "stalled"),
+    [
+        pytest.param([_lock(_DEAD)], True, id="dead"),
+        pytest.param([_lock(_ALIVE)], False, id="alive"),
+        pytest.param([_lock(_NOW + 5)], False, id="renewed-after-the-time-was-read"),
+        pytest.param([_lock(_DEAD), _lock(_DEAD - 9)], True, id="every-shard-dead"),
+        pytest.param([_lock(_DEAD), _lock(_ALIVE)], False, id="one-shard-alive"),
+        pytest.param([_lock(_DEAD), _lock(None)], False, id="one-heartbeat-unknown"),
+        pytest.param([_lock(0)], False, id="no-heartbeat"),
+        pytest.param([_lock("900")], False, id="not-a-time"),
+        pytest.param([], False, id="no-lock"),
+        pytest.param([_lock(_DEAD, "other")], False, id="only-of-another-operation"),
+        pytest.param(
+            [_lock(_DEAD), _lock(_ALIVE, "other", "backup")],
+            False,
+            id="another-operation-alive",
+        ),
+        pytest.param(
+            [_lock(_DEAD), _lock(_ALIVE, "other", "pitr")], True, id="recovery-alive"
+        ),
+        pytest.param([_lock(_DEAD), "text"], False, id="not-a-lock"),
+        pytest.param(None, False, id="no-list"),
+    ],
+)
+def test_an_operation_is_stalled_only_when_every_lock_is_old(
+    locks: Any, *, stalled: bool
+) -> None:
+    """Call an operation stalled on old heartbeats alone, and never on a doubt."""
+    running = PbmRunningOp(op_type="delete", status=None, name=None, op_id=_OP_ID)
+
+    assert operation_stalled(running, {"cluster_time": _NOW, "locks": locks}) is stalled
+
+
+@pytest.mark.parametrize(
+    ("op_id", "reading"),
+    [
+        (None, {"cluster_time": _NOW, "locks": [_lock(_DEAD, None)]}),
+        (_OP_ID, None),
+        (_OP_ID, "no_primary"),
+        (_OP_ID, {"locks": [_lock(_DEAD)]}),
+        (_OP_ID, {"cluster_time": None, "locks": [_lock(_DEAD)]}),
+    ],
+    ids=["no-operation-id", "not-read", "a-word", "no-time", "time-unknown"],
+)
+def test_an_operation_is_not_stalled_without_a_full_reading(
+    op_id: str | None, reading: Any
+) -> None:
+    """Count an operation as running when its locks or the time were not read."""
+    running = PbmRunningOp(op_type="delete", status=None, name=None, op_id=op_id)
+
+    assert operation_stalled(running, reading) is False
+
+
+def test_the_error_of_a_restore_without_a_record_is_the_recorded_one() -> None:
+    """Read the very text and line the host compares from what PBM printed."""
+    release, filename = "2.18.0", "30-unrecorded-restore-status.json"
+    stderr = _stderr(release, filename)
+
+    result = read_pbm_json(
+        _exit_code(release, filename), _read(release, filename), stderr
+    )
+
+    assert isinstance(result, PbmError)
+    assert result.message == PBM_UNRECORDED_RESTORE
+    assert stderr == f"Error: {PBM_UNRECORDED_RESTORE}\n"
+
+
+@pytest.mark.parametrize(
+    ("locks", "op_id"),
+    [
+        ([_lock(_DEAD, kind="restore")], _OP_ID),
+        ([_lock(_DEAD, kind="restore"), _lock(_ALIVE, kind="restore")], _OP_ID),
+        ([_lock(_DEAD, kind="restore"), _lock(_DEAD, "other", "restore")], None),
+        ([_lock(_DEAD, kind="backup")], None),
+        ([], None),
+        (None, None),
+    ],
+    ids=["one", "two-shards", "two-restores", "another-kind", "no-lock", "not-read"],
+)
+def test_a_restore_without_a_record_is_known_by_its_lock(
+    locks: Any, op_id: str | None
+) -> None:
+    """Return a restore without a name, and its id only when that is certain."""
+    running = unrecorded_restore({"cluster_time": _NOW, "locks": locks})
+
+    assert running == PbmRunningOp(
+        op_type="restore", status=None, name=None, op_id=op_id
+    )
