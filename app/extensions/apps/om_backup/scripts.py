@@ -65,7 +65,10 @@ alone, and names a backup only as a positional parameter. The inventory step run
 ``pbm``'s exit status, the JSON document it answered with, for
 :mod:`~app.extensions.apps.om_backup.outcome` to parse: a storage location among it
 reaches the task log and goes no further. A document
-holding the connection string or its password is withheld whole. Of an error they print
+holding the connection string or its password is withheld whole. Where PMM keeps a storage
+key on the member, reading a backup's files runs ``pbm`` in a transient unit that gets the
+key as a credential and the string on its standard input, and a document holding either
+half of the key is withheld too. Of an error they print
 only the fixed words of :data:`~app.extensions.apps.shared.om.pbm.PBM_KNOWN_ERRORS` it
 matches, of the storage resync log only fixed texts, and of anything else ``pbm`` printed
 nothing. An error a printed document carries, such as an agent's or a backup's, is reduced
@@ -3006,8 +3009,9 @@ def _backup_head(nonce: str, connection: str | None = None, first: str = "") -> 
     :return: The preamble, bash's own temporary files moved to the private directory,
         ``uri`` read, and the functions that print what ``pbm`` answered. ``section``
         prints a file between two reports, withholding one that holds the connection
-        string or, from :data:`_WITHHELD_PASSWORD_MIN` characters on, its password, and one
-        that was not searched for both to its end, and cutting one at :data:`_OUTPUT_MAX`
+        string, one of ``key_halves`` or, from :data:`_WITHHELD_PASSWORD_MIN` characters
+        on, the password, as they are or as ``pbm`` writes them in JSON, and one that was
+        not searched for all of them to its end, and cutting one at :data:`_OUTPUT_MAX`
         bytes. ``answer`` takes a ``pbm`` command's exit status and the first key of the
         document it prints, and prints both its streams reduced: of stdout, the document
         ending its last line, which is all ``-o json`` promises, when it starts with that
@@ -3025,10 +3029,18 @@ def _backup_head(nonce: str, connection: str | None = None, first: str = "") -> 
         "password=${uri#*://}\n"
         "password=${password%%@*}\n"
         "password=${password#*:}\n"
+        "key_halves=()\n"
         "withheld() {\n"
-        "  printf '%s\\n' \"$uri\" || return\n"
+        '  local half secrets=("${key_halves[@]}")\n'
         f'  if [ "${{#password}}" -ge {_WITHHELD_PASSWORD_MIN} ]; then '
-        "printf '%s\\n' \"$password\"; fi\n"
+        'secrets+=("$password"); fi\n'
+        "  printf '%s\\n' \"$uri\" || return\n"
+        '  for half in "${secrets[@]}"; do\n'
+        "    printf '%s\\n' \"$half\" || return\n"
+        "    half=${half//&/'\\u0026'}\n"
+        "    half=${half//</'\\u003c'}\n"
+        "    printf '%s\\n' \"${half//>/'\\u003e'}\" || return\n"
+        "  done\n"
         "}\n"
         "section() {\n"
         "  local found=\n"
@@ -3201,17 +3213,114 @@ def build_backup_start_script(*, nonce: str) -> str:
     )
 
 
-def _read_archive() -> str:
+def _read_loaded_key() -> str:
+    """Return the bash functions that read the storage key pbm-agent's drop-in loads.
+
+    :return: Bash defining ``read_loaded_key``, which sets ``setting`` to the drop-in's
+        line that loads the key, empty when it loads none, and ``loaded`` to the key's
+        text, empty when it cannot be read; and ``split_key``, which has ``withheld``
+        name both halves of ``loaded``, and fails when one is missing.
+    """
+    readers = {
+        ConnectionFileForm.ENCRYPTED: "systemd-creds decrypt "
+        f'--name={_STORAGE_CREDENTIAL_NAME} "$path" -',
+        ConnectionFileForm.LOAD_CREDENTIAL: 'cat -- "$path"',
+    }
+    forms = "".join(
+        f"    *{setting}={_STORAGE_CREDENTIAL_NAME}:*)\n"
+        f"      path={STORAGE_CREDENTIAL_PATHS[form]}\n"
+        f"      setting={setting}={_STORAGE_CREDENTIAL_NAME}:$path\n"
+        f"      loaded=$({readers[form]} 2>/dev/null) || loaded= ;;\n"
+        for form, setting in _STORAGE_KEY_SETTINGS.items()
+    )
+    return (
+        "read_loaded_key() {\n"
+        "  local path\n"
+        "  setting='' loaded=''\n"
+        f"  case $(cat -- {STORAGE_DROP_IN_PATH} 2>/dev/null) in\n"
+        f"{forms}"
+        "  esac\n"
+        "}\n"
+        "split_key() {\n"
+        "  local name half\n"
+        "  for name in aws_access_key_id aws_secret_access_key; do\n"
+        '    half=${loaded#*"$name="}\n'
+        '    if [ "$half" = "$loaded" ]; then return 1; fi\n'
+        "    half=${half%%$'\\n'*}\n"
+        '    if [ -z "$half" ]; then return 1; fi\n'
+        '    key_halves+=("$half")\n'
+        "  done\n"
+        "}\n"
+    )
+
+
+def _read_archive(nonce: str) -> str:
     """Return the bash that has ``pbm`` describe ``$1`` with its files' namespaces.
 
+    ``pbm`` opens the storage itself for that. Where PMM keeps a storage key on the
+    member, ``pbm`` runs in a transient unit as pbm-agent's user, to which systemd hands
+    the key as it does to pbm-agent, so no file is left when the step is killed. The unit
+    reads the connection string from its standard input, as systemd shows a unit's
+    variables to anyone.
+
+    :param nonce: The dispatch's nonce, which names the unit.
     :return: Bash leaving what ``pbm`` printed in ``$work/pbm.out`` and
         ``$work/pbm.err`` and its exit status in ``rc``, that of a killed command when
-        it did not end in :data:`_ARCHIVE_READ_WAIT_S` seconds.
+        it did not end in :data:`_ARCHIVE_READ_WAIT_S` seconds. It fails and leaves both
+        files empty when the key cannot be read, or changed meanwhile, as the output is
+        searched for it.
     """
+    variables = " ".join((*_UNSET_KEY_VARIABLES, *_UNSET_ROLE_VARIABLES))
+    unit_command = (
+        "IFS= read -r PBM_MONGODB_URI; export PBM_MONGODB_URI; "
+        "export AWS_SHARED_CREDENTIALS_FILE="
+        f'"$CREDENTIALS_DIRECTORY/{_STORAGE_CREDENTIAL_NAME}"; '
+        'exec pbm describe-backup "$1" --with-collections -o json </dev/null'
+    )
+    properties = " ".join(
+        f"-p {setting}"
+        for setting in (
+            '"User=${user:-root}"',
+            "PrivateMounts=yes",
+            "UMask=0077",
+            "LimitCORE=0",
+            f"RuntimeMaxSec={_ARCHIVE_READ_WAIT_S}",
+            '"$setting"',
+            "Environment=AWS_CONFIG_FILE=/dev/null",
+            shlex.quote(f"UnsetEnvironment={variables}"),
+        )
+    )
     return (
-        'PBM_MONGODB_URI=$uri pbm describe-backup "$1" --with-collections -o json '
+        f"{_read_loaded_key()}"
+        f"unit=pmm-pbm-read-{nonce}\n"
+        "read_loaded_key\n"
+        "used=$loaded\n"
+        'if [ -z "$setting" ]; then\n'
+        '  PBM_MONGODB_URI=$uri pbm describe-backup "$1" --with-collections -o json '
         '</dev/null >"$work/pbm.out" 2>"$work/pbm.err" &\n'
+        "elif split_key; then\n"
+        f"  user=$(systemctl show -p User --value {AGENT_UNIT}) || user=\n"
+        '  systemctl stop "$unit" 2>/dev/null || true\n'
+        "  # shellcheck disable=SC2016  # the unit's shell expands it\n"
+        "  printf '%s\\n' \"$uri\" |\n"
+        '    systemd-run --quiet --pipe --wait --collect --unit="$unit" '
+        f'{properties} /bin/sh -c {shlex.quote(unit_command)} sh "$1" '
+        '>"$work/pbm.out" 2>"$work/pbm.err" &\n'
+        "else\n"
+        '  : >"$work/pbm.out"\n'
+        '  : >"$work/pbm.err"\n'
+        "  (exit 1) &\n"
+        "fi\n"
         f"{_wait_or_kill(_ARCHIVE_READ_WAIT_S)}"
+        'if [ -n "$setting" ]; then\n'
+        '  systemctl kill -s KILL "$unit" 2>/dev/null || true\n'
+        "fi\n"
+        "read_loaded_key\n"
+        'if [ "$loaded" != "$used" ]; then\n'
+        '  : >"$work/pbm.out"\n'
+        '  : >"$work/pbm.err"\n'
+        "  rc=1\n"
+        "fi\n"
     )
 
 
@@ -3232,7 +3341,7 @@ def build_describe_backup_script(
     describe = _run_pbm('describe-backup "$1"', "name")
     if with_namespaces:
         describe = (
-            f"{_read_archive()}"
+            f"{_read_archive(nonce)}"
             f'if [ "$rc" -eq 0 ] && [ "$(stat -c %s "$work/pbm.out")" -lt {_OUTPUT_MAX} ]; '
             "then\n"
             'answer "$rc" name\n'
@@ -3285,7 +3394,7 @@ def build_manifest_script(
         f"{_backup_head(nonce)}"
         f"{_require_mongosh()}"
         f"{_name_backup(name)}"
-        f"{_read_archive()}"
+        f"{_read_archive(nonce)}"
         'answer "$rc" name\n'
         f"{query}"
         f'section "$work/manifest.json" {StepReport.MANIFEST_BEGIN} '

@@ -250,7 +250,7 @@ _FS_CHECK_COMMANDS = frozenset(
 )
 _FS_CHECK_STARTERS = ("bash", "setpriv", "timeout")
 #: The stubs that run another program, which they find where their caller would.
-_RUNNER_STUBS = frozenset(["find", "setpriv", "timeout", "xargs"])
+_RUNNER_STUBS = frozenset(["find", "setpriv", "systemd-run", "timeout", "xargs"])
 #: The account database the ``getent`` and ``id`` stubs answer from: pbm-agent's user
 #: is in its own group and, by the group file, in ``adm``.
 _PASSWD_DB = "root:x:0:0:root:/root:/bin/bash\npbm:x:998:997::/home/pbm:/sbin/nologin\n"
@@ -375,6 +375,16 @@ _STUBS = {
         'case "$1" in -gn) printf "%s\\n" "$own_name" ;; *) printf "%s\\n" "$listed" ;; esac\n'
     ),
     "systemd-run": (
+        'if [[ "$*" = *" --unit=pmm-pbm-read-"* ]]; then\n'
+        '  [ -z "${STUB_UNIT_HANGS:-}" ] || exec /usr/bin/sleep 30\n'
+        "  for word; do case $word in Load*=pbm_storage:*) key=${word#*:} ;; esac; done\n"
+        '  while [ "$1" != /bin/sh ]; do shift; done\n'
+        '  export CREDENTIALS_DIRECTORY="$STUB_CAPTURE/unit"\n'
+        '  mkdir -p -- "$CREDENTIALS_DIRECTORY"\n'
+        '  cp -- "$key" "$CREDENTIALS_DIRECTORY/pbm_storage"\n'
+        '  if [ -n "${STUB_KEY_CHANGES:-}" ]; then printf "#" >> "$key"; fi\n'
+        '  exec "$@"\n'
+        "fi\n"
         'tries=$(( $(cat "$STUB_CAPTURE/probes" 2>/dev/null || echo 0) + 1 ))\n'
         'printf "%s" "$tries" > "$STUB_CAPTURE/probes"\n'
         '[ "$tries" -gt "${STUB_PROBE_FAILS:-0}" ] || exit 1\n'
@@ -8246,6 +8256,221 @@ def proven(tmp_path: Path) -> dict[str, str]:
     run = run_storage_key(tmp_path, storage_key_body())
     assert key_result(run).result is StorageKeyOutcome.STORED
     return key_state(tmp_path)
+
+
+class TestArchiveReadWithStorageKey:
+    """Run the reads of a backup's files on a member where PMM keeps a storage key."""
+
+    _LISTED = json.dumps(
+        {
+            "name": BACKUP_NAME,
+            "status": "done",
+            "type": "logical",
+            "replsets": [
+                {
+                    "name": "rs0",
+                    "status": "done",
+                    "node": "node-1:27017",
+                    "collections": ["shop.orders"],
+                }
+            ],
+        }
+    )
+    _WITH = f"pbm describe-backup {BACKUP_NAME} --with-collections -o json"
+    _WITHOUT = f"pbm describe-backup {BACKUP_NAME} -o json"
+
+    @staticmethod
+    def _store_key(
+        tmp_path: Path,
+        form: ConnectionFileForm = ConnectionFileForm.ENCRYPTED,
+        key: tuple[str, str] = (KEY_ID, SECRET_KEY),
+    ) -> Path:
+        """Put the connection string, a key and the drop-in that loads it on the member.
+
+        :param tmp_path: The test's temporary directory.
+        :param form: The form of both.
+        :param key: The key's halves.
+        :return: The key's file.
+        """
+        store_connection(tmp_path, form)
+        root = tmp_path / "root"
+        setting = {
+            ConnectionFileForm.ENCRYPTED: "LoadCredentialEncrypted",
+            ConnectionFileForm.LOAD_CREDENTIAL: "LoadCredential",
+        }[form]
+        path = root / STORAGE_CREDENTIAL_PATHS[form].relative_to("/")
+        path.write_text(key_text(_REF, key), encoding="utf-8")
+        drop_in = root / STORAGE_DROP_IN_PATH.relative_to("/")
+        drop_in.parent.mkdir(parents=True)
+        drop_in.write_text(
+            f"[Service]\n{setting}=pbm_storage:{path}\n", encoding="utf-8"
+        )
+        return path
+
+    def _describe(
+        self, tmp_path: Path, *, tries: int = _ARCHIVE_READ_WAIT_S, **stub: str
+    ) -> StepRun:
+        """Run the describe step that reads the namespaces.
+
+        :param tmp_path: The test's temporary directory.
+        :param tries: How often to look whether the unit ended, as ``sleep`` is stubbed.
+        :param stub: ``STUB_*`` variables steering the stubs.
+        :return: What the run left behind.
+        """
+        body = build_describe_backup_script(
+            nonce=_NONCE, name=BACKUP_NAME, with_namespaces=True
+        )
+        return run_step(
+            tmp_path,
+            body.replace(f"seq 1 {_ARCHIVE_READ_WAIT_S}", f"seq 1 {tries}"),
+            **{"STUB_COLLECTIONS": self._LISTED, "STUB_ANSWER": "{}"} | stub,
+        )
+
+    @pytest.mark.parametrize(
+        ("form", "setting"),
+        [
+            (ConnectionFileForm.ENCRYPTED, "LoadCredentialEncrypted"),
+            (ConnectionFileForm.LOAD_CREDENTIAL, "LoadCredential"),
+        ],
+    )
+    def test_a_unit_of_the_agents_user_gets_the_key(
+        self, tmp_path: Path, form: ConnectionFileForm, setting: str
+    ) -> None:
+        """Hand ``pbm`` the key as a credential, and the string through a pipe alone."""
+        path = self._store_key(tmp_path, form)
+
+        run = self._describe(tmp_path, STUB_UNIT_GROUP="pbm")
+
+        summary = backup_outcome(run, BackupStepKind.PBM_DESCRIBE_BACKUP).summary
+        assert isinstance(summary, PbmDescribeBackupResult)
+        assert [entry.ns for entry in summary.namespaces or []] == ["shop.orders"]
+        assert _pbm_commands(run) == [self._WITH]
+        (started,) = (
+            line for line in run.argv.splitlines() if line.startswith("systemd-run ")
+        )
+        for part in (
+            f"--unit=pmm-pbm-read-{_NONCE} ",
+            "-p User=pbm ",
+            f"-p RuntimeMaxSec={_ARCHIVE_READ_WAIT_S} ",
+            f"-p {setting}=pbm_storage:{path} ",
+            "-p Environment=AWS_CONFIG_FILE=/dev/null ",
+        ):
+            assert part in started
+        environments = {
+            name.split(".")[1]: text for name, text in run.environments.items()
+        }
+        assert _URI not in environments["systemd-run"]
+        assert f"PBM_MONGODB_URI={_URI}\n" in environments["pbm"]
+        assert (
+            f"AWS_SHARED_CREDENTIALS_FILE={tmp_path}/cap/unit/pbm_storage\n"
+            in environments["pbm"]
+        )
+        seen = [run.argv, run.stdout, run.stderr, *run.environments.values()]
+        assert not any(half in text for text in seen for half in (KEY_ID, SECRET_KEY))
+        assert not any(form in run.argv for form in secret_forms())
+
+    @pytest.mark.parametrize(
+        ("shown", "secret"),
+        [
+            (KEY_ID, "a-secret&<>key"),
+            ("a-secret&<>key", "a-secret&<>key"),
+            (r"a-secret\u0026\u003c\u003ekey", "a-secret&<>key"),
+            ("#k9", "#k9"),
+        ],
+        ids=["id", "secret", "escaped", "short"],
+    )
+    def test_a_document_holding_half_the_key_is_withheld(
+        self, tmp_path: Path, shown: str, secret: str
+    ) -> None:
+        """Print nothing of it, however short it is and also escaped for JSON."""
+        self._store_key(tmp_path, key=(KEY_ID, secret))
+        document = f'{{"name":"{BACKUP_NAME}","other":"{shown}"}}'
+
+        run = self._describe(tmp_path, STUB_COLLECTIONS=document)
+
+        assert _pbm_commands(run) == [self._WITH]
+        assert "pbm_exit:0" in run.stdout
+        assert shown not in run.stdout + run.stderr
+        assert '"other"' not in run.stdout
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            None,
+            f"[default]\naws_access_key_id={KEY_ID}\n",
+            f"[default]\naws_access_key_id={KEY_ID}\naws_secret_access_key=\n",
+        ],
+        ids=["no-file", "one-half", "empty-half"],
+    )
+    def test_a_key_that_cannot_be_read_starts_no_unit(
+        self, tmp_path: Path, text: str | None
+    ) -> None:
+        """Describe the backup without its namespaces, as the output is not searchable."""
+        path = self._store_key(tmp_path)
+        path.unlink()
+        path.parent.joinpath(path.name if text else "other").write_text(
+            text or "", encoding="utf-8"
+        )
+
+        run = self._describe(tmp_path)
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == [self._WITHOUT]
+        assert "systemd-run" not in run.argv
+
+    def test_a_key_that_changed_meanwhile_shows_nothing(self, tmp_path: Path) -> None:
+        """Drop an answer that was not searched for the key ``pbm`` may have used."""
+        self._store_key(tmp_path)
+
+        run = self._describe(tmp_path, STUB_KEY_CHANGES="1")
+
+        assert _pbm_commands(run) == [self._WITH, self._WITHOUT]
+        assert "shop.orders" not in run.stdout
+
+    @pytest.mark.parametrize(
+        ("stub", "exit_code", "listings"),
+        [({}, 0, 1), ({"STUB_KEY_CHANGES": "1"}, 1, 0)],
+        ids=["same-key", "changed-key"],
+    )
+    def test_a_manifest_shows_only_what_was_searched(
+        self, tmp_path: Path, stub: dict[str, str], exit_code: int, listings: int
+    ) -> None:
+        """Print an empty answer when the key changed while ``pbm`` ran."""
+        self._store_key(tmp_path)
+
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.BACKUP_MANIFEST,
+            STUB_COLLECTIONS=self._LISTED,
+            **stub,
+        )
+
+        assert f"pbm_exit:{exit_code}" in run.stdout
+        assert run.stdout.count("shop.orders") == listings
+
+    def test_a_unit_that_hangs_is_killed(self, tmp_path: Path) -> None:
+        """Kill the unit as well as the command that waits for it."""
+        self._store_key(tmp_path)
+
+        run = self._describe(tmp_path, tries=2, STUB_UNIT_HANGS="1")
+
+        assert _pbm_commands(run) == [self._WITHOUT]
+        assert f"systemctl kill -s KILL pmm-pbm-read-{_NONCE}" in run.argv.splitlines()
+
+    def test_a_manifest_reads_the_files_in_the_unit_too(self, tmp_path: Path) -> None:
+        """Read them as the describe step does."""
+        self._store_key(tmp_path)
+
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.BACKUP_MANIFEST,
+            STUB_COLLECTIONS=self._LISTED,
+            STUB_MONGOSH_WRITES=_MANIFEST_LINE,
+        )
+
+        assert _pbm_commands(run) == [self._WITH]
+        assert "shop.orders" in run.stdout
+        assert f"--unit=pmm-pbm-read-{_NONCE} " in run.argv
 
 
 class TestStorageKeyRun:
