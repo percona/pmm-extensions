@@ -15,11 +15,16 @@
 
 """Define fixtures for the app.extensions.apps.backup_mongo tests."""
 
+import subprocess
+
 import pytest
 
 from app.extensions.apps.backup_mongo.forms import BackupCreate, BackupType
 from app.extensions.inventory import CreatedNode, CreatedService
 from app.inventory.models import ServiceTypeEnum
+from tests.app.extensions.apps.backup_mongo.pbm_payload_exec import (
+    fake_pbm_config_read,
+)
 from tests.app.extensions.conftest import (  # noqa: F401
     mock_inventory_api_dep,
     mock_task_api_dep,
@@ -44,3 +49,9 @@ def backup_create(mongo_service: CreatedService) -> BackupCreate:
         storage_type="filesystem",
         storage_filesystem_path="/var/backups/mongo",
     )
+
+
+@pytest.fixture
+def live_pbm_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the config-apply region's live ``pbm config`` read (no ``pitr``)."""
+    monkeypatch.setattr(subprocess, "run", fake_pbm_config_read())

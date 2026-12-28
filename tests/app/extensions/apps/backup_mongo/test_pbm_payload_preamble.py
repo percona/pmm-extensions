@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Define tests for the shared PBM creds preamble across the eleven backup_mongo payloads."""
+"""Define tests for the shared PBM creds preamble across the backup_mongo payloads."""
 
 import builtins
 from pathlib import Path
@@ -79,8 +79,8 @@ class TestInSyncGuard:
         """``gen_pbm_payloads.py --check`` exits 0 for the checked-in tree."""
         assert GEN.main(["--check"]) == 0
 
-    def test_discovers_exactly_the_eleven_payloads(self) -> None:
-        """Discover the eleven credential-bearing payloads and nothing else."""
+    def test_discovers_exactly_the_expected_payloads(self) -> None:
+        """Discover every payload in ``_EXPECTED_PAYLOADS`` and nothing else."""
         found = {path.name for path in _shipped_payloads()}
         assert found == _EXPECTED_PAYLOADS
         assert set(_EXPECTED_PBM_URI_CALLS) == _EXPECTED_PAYLOADS

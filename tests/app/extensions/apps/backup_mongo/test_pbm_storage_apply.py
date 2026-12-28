@@ -49,6 +49,8 @@ from tests.app.extensions.apps.backup_mongo.pbm_payload_exec import (
     run_payload,
 )
 
+pytestmark = pytest.mark.usefixtures("live_pbm_config")
+
 _PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[5]
 _GEN_SCRIPT = _PROJECT_ROOT / "scripts" / "gen_pbm_payloads.py"
 _gen_spec = importlib.util.spec_from_file_location("gen_pbm_payloads", _GEN_SCRIPT)
@@ -74,12 +76,6 @@ _APPLY_THEN_BACKUP = 2
 _PBM_REJECT_CODE = 3
 
 _LIVE_PITR = {"enabled": True, "oplogSpanMin": 10, "compression": "s2"}
-
-
-@pytest.fixture(autouse=True)
-def _live_pbm_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Answer the config-apply region's live ``pbm config`` read (no ``pitr``)."""
-    monkeypatch.setattr(subprocess, "run", fake_pbm_config_read())
 
 
 _S3_CONFIG = {

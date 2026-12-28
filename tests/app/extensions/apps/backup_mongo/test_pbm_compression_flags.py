@@ -37,10 +37,11 @@ from app.extensions.apps.backup_mongo.spec import (
     build_backup_mongo_spec,
 )
 from tests.app.extensions.apps.backup_mongo.pbm_payload_exec import (
-    fake_pbm_config_read,
     FakePopen,
     run_payload,
 )
+
+pytestmark = pytest.mark.usefixtures("live_pbm_config")
 
 _APP_DIR = pathlib.Path(__file__).parents[5] / "app/extensions/apps/backup_mongo"
 _PAYLOADS = {
@@ -254,12 +255,6 @@ class TestSelectiveFlags:
 
 
 _BACKUP_TYPE = {"logical": "logical", "physical": "physical"}
-
-
-@pytest.fixture(autouse=True)
-def _live_pbm_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Answer the config-apply region's live ``pbm config`` read (no ``pitr``)."""
-    monkeypatch.setattr(subprocess, "run", fake_pbm_config_read())
 
 
 def _exec_payload_capture_cmd(
