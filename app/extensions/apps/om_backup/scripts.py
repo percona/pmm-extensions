@@ -1187,13 +1187,14 @@ _ANSWER_TAIL = (
     "}\n"
 )
 #: The part of a query that opens the primary wherever the step runs, or ``null`` when the
-#: member answers and knows none.
+#: member answers and knows none. ``mongosh`` lets a returned ``connect`` fail outside ``try``.
 _PRIMARY_QUERY = (
     f"{_CONNECT_QUERY}"
     f"{_QUERY_TOOLS}"
     "const openPrimary = () => {\n"
     "  try {\n"
-    f'    return connect("{_PRIMARY_READ_OPTIONS}");\n'
+    f'    const conn = connect("{_PRIMARY_READ_OPTIONS}");\n'
+    "    return conn;\n"
     "  } catch (error) {\n"
     f"    if (error.code === {_AUTHENTICATION_FAILED}) throw error;\n"
     '    const hello = helloOf(connect("directConnection=true"));\n'

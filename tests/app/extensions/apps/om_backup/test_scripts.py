@@ -8313,6 +8313,12 @@ class TestRestoreQueries:
 
         assert run_query(tmp_path, query, world, **variables) == "no_primary\n"
 
+    @pytest.mark.parametrize("body", every_body())
+    def test_no_query_returns_a_call_from_a_try(self, body: str) -> None:
+        """Keep the server's errors inside, which only a real ``mongosh`` lets out."""
+        returned_call = r"\btry \{(?:(?!\bcatch\b).)*?\breturn \w[\w.]*\("
+        assert not re.search(returned_call, body, re.DOTALL)
+
     @pytest.mark.parametrize("name", ["start", "user"])
     def test_a_secondary_does_nothing(self, tmp_path: Path, name: str) -> None:
         """Refuse on a member that is not the primary."""
