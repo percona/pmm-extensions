@@ -212,7 +212,7 @@ An enumeration that overrides the input widget of a field, through `Ui(widget=..
 | `CHOICE` | A list with one selection |
 | `MULTI_CHOICE` | A list with several selections |
 
-<!-- src: app/extensions/apps/backup_mongo/models.py :: BackupForm -->
+<!-- src: app/extensions/apps/backup_mongo/forms.py :: BackupForm -->
 ```python
     backup_priority: Annotated[
         str | None,

@@ -16,7 +16,7 @@
 """Derive the AppSchema for the backup_mongo plugin model-first.
 
 The schema is derived from the model-first
-:class:`~app.extensions.apps.backup_mongo.models.BackupForm` plus the
+:class:`~app.extensions.apps.backup_mongo.forms.BackupForm` plus the
 :data:`~app.extensions.apps.backup_mongo.views.backup_mongo_views` presentation
 bundle. :data:`BACKUP_MONGO_DERIVED` carries the four ``DerivedTask`` specs (with
 their two-step ``payload_substitutions``) into the ``derived`` block of
@@ -28,7 +28,7 @@ is built from those specs so the user-facing copy cannot drift from
 
 from dataclasses import replace
 
-from app.extensions.apps.backup_mongo.models import BackupForm, BackupType
+from app.extensions.apps.backup_mongo.forms import BackupForm, BackupType
 from app.extensions.apps.backup_mongo.views import backup_mongo_views
 from app.extensions.apps.framework.form_dsl import (
     derive_app_schema,

@@ -24,7 +24,7 @@ from fastapi import HTTPException, status
 from app.core.auth.providers.casdoor.models import CasdoorUser
 from app.core.exceptions import HTTPNotFoundException
 from app.core.pagination import MAX_PAGINATION_LIMIT
-from app.extensions.apps.backup_mongo.models import BackupType, OWNER
+from app.extensions.apps.backup_mongo.forms import BackupType, OWNER
 from app.extensions.apps.framework.spec import RESERVED_FORM_KEY
 from app.extensions.inventory import CreatedService
 from app.tasks.models import TaskBackendEnum, TaskHistoryStatusEnum
@@ -93,7 +93,6 @@ def build_backup_write_body(
         "service_id": service_id,
         "storage_type": "filesystem",
         "storage_filesystem_path": "/var/backups/mongo",
-        "pitr_compression": "snappy",
         **kwargs,
     }
 

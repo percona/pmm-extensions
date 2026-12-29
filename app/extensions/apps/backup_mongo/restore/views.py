@@ -22,7 +22,7 @@ model cannot express: the section titles, the collapse metadata, the list column
 and the UI capability flags. These feed the derived ``GET /schema``.
 """
 
-from app.extensions.apps.backup_mongo.models import BackupType
+from app.extensions.apps.backup_mongo.forms import BackupType
 from app.extensions.apps.framework.apps import Views
 from app.extensions.apps.framework.form_dsl import (
     FormLayout,

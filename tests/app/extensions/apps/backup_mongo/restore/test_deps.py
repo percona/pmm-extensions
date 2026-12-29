@@ -22,7 +22,7 @@ import yaml
 from pydantic import ValidationError
 
 from app.core.exceptions import HTTPNotFoundException
-from app.extensions.apps.backup_mongo.models import BackupType
+from app.extensions.apps.backup_mongo.forms import BackupType
 from app.extensions.apps.backup_mongo.restore.deps import (
     _backup_type_from_parent,
     _resolve_service_name,

@@ -79,6 +79,7 @@ export type {
   SnippetSudoRequirement,
   StandaloneHostSelectorProps,
 } from './components/HostSelector';
+export { resolveExecutorHostForService } from './components/HostSelector/resolveExecutorHostForService';
 export {
   TaskLogViewer,
   LogStepTabs,

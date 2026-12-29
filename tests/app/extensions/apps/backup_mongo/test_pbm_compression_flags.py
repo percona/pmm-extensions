@@ -31,7 +31,7 @@ from collections.abc import Callable
 import pytest
 import yaml
 
-from app.extensions.apps.backup_mongo.models import BackupCreate, BackupType
+from app.extensions.apps.backup_mongo.forms import BackupCreate, BackupType
 from app.extensions.apps.backup_mongo.spec import (
     BackupMongoResolved,
     build_backup_mongo_spec,
@@ -40,6 +40,8 @@ from tests.app.extensions.apps.backup_mongo.pbm_payload_exec import (
     FakePopen,
     run_payload,
 )
+
+pytestmark = pytest.mark.usefixtures("live_pbm_config")
 
 _APP_DIR = pathlib.Path(__file__).parents[5] / "app/extensions/apps/backup_mongo"
 _PAYLOADS = {
@@ -475,7 +477,6 @@ def _spec_config_yaml(**overrides: object) -> str:
         hostname="mongo-host",
         service_id=1,
         backup_type=BackupType.PBM_CONFIG,
-        pitr_compression="gzip",
         storage_type="s3",
         storage_s3_region="eu-west-1",
         storage_s3_bucket="backups",

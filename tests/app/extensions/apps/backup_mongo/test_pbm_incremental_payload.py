@@ -23,6 +23,7 @@ import pytest
 import yaml
 
 from tests.app.extensions.apps.backup_mongo.pbm_payload_exec import (
+    fake_pbm_config_read,
     FakePopen,
     run_payload,
 )
@@ -86,7 +87,7 @@ def _run_incremental(
         )
 
     monkeypatch.setattr(subprocess, "Popen", _popen)
-    monkeypatch.setattr(subprocess, "run", _run)
+    monkeypatch.setattr(subprocess, "run", fake_pbm_config_read(fallback=_run))
     run_payload(_INCREMENTAL_PAYLOAD)
     return captured
 

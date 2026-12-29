@@ -18,7 +18,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.extensions.apps.backup_mongo.models import (
+from app.extensions.apps.backup_mongo.forms import (
     BackupCreate,
     BackupTaskDetailResponse,
     BackupTaskResponse,
@@ -45,7 +45,6 @@ def _backup_create(**overrides: object) -> BackupCreate:
         "backup_type": BackupType.PBM_CONFIG,
         "storage_type": "filesystem",
         "storage_filesystem_path": "/var/backups/mongo",
-        "pitr_compression": "snappy",
     }
     fields.update(overrides)
     return BackupCreate(**fields)
@@ -59,7 +58,6 @@ def _backup_write(**overrides: object) -> BackupTaskWrite:
         "service_id": 1,
         "storage_type": "filesystem",
         "storage_filesystem_path": "/var/backups/mongo",
-        "pitr_compression": "snappy",
     }
     fields.update(overrides)
     return BackupTaskWrite(**fields)

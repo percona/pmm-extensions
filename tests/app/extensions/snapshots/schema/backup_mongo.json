@@ -230,61 +230,6 @@
       "collapsible": true,
       "fields": [
         {
-          "default": false,
-          "label": "Enable PITR",
-          "name": "pitr_enabled",
-          "required": false,
-          "type": "bool"
-        },
-        {
-          "label": "Oplog Span (minutes)",
-          "name": "pitr_oplog_span_min",
-          "required": false,
-          "type": "integer"
-        },
-        {
-          "choices": [
-            {
-              "label": "gzip",
-              "value": "gzip"
-            },
-            {
-              "label": "snappy",
-              "value": "snappy"
-            },
-            {
-              "label": "lz4",
-              "value": "lz4"
-            },
-            {
-              "label": "s2",
-              "value": "s2"
-            },
-            {
-              "label": "pgzip",
-              "value": "pgzip"
-            },
-            {
-              "label": "zstd",
-              "value": "zstd"
-            }
-          ],
-          "default": "gzip",
-          "label": "PITR Compression",
-          "name": "pitr_compression",
-          "required": false,
-          "type": "choice"
-        }
-      ],
-      "render_after_submit": false,
-      "title": "Point-in-Time Recovery"
-    },
-    {
-      "advanced": false,
-      "collapsed_by_default": true,
-      "collapsible": true,
-      "fields": [
-        {
           "description": "YAML mapping of mongod addresses to backup priority (highest wins). One entry per line, e.g.:\n\"host1:27018\": 2\n\"host2:27018\": 1",
           "label": "Node Priority (YAML)",
           "name": "backup_priority",

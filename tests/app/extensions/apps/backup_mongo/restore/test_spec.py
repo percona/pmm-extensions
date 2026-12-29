@@ -17,7 +17,7 @@
 
 import yaml
 
-from app.extensions.apps.backup_mongo.models import BackupType
+from app.extensions.apps.backup_mongo.forms import BackupType
 from app.extensions.apps.backup_mongo.restore.models import RestoreCreate
 from app.extensions.apps.backup_mongo.restore.spec import (
     build_restore_payloads,

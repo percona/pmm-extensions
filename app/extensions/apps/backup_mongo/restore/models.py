@@ -29,7 +29,7 @@ from pydantic import (
 
 from app.core.models import BaseCaseInsensitiveModel
 from app.core.utils.fields import EmptyStrToNone, NonEmptyStr
-from app.extensions.apps.backup_mongo.models import BackupType
+from app.extensions.apps.backup_mongo.forms import BackupType
 from app.extensions.apps.framework import BaseTaskResponse
 from app.extensions.apps.framework.form_dsl import (
     Choices,

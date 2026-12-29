@@ -28,7 +28,7 @@ from fastapi import HTTPException, status
 from app.core.auth.providers.casdoor.models import CasdoorUser
 from app.core.exceptions import HTTPNotFoundException
 from app.core.pagination import MAX_PAGINATION_LIMIT
-from app.extensions.apps.backup_mongo.models import BackupType
+from app.extensions.apps.backup_mongo.forms import BackupType
 from app.extensions.apps.backup_mongo.restore.spec import RESTORE_CONFIG_PAYLOAD_MARKER
 from app.extensions.apps.framework.spec import RESERVED_FORM_KEY
 from app.extensions.inventory import CreatedService

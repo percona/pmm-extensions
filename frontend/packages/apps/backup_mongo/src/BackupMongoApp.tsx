@@ -34,6 +34,7 @@ import {
   restoreMongoCreateRenderField,
   restoreMongoEditForm,
 } from './restoreMongoCreateForm';
+import { MongoPitrPage } from './MongoPitrPage';
 import { BACKUP_APP_NAME, MONGODB_BASE_PATH, RESTORE_APP_NAME } from './routes';
 
 const BACKUP_DETAIL_SUPPRESS_KEYS = ['derived_tasks', 'latest_pbm_status'];
@@ -61,24 +62,31 @@ const tabLinkActiveStyle: CSSProperties = {
 
 function MongoBackupTabs() {
   const { pathname } = useLocation();
-  const isRestores = pathname.includes('/restores');
+  // Match the PITR tab on its own path segment, so a backup task whose name
+  // starts with "pitr" never highlights it.
+  const active = pathname.includes('/restores')
+    ? 'restores'
+    : /\/backups\/mongodb\/pitr(\/|$)/.test(pathname)
+      ? 'pitr'
+      : 'backups';
+  const tabs = [
+    { key: 'backups', label: 'Backups' },
+    { key: 'restores', label: 'Restores' },
+    { key: 'pitr', label: 'PITR' },
+  ] as const;
 
   return (
     <nav aria-label="MongoDB backup and restore" style={tabNavStyle}>
-      <Link
-        to={`${MONGODB_BASE_PATH}/backups`}
-        style={isRestores ? tabLinkStyle : tabLinkActiveStyle}
-        aria-current={isRestores ? undefined : 'page'}
-      >
-        Backups
-      </Link>
-      <Link
-        to={`${MONGODB_BASE_PATH}/restores`}
-        style={isRestores ? tabLinkActiveStyle : tabLinkStyle}
-        aria-current={isRestores ? 'page' : undefined}
-      >
-        Restores
-      </Link>
+      {tabs.map((tab) => (
+        <Link
+          key={tab.key}
+          to={`${MONGODB_BASE_PATH}/${tab.key}`}
+          style={active === tab.key ? tabLinkActiveStyle : tabLinkStyle}
+          aria-current={active === tab.key ? 'page' : undefined}
+        >
+          {tab.label}
+        </Link>
+      ))}
     </nav>
   );
 }
@@ -119,6 +127,7 @@ export function BackupMongoApp() {
             />
           }
         />
+        <Route path="pitr" element={<MongoPitrPage />} />
       </Routes>
     </div>
   );

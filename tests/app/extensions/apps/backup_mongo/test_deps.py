@@ -34,7 +34,7 @@ from app.extensions.apps.backup_mongo.deps import (
     ensure_backup_derived_siblings,
     ensure_backup_group_update_preserves_names,
 )
-from app.extensions.apps.backup_mongo.models import (
+from app.extensions.apps.backup_mongo.forms import (
     BackupCreate,
     BackupTaskWrite,
     BackupType,
