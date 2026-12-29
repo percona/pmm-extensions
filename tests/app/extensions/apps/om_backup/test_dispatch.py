@@ -36,7 +36,11 @@ from app.extensions.apps.om_backup.models import (
     HostStepWrite,
     PbmOperationKind,
 )
-from app.extensions.apps.om_backup.scripts import _ARCHIVE_READ_WAIT_S, connection_uri
+from app.extensions.apps.om_backup.scripts import (
+    _ARCHIVE_READ_WAIT_S,
+    connection_uri,
+    STORAGE_KEY_WAITS_S,
+)
 from app.extensions.apps.shared.om.dispatch import descriptor_fingerprint
 from app.extensions.apps.shared.om.step_contract import StepPrivilege, StepTargetKind
 from tests.app.extensions.apps.om_backup.conftest import (
@@ -45,6 +49,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     BACKUP_PARAMS,
     CHECK_ID,
     CHECK_TOKEN,
+    clean_records_body,
     CONFIG_DOCUMENT,
     CONFIG_VERSION,
     configure_body,
@@ -55,11 +60,14 @@ from tests.app.extensions.apps.om_backup.conftest import (
     LAST_WRITE_TS,
     PASSWORD,
     plain_body,
+    RECORDS_LOGIN,
     restore_body,
     RESTORE_NAME,
     RESTORE_PARAMS,
     SECRET_KEY,
     START_TS,
+    storage_key_body,
+    STORAGE_KEY_PARAMS,
     STORAGE_PATH,
     USER_PASSWORD,
     USER_STEPS,
@@ -78,7 +86,11 @@ _BODIES: Mapping[BackupStepKind, dict[str, Any]] = {
     **{step_kind: fs_check_body(step_kind) for step_kind in FS_CHECK_STEPS},
     **{step_kind: backup_body(step_kind) for step_kind in BACKUP_PARAMS},
     **{step_kind: restore_body(step_kind) for step_kind in RESTORE_PARAMS},
+    BackupStepKind.PBM_STORAGE_KEY: storage_key_body(),
+    BackupStepKind.CLEAN_PBM_RECORDS: clean_records_body(),
 }
+#: When a step was recorded, in Unix milliseconds.
+_RECORDED_AT = 1798000000000
 #: ``PBM_MONGODB_URI`` set as the prefix of a ``pbm`` command, negated or not, that
 #: starts a pipeline stage, a list item or a compound command's body.
 _URI_PREFIXED_PBM = re.compile(
@@ -100,7 +112,7 @@ def _apply_fingerprint(body: dict[str, Any]) -> str:
     :param body: The request body.
     :return: The fingerprint.
     """
-    request = plan_step(_ADAPTER.validate_python(body), "n0").request
+    request = plan_step(_ADAPTER.validate_python(body), "n0", _RECORDED_AT).request
     return descriptor_fingerprint(
         1, request.contract, request.params, request.secret_id
     )
@@ -163,7 +175,9 @@ class TestContracts:
 
         The test above pins the claiming steps, so this one runs on at least one.
         """
-        plan = plan_step(_ADAPTER.validate_python(_BODIES[step_kind]), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(_BODIES[step_kind]), "n0", _RECORDED_AT
+        )
         script = plan.request.argv[-1]
         assignments = script.count("PBM_MONGODB_URI=")
 
@@ -183,7 +197,9 @@ class TestContracts:
         self, step_kind: BackupStepKind
     ) -> None:
         """Hand the URI to no process but ``pbm`` and at most one ``mongosh``."""
-        plan = plan_step(_ADAPTER.validate_python(_BODIES[step_kind]), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(_BODIES[step_kind]), "n0", _RECORDED_AT
+        )
         handed = [
             line
             for line in plan.request.argv[-1].splitlines()
@@ -202,7 +218,7 @@ class TestPlanStep:
         """Hand the connection string over on its own, never in the request."""
         body = _ADAPTER.validate_python(install_body())
 
-        plan = plan_step(body, "n0")
+        plan = plan_step(body, "n0", _RECORDED_AT)
 
         expected = connection_uri(body.secret, body.params.mongod_port)
         assert plan.secret is not None
@@ -215,14 +231,16 @@ class TestPlanStep:
     )
     def test_a_plain_step_carries_no_secret(self, step_kind: BackupStepKind) -> None:
         """Plan an uninstall or agents step with no secret and only the OS."""
-        plan = plan_step(_ADAPTER.validate_python(plain_body(step_kind)), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(plain_body(step_kind)), "n0", _RECORDED_AT
+        )
 
         assert plan.secret is None
         assert plan.request.params == {"step_kind": step_kind.value, "os": "rocky"}
 
     def test_an_apply_carries_the_document_beside_the_request(self) -> None:
         """Hand the document over on its own; the request names only its version."""
-        plan = plan_step(_ADAPTER.validate_python(configure_body()), "n0")
+        plan = plan_step(_ADAPTER.validate_python(configure_body()), "n0", _RECORDED_AT)
 
         assert plan.secret is not None
         assert plan.secret.get_secret_value() == CONFIG_DOCUMENT
@@ -234,6 +252,25 @@ class TestPlanStep:
         assert plan.request.secret_id is None
         recorded = repr(plan.request.model_dump())
         assert not any(leak in recorded for leak in (KEY_ID, SECRET_KEY))
+
+    def test_an_apply_records_that_the_members_keep_the_keys_only_when_set(
+        self,
+    ) -> None:
+        """Leave an older caller's dispatch as it was recorded before the field."""
+        params = configure_body()["params"] | {"storage_keys_on_members": True}
+        document = '{"storage":{"type":"s3"}}'
+
+        without = plan_step(
+            _ADAPTER.validate_python(configure_body()), "n0", _RECORDED_AT
+        )
+        with_it = plan_step(
+            _ADAPTER.validate_python(configure_body(params=params, secret=document)),
+            "n0",
+            _RECORDED_AT,
+        )
+
+        assert "storage_keys_on_members" not in without.request.params
+        assert with_it.request.params["storage_keys_on_members"] is True
 
     @pytest.mark.parametrize(
         ("overrides", "matches"),
@@ -263,7 +300,9 @@ class TestPlanStep:
         self, step_kind: BackupStepKind
     ) -> None:
         """Plan a check step with its directory, id and token, and no secret."""
-        plan = plan_step(_ADAPTER.validate_python(fs_check_body(step_kind)), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(fs_check_body(step_kind)), "n0", _RECORDED_AT
+        )
 
         assert plan.secret is None
         assert plan.request.secret_id is None
@@ -283,7 +322,7 @@ class TestPlanStep:
         body = fs_check_body(BackupStepKind.PBM_FS_CHECK_CLEANUP)
         body["params"]["peers"] = [2, 1]
 
-        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+        plan = plan_step(_ADAPTER.validate_python(body), "n0", _RECORDED_AT)
 
         assert plan.request.params["peers"] == "2,1"
         assert plan.timeout_s == FS_CHECK_PROOF_TIMEOUT_S
@@ -302,7 +341,7 @@ class TestPlanStep:
         if step_kind is BackupStepKind.PBM_FS_CHECK_CLEANUP:
             body["params"]["peers"] = peers
 
-        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+        plan = plan_step(_ADAPTER.validate_python(body), "n0", _RECORDED_AT)
 
         limits = re.search(
             r" -- timeout --kill-after=(\d+) (\d+) bash ", plan.request.argv[-1]
@@ -317,7 +356,7 @@ class TestPlanStep:
     ) -> None:
         """Put the directory in the script only base64-encoded, never as shell text."""
         script = plan_step(
-            _ADAPTER.validate_python(fs_check_body(step_kind)), "n0"
+            _ADAPTER.validate_python(fs_check_body(step_kind)), "n0", _RECORDED_AT
         ).request.argv[-1]
         encoded = base64.b64encode(STORAGE_PATH.encode()).decode("ascii")
 
@@ -353,7 +392,9 @@ class TestPlanStep:
         self, step_kind: BackupStepKind
     ) -> None:
         """Plan a backup step with the backup it names, its times and no secret."""
-        plan = plan_step(_ADAPTER.validate_python(backup_body(step_kind)), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(backup_body(step_kind)), "n0", _RECORDED_AT
+        )
 
         assert plan.secret is None
         assert plan.request.secret_id is None
@@ -377,7 +418,9 @@ class TestPlanStep:
         self, step_kind: BackupStepKind, timeout_s: int
     ) -> None:
         """Pin the timeouts pmm-managed plans its own waits around."""
-        plan = plan_step(_ADAPTER.validate_python(backup_body(step_kind)), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(backup_body(step_kind)), "n0", _RECORDED_AT
+        )
 
         assert plan.timeout_s == timeout_s
 
@@ -386,7 +429,7 @@ class TestPlanStep:
         body = backup_body(BackupStepKind.PBM_DESCRIBE_BACKUP)
         body["params"] = body["params"] | {"with_namespaces": True}
 
-        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+        plan = plan_step(_ADAPTER.validate_python(body), "n0", _RECORDED_AT)
 
         assert plan.timeout_s == DESCRIBE_NAMESPACES_TIMEOUT_S
         assert (
@@ -400,7 +443,9 @@ class TestPlanStep:
     def test_an_inventory_carries_the_os_alone(self) -> None:
         """Plan the inventory with no secret and as long to run as a manifest."""
         plan = plan_step(
-            _ADAPTER.validate_python(plain_body(BackupStepKind.CLUSTER_INVENTORY)), "n0"
+            _ADAPTER.validate_python(plain_body(BackupStepKind.CLUSTER_INVENTORY)),
+            "n0",
+            _RECORDED_AT,
         )
 
         assert plan.secret is None
@@ -435,7 +480,9 @@ class TestPlanStep:
         self, step_kind: BackupStepKind
     ) -> None:
         """Write the name once, as the script's ``$1``, never into a command."""
-        plan = plan_step(_ADAPTER.validate_python(backup_body(step_kind)), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(backup_body(step_kind)), "n0", _RECORDED_AT
+        )
         lines = plan.request.argv[-1].splitlines()
 
         assert [line for line in lines if BACKUP_NAME in line] == [
@@ -448,7 +495,9 @@ class TestPlanStep:
         self, step_kind: BackupStepKind
     ) -> None:
         """Record every field as text, the lists and objects as JSON."""
-        plan = plan_step(_ADAPTER.validate_python(restore_body(step_kind)), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(restore_body(step_kind)), "n0", _RECORDED_AT
+        )
 
         assert plan.request.params == {
             "step_kind": step_kind.value,
@@ -468,7 +517,7 @@ class TestPlanStep:
         """Hand the runner the password as it is, however short."""
         body = restore_body(step_kind)
 
-        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+        plan = plan_step(_ADAPTER.validate_python(body), "n0", _RECORDED_AT)
 
         assert plan.secret is not None
         assert plan.secret.get_secret_value() == USER_PASSWORD
@@ -486,7 +535,7 @@ class TestPlanStep:
             secret=PASSWORD,
         )
 
-        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+        plan = plan_step(_ADAPTER.validate_python(body), "n0", _RECORDED_AT)
 
         assert plan.secret is not None
         assert plan.secret.get_secret_value() == (
@@ -513,7 +562,9 @@ class TestPlanStep:
             params={"os": "rocky", "action": "read"},
         )
 
-        script = plan_step(_ADAPTER.validate_python(body), "n0").request.argv[-1]
+        script = plan_step(
+            _ADAPTER.validate_python(body), "n0", _RECORDED_AT
+        ).request.argv[-1]
 
         assert ("OM_QUERY_READ_ONLY=1 " in script) is read_only
 
@@ -533,7 +584,9 @@ class TestPlanStep:
         self, step_kind: BackupStepKind, timeout_s: int
     ) -> None:
         """Pin the timeouts pmm-managed plans its own waits around."""
-        plan = plan_step(_ADAPTER.validate_python(restore_body(step_kind)), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(restore_body(step_kind)), "n0", _RECORDED_AT
+        )
 
         assert plan.timeout_s == timeout_s
 
@@ -571,15 +624,124 @@ class TestPlanStep:
         self, step_kind: BackupStepKind
     ) -> None:
         """Hand the name to ``mongosh`` as a variable, never as part of the query."""
-        plan = plan_step(_ADAPTER.validate_python(restore_body(step_kind)), "n0")
+        plan = plan_step(
+            _ADAPTER.validate_python(restore_body(step_kind)), "n0", _RECORDED_AT
+        )
         script = plan.request.argv[-1]
 
         assert script.count(RESTORE_NAME) == 1
         assert f"OM_QUERY_NAME={RESTORE_NAME} OM_QUERY_URI=$uri " in script
 
+    @pytest.mark.parametrize("action", ["read", "clean"])
+    def test_a_clean_up_of_the_records_logs_in_as_the_named_user(
+        self, action: str
+    ) -> None:
+        """Build that user's connection string, and record the rest without the password."""
+        body = _ADAPTER.validate_python(clean_records_body(action))
+        timeout_s = 300
+
+        plan = plan_step(body, "n0", _RECORDED_AT)
+
+        assert plan.secret is not None
+        assert plan.secret.get_secret_value() == (
+            f"mongodb://it%27s%20me:{USER_PASSWORD}@localhost:27018/?authSource=admin"
+        )
+        assert plan.request.params == {
+            "step_kind": "clean_pbm_records",
+            "os": "rocky",
+            "action": action,
+            "login": json.dumps(RECORDS_LOGIN),
+        }
+        assert USER_PASSWORD not in str(plan.request)
+        assert [word.get_secret_value() for word in plan.scrubbed] == [USER_PASSWORD]
+        assert f"OM_QUERY_ACTION={action} " in plan.request.argv[-1]
+        assert plan.timeout_s == timeout_s
+
+    def test_a_storage_key_step_records_its_id_and_never_the_key(self) -> None:
+        """Hand the two halves over on their own, and record every parameter as text."""
+        plan = plan_step(
+            _ADAPTER.validate_python(storage_key_body()), "n0", _RECORDED_AT
+        )
+
+        assert plan.secret is not None
+        assert plan.secret.get_secret_value() == f"{KEY_ID} {SECRET_KEY}"
+        assert [half.get_secret_value() for half in plan.scrubbed] == [
+            KEY_ID,
+            SECRET_KEY,
+        ]
+        assert plan.request.params == {
+            "step_kind": "pbm_storage_key",
+            "os": "rocky",
+            **{
+                name: value if isinstance(value, str) else json.dumps(value)
+                for name, value in STORAGE_KEY_PARAMS.items()
+            },
+        }
+        assert plan.request.secret_id is None
+        recorded = repr(plan.request.model_dump())
+        assert not any(leak in recorded for leak in (KEY_ID, SECRET_KEY))
+
+    @pytest.mark.parametrize("action", ["remove", "tidy"])
+    def test_a_storage_key_step_that_stores_none_has_no_secret(
+        self, action: str
+    ) -> None:
+        """Hand the runner nothing to assign, and the errors nothing to scrub."""
+        body = _ADAPTER.validate_python(storage_key_body(action=action))
+
+        plan = plan_step(body, "n0", _RECORDED_AT)
+
+        assert (plan.secret, plan.scrubbed) == (None, ())
+        assert "key_ref" not in plan.request.params
+
+    def test_a_storage_key_step_outlasts_its_waits(self) -> None:
+        """Leave the put-back time to end, and pin what pmm-managed waits for."""
+        expected_s = 600
+
+        assert STEP_TIMEOUTS_S[BackupStepKind.PBM_STORAGE_KEY] == expected_s
+        assert expected_s > STORAGE_KEY_WAITS_S
+
+    @pytest.mark.parametrize(
+        "write",
+        [storage_key_body(), plain_body(BackupStepKind.PBM_UNINSTALL_MEMBER)],
+        ids=["storage-key", "uninstall"],
+    )
+    def test_the_time_a_step_was_recorded_is_only_in_its_script(
+        self, write: dict[str, object]
+    ) -> None:
+        """Tell the member the order of two steps, without a change of the descriptor."""
+        body = _ADAPTER.validate_python(write)
+        first, second = (plan_step(body, "n0", at).request for at in (100, 200))
+
+        assert " recorded_at=100 " in first.argv[-1]
+        assert " recorded_at=200 " in second.argv[-1]
+        assert first.params == second.params
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("key_ref", "77777777-2222-4333-8444-555555555555"),
+            ("storage_id", "cd" * 32),
+            ("expected_ref", None),
+            ("operation_id", "77777777-2222-4333-8444-555555555555"),
+            ("check", False),
+            ("settled_commands", []),
+        ],
+    )
+    def test_a_storage_key_repeat_matches_on_every_field(
+        self, field: str, value: object
+    ) -> None:
+        """Drift the descriptor on another field, and not on the key itself."""
+        other_key = storage_key_body(
+            secret=json.dumps({"access_key_id": "x", "secret_access_key": "y"})
+        )
+
+        recorded = _apply_fingerprint(storage_key_body())
+        assert _apply_fingerprint(storage_key_body(**{field: value})) != recorded
+        assert _apply_fingerprint(other_key) == recorded
+
     @pytest.mark.parametrize("body", list(_BODIES.values()), ids=list(_BODIES))
     def test_the_script_is_a_bash_body(self, body: dict[str, object]) -> None:
         """Submit every step as one ``bash -c`` body the runner renders."""
-        plan = plan_step(_ADAPTER.validate_python(body), "n0")
+        plan = plan_step(_ADAPTER.validate_python(body), "n0", _RECORDED_AT)
 
         assert plan.request.argv == ["bash", "-c", plan.request.argv[-1]]

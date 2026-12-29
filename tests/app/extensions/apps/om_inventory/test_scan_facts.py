@@ -21,6 +21,7 @@ before ingestion.
 """
 
 import json
+from typing import Any
 
 import pytest
 
@@ -149,7 +150,7 @@ def test_collect_scan_facts_folds_probe_facts_and_classes() -> None:
 
 
 class TestPbmHostFacts:
-    """Map a member's PBM host record to facts, the connection path admin-only."""
+    """Map a member's PBM host record to facts, some of them admin-only."""
 
     def test_keys_the_facts_under_pbm_host(self) -> None:
         """Key every host field under ``pbm.host`` and carry its value."""
@@ -167,6 +168,23 @@ class TestPbmHostFacts:
 
         assert classes["pbm.host.uri_path"] is FactClass.SENSITIVE
         assert classes["pbm.host.uri_user"] is FactClass.PUBLIC
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("storage_key_items", ["credential"]),
+            ("storage_key_ref", "absent"),
+            ("storage_key_ref_running", "absent"),
+        ],
+    )
+    def test_which_storage_key_a_host_holds_is_sensitive(
+        self, field: str, value: Any
+    ) -> None:
+        """Classify the key's files and its ids admin-only."""
+        facts, classes = pbm_host_facts({field: value})
+
+        assert facts[f"pbm.host.{field}"] == value
+        assert classes[f"pbm.host.{field}"] is FactClass.SENSITIVE
 
 
 class TestClassifyClusterRead:

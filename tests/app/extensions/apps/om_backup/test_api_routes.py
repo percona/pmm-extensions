@@ -21,7 +21,9 @@ on the dispatch is asserted by inspection, as PMM Extensions' role gate resolves
 credential outside the dependency-override seam.
 """
 
+import json
 import os
+import re
 import time
 from functools import partial
 from pathlib import Path
@@ -93,10 +95,12 @@ from tests.app.extensions.apps.om_backup.conftest import (
     FS_CHECK_STEPS,
     install_body,
     KEY_ID,
+    KEY_REF,
     PASSWORD,
     plain_body,
     restore_body,
     SECRET_KEY,
+    storage_key_body,
     STORAGE_PATH,
     USER_STEPS,
 )
@@ -282,8 +286,22 @@ class TestDispatch:
             {"secret": CONFIG_DOCUMENT.replace('"pitr"', '"profiles"')},
             {"kind": "pbm.install"},
             {"params": {"os": "ubuntu", "config_version": "v1:unknown"}},
+            {
+                "params": {
+                    "os": "ubuntu",
+                    "config_version": CONFIG_VERSION,
+                    "storage_keys_on_members": True,
+                }
+            },
         ],
-        ids=["masked", "not-json", "unknown-section", "wrong-kind", "bad-version"],
+        ids=[
+            "masked",
+            "not-json",
+            "unknown-section",
+            "wrong-kind",
+            "bad-version",
+            "keys-on-members",
+        ],
     )
     def test_a_refused_apply_echoes_no_document(
         self, admin_user: CasdoorUser, session: AsyncSession, change: dict[str, Any]
@@ -445,6 +463,114 @@ class TestDispatch:
 
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert response.json()["detail"] == "bad meta"
+
+    @pytest.mark.parametrize(
+        ("error", "code"),
+        [
+            (
+                HTTPBadRequestException(f"bad meta {KEY_ID} {SECRET_KEY}"),
+                status.HTTP_400_BAD_REQUEST,
+            ),
+            (
+                HTTPBadRequestException([{"input": f"{KEY_ID} {SECRET_KEY}"}]),
+                status.HTTP_400_BAD_REQUEST,
+            ),
+            (
+                DBAPIError("INSERT", {"argv": SECRET_KEY}, Exception(KEY_ID)),
+                status.HTTP_409_CONFLICT,
+            ),
+        ],
+        ids=["text", "nested", "database"],
+    )
+    def test_no_error_of_a_dispatch_carries_a_storage_key(
+        self,
+        admin_user: CasdoorUser,
+        session: AsyncSession,
+        error: Exception,
+        code: int,
+    ) -> None:
+        """Take both halves out of whatever the dispatch raises."""
+        with patch(_DISPATCH, AsyncMock(side_effect=error)):
+            response = _client(admin_user, session, fake_tasks_api()).post(
+                f"{BASE}/host-steps", json=storage_key_body()
+            )
+
+        assert response.status_code == code
+        seen = response.text + repr(error) + repr(vars(error))
+        assert not any(half in seen for half in (KEY_ID, SECRET_KEY))
+
+    def test_a_storage_key_is_submitted_off_the_record(
+        self, admin_user: CasdoorUser, session: AsyncSession
+    ) -> None:
+        """Hand the key to the runner alone: never the argv, params or response."""
+        runner = MagicMock()
+        with patch(_DISPATCH, accepted()) as dispatched, patch(_RUNNER, runner):
+            response = _client(admin_user, session, fake_tasks_api()).post(
+                f"{BASE}/host-steps", json=storage_key_body()
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert dispatched.await_args is not None
+        recorded = repr(dispatched.await_args) + response.text
+        assert KEY_REF in recorded
+        assert not any(half in recorded for half in (KEY_ID, SECRET_KEY))
+        secret = runner.call_args.kwargs["secret"]
+        assert secret.get_secret_value() == f"{KEY_ID} {SECRET_KEY}"
+
+    @pytest.mark.parametrize(
+        "secret",
+        [
+            json.dumps({"access_key_id": KEY_ID, "secret_access_key": "canary\nx"}),
+            json.dumps({"access_key_id": KEY_ID}),
+            json.dumps([KEY_ID, SECRET_KEY]),
+            SECRET_KEY,
+        ],
+        ids=["another-line", "one-half", "list", "not-json"],
+    )
+    def test_a_refused_storage_key_is_not_echoed(
+        self, admin_user: CasdoorUser, session: AsyncSession, secret: str
+    ) -> None:
+        """Answer the same 422 for every key that is not one, with nothing of it."""
+        with patch(_DISPATCH, accepted()) as dispatched:
+            response = _client(admin_user, session, fake_tasks_api()).post(
+                f"{BASE}/host-steps", json=storage_key_body(secret=secret)
+            )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+        (error,) = response.json()["detail"]
+        assert error["loc"][-1] == "secret"
+        assert error["msg"] == (
+            "Value error, a credentials file would not take the storage key"
+        )
+        assert "canary" not in response.text.lower()
+        dispatched.assert_not_awaited()
+
+    def test_a_repeat_keeps_the_time_the_step_was_recorded(
+        self,
+        admin_user: CasdoorUser,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Tell the member the first dispatch's time in UTC, read back for a repeat."""
+        monkeypatch.setenv("TZ", "America/New_York")
+        time.tzset()
+        body = storage_key_body()
+        client = _client(admin_user, session, fake_tasks_api())
+        before = int(time.time() * 1000)
+        try:
+            with patch(_DISPATCH, accepted()) as dispatched:
+                client.post(f"{BASE}/host-steps", json=body)
+                session.expire_all()
+                client.post(f"{BASE}/host-steps", json=body)
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
+        first, second = (call.args[2].argv[2] for call in dispatched.await_args_list)
+        told = re.search(r" recorded_at=([0-9]+) ", first)
+        assert told is not None
+        assert before <= int(told[1]) <= time.time() * 1000
+        assert first == second
 
     def test_a_refused_record_conflicts(
         self, admin_user: CasdoorUser, session: AsyncSession

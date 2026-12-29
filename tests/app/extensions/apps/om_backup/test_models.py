@@ -24,6 +24,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from app.extensions.apps.om_backup.models import (
     BackupManifestStepWrite,
     BackupStepKind,
+    CleanPbmRecordsStepWrite,
     ClusterInventoryStepWrite,
     HostStepObservation,
     HostStepWrite,
@@ -36,13 +37,17 @@ from app.extensions.apps.om_backup.models import (
     PbmFsCheckStepWrite,
     PbmInstallStepWrite,
     PbmOperationKind,
+    PbmRecordsAction,
     PbmRestoreStartStepWrite,
     PbmRestoreWithdrawStepWrite,
     PbmStatusStepWrite,
+    PbmStorageKeyStepWrite,
     PbmUninstallStepWrite,
     RestoreStateStepWrite,
     RolesMode,
     STEPS_BY_KIND,
+    StorageKey,
+    StorageKeyAction,
     UserLoginStepWrite,
     UsersUpsertStepWrite,
     WriteBlockAction,
@@ -55,6 +60,7 @@ from tests.app.extensions.apps.om_backup.conftest import (
     BACKUP_PARAMS,
     CHECK_ID,
     CHECK_TOKEN,
+    clean_records_body,
     COMMAND_ID,
     CONFIG_DOCUMENT,
     CONFIG_VERSION,
@@ -63,13 +69,18 @@ from tests.app.extensions.apps.om_backup.conftest import (
     FS_CHECK_STEPS,
     install_body,
     KEY_ID,
+    KEY_REF,
     PASSWORD,
     plain_body,
+    RECORDS_LOGIN,
     restore_body,
     RESTORE_NAME,
     RESTORE_PARAMS,
     SECRET_KEY,
+    storage_key_body,
+    STORAGE_KEY_DOCUMENT,
     STORAGE_PATH,
+    USER_PASSWORD,
     USER_STEPS,
 )
 
@@ -200,6 +211,18 @@ def _with_storage(**s3: Any) -> str:
     :return: The document.
     """
     document = json.loads(CONFIG_DOCUMENT)
+    document["storage"]["s3"] |= s3
+    return json.dumps(document)
+
+
+def _without_keys(**s3: Any) -> str:
+    """Return the test configuration without its keys and with other S3 fields.
+
+    :param s3: The fields to add or replace.
+    :return: The document.
+    """
+    document = json.loads(CONFIG_DOCUMENT)
+    del document["storage"]["s3"]["credentials"]
     document["storage"]["s3"] |= s3
     return json.dumps(document)
 
@@ -343,6 +366,91 @@ class TestConfigApplyStepWrite:
         """
         with pytest.raises(ValidationError, match=message):
             _ADAPTER.validate_python(configure_body(secret=document))
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            CONFIG_DOCUMENT,
+            _with_storage(credentials=None),
+            _with_storage(credentials={}),
+            _without_keys(Credentials={"access-key-id": KEY_ID}),
+            _without_keys(serverSideEncryption={"sseCustomerKey": KEY_ID}),
+            _without_keys(region=[{"credentials": KEY_ID}]),
+            _without_keys(**{"region.x": KEY_ID}),
+            json.dumps(
+                {"storage": {"type": "azure", "azure": {"credentials": {"key": "k"}}}}
+            ),
+            json.dumps(
+                {
+                    "storage": {"type": "filesystem"},
+                    "backup": {"a": [{"CREDENTIALS": 1}]},
+                }
+            ),
+        ],
+        ids=[
+            "keys",
+            "null",
+            "empty",
+            "other-case",
+            "customer-key",
+            "in-a-list",
+            "dotted-key",
+            "azure",
+            "outside-the-storage",
+        ],
+    )
+    def test_what_may_be_a_secret_is_refused_only_when_the_members_keep_the_keys(
+        self, document: str
+    ) -> None:
+        """Refuse a key not known as harmless when asked to, not from an older caller."""
+        params = {"os": "ubuntu", "config_version": CONFIG_VERSION}
+        asked = configure_body(
+            secret=document, params=params | {"storage_keys_on_members": True}
+        )
+
+        accepted = _ADAPTER.validate_python(configure_body(secret=document))
+        with pytest.raises(ValidationError, match="may hold a secret") as no:
+            _ADAPTER.validate_python(asked)
+
+        assert accepted.params.storage_keys_on_members is False
+        assert KEY_ID not in " ".join(str(error["msg"]) for error in no.value.errors())
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            {
+                "storage": {
+                    "type": "s3",
+                    "s3": {
+                        "region": "us-east-1",
+                        "bucket": "b",
+                        "prefix": "credentials",
+                        "endpointUrl": "https://s3.example.com",
+                        "forcePathStyle": True,
+                    },
+                },
+                "pitr": {"enabled": False},
+                "backup": {"oplogSpanMin": 0},
+            },
+            {"storage": {"type": "filesystem", "filesystem": {"path": "/backups"}}},
+        ],
+        ids=["s3", "filesystem"],
+    )
+    def test_a_document_without_secrets_is_accepted_when_the_members_keep_the_keys(
+        self, document: dict[str, Any]
+    ) -> None:
+        """Take every key PMM renders, whatever word a value holds."""
+        params = {
+            "os": "ubuntu",
+            "config_version": CONFIG_VERSION,
+            "storage_keys_on_members": True,
+        }
+
+        body = _ADAPTER.validate_python(
+            configure_body(secret=json.dumps(document), params=params)
+        )
+
+        assert body.params.storage_keys_on_members is True
 
     def test_a_refusal_names_no_value(self) -> None:
         """Keep the document's values out of a refusal's messages."""
@@ -934,6 +1042,18 @@ class TestBackupStepResult:
         },
         "pbm_backup_start": {"name": BACKUP_NAME},
         "pbm_delete_backup": {"absent": True},
+        "pbm_storage_key": {
+            "result": None,
+            "key_ref": KEY_REF,
+            "previous": "restored",
+            "no_key_files": False,
+        },
+        "clean_pbm_records": {
+            "collections": [
+                {"name": name, "found": 2, "changed": 2, "left": 0}
+                for name in ("pbmConfig", "pbmBackups", "pbmCmd")
+            ]
+        },
     }
 
     @pytest.mark.parametrize("kind", list(RESULTS))
@@ -965,3 +1085,201 @@ class TestBackupStepResult:
             HostStepObservation.model_validate(
                 {"status": "ok", "detail": None, "task_history_id": 1, "result": result}
             )
+
+
+class TestStorageKeyStepWrite:
+    """Assert the storage key step's body admits exactly its own shape."""
+
+    @pytest.mark.parametrize(
+        ("kind", "action"),
+        [
+            *((PbmOperationKind.INSTALL, action) for action in StorageKeyAction),
+            *((PbmOperationKind.CONFIGURE, action) for action in StorageKeyAction),
+            (PbmOperationKind.RELEASE, StorageKeyAction.REMOVE),
+            (PbmOperationKind.RELEASE, StorageKeyAction.TIDY),
+        ],
+    )
+    def test_each_kind_takes_the_actions_it_may_run(
+        self, kind: PbmOperationKind, action: StorageKeyAction
+    ) -> None:
+        """Admit every action, and at a release every one that stores nothing."""
+        body = storage_key_body(action=action.value) | {"kind": kind.value}
+
+        step = _ADAPTER.validate_python(body)
+
+        assert isinstance(step, PbmStorageKeyStepWrite)
+        assert step.params.action is action
+        assert KEY_ID not in repr(step)
+
+    def test_a_release_stores_no_key(self) -> None:
+        """Refuse a new key for a cluster that PMM lets go."""
+        body = storage_key_body() | {"kind": PbmOperationKind.RELEASE.value}
+
+        with pytest.raises(ValidationError, match="stores no storage key"):
+            _ADAPTER.validate_python(body)
+
+    def test_the_kinds_that_run_the_step_are_pinned(self) -> None:
+        """Run it where a key is set, moved in or released, and nowhere else."""
+        kinds = {
+            kind
+            for kind, steps in STEPS_BY_KIND.items()
+            if BackupStepKind.PBM_STORAGE_KEY in steps
+        }
+
+        assert kinds == {
+            PbmOperationKind.INSTALL,
+            PbmOperationKind.CONFIGURE,
+            PbmOperationKind.RELEASE,
+        }
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"key_ref": None}, "key_ref comes with put"),
+            ({"action": "remove", "key_ref": KEY_REF}, "key_ref comes with put"),
+            ({"storage_id": None}, "needs no storage_id"),
+            ({"action": "remove", "storage_id": None}, "needs no storage_id"),
+            ({"action": "tidy", "storage_id": None}, "needs no storage_id"),
+            ({"storage_id": "AB" * 32}, "storage_id"),
+            ({"key_ref": "$(id)"}, "key_ref"),
+            ({"operation_id": None}, "operation_id"),
+            ({"action": "rotate"}, "action"),
+        ],
+    )
+    def test_parameters_that_do_not_fit_the_action_are_refused(
+        self, change: dict[str, Any], message: str
+    ) -> None:
+        """Refuse a field that is missing, not in its form or of another action."""
+        with pytest.raises(ValidationError, match=message):
+            _ADAPTER.validate_python(storage_key_body(**change))
+
+    def test_a_remove_without_a_check_needs_no_storage(self) -> None:
+        """Admit the removal of a key whose storage PMM no longer knows."""
+        body = storage_key_body(action="remove", storage_id=None, check=False)
+
+        assert _ADAPTER.validate_python(body).params.storage_id is None
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            storage_key_body() | {"secret": None},
+            storage_key_body(action="remove", secret=STORAGE_KEY_DOCUMENT),
+            storage_key_body(action="tidy", secret=STORAGE_KEY_DOCUMENT),
+        ],
+        ids=["put-without", "remove-with", "tidy-with"],
+    )
+    def test_the_key_comes_with_put_alone(self, body: dict[str, Any]) -> None:
+        """Refuse to store nothing, and a key no part of the step reads."""
+        with pytest.raises(ValidationError, match="the storage key comes with put"):
+            _ADAPTER.validate_python(body)
+
+
+class TestCleanPbmRecordsStepWrite:
+    """Assert the body of the step that cleans PBM's records admits its own shape."""
+
+    @pytest.mark.parametrize("action", list(PbmRecordsAction))
+    def test_a_body_reads_as_its_step(self, action: PbmRecordsAction) -> None:
+        """Take the login of any user, whose password shows nowhere."""
+        body = _ADAPTER.validate_python(clean_records_body(action.value))
+
+        assert isinstance(body, CleanPbmRecordsStepWrite)
+        assert body.params.action is action
+        assert body.secret.get_secret_value() == USER_PASSWORD
+        assert USER_PASSWORD not in repr(body)
+
+    def test_only_an_uninstall_runs_it(self) -> None:
+        """Take a cluster's keys from PBM's records only when PBM goes."""
+        kinds = {
+            kind
+            for kind, steps in STEPS_BY_KIND.items()
+            if BackupStepKind.CLEAN_PBM_RECORDS in steps
+        }
+
+        assert kinds == {PbmOperationKind.UNINSTALL}
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"secret": None}, "secret"),
+            ({"params": {"os": "rocky", "action": "clean"}}, "login"),
+            ({"params": {"os": "rocky", "login": RECORDS_LOGIN}}, "action"),
+            ({"action": "drop"}, "action"),
+        ],
+        ids=["no-password", "no-login", "no-action", "another-action"],
+    )
+    def test_an_incomplete_body_is_refused(
+        self, change: dict[str, Any], message: str
+    ) -> None:
+        """Refuse a body without its login, its password or one of the two actions."""
+        with pytest.raises(ValidationError, match=message):
+            _ADAPTER.validate_python(clean_records_body(**change))
+
+
+class TestStorageKey:
+    """Assert a storage key is one a credentials file gives back unchanged."""
+
+    @pytest.mark.parametrize(
+        "secret",
+        [SECRET_KEY, "#a;b=c%d$e[f]!g~", "k", "k" * 1024],
+        ids=["quote-inside", "awkward", "shortest", "longest"],
+    )
+    def test_a_printable_key_is_accepted(self, secret: str) -> None:
+        """Accept what providers hand out, masked wherever it is printed."""
+        key = StorageKey.model_validate(
+            {"access_key_id": KEY_ID, "secret_access_key": secret}
+        )
+
+        assert key.access_key_id.get_secret_value() == KEY_ID
+        assert key.secret_access_key.get_secret_value() == secret
+        assert KEY_ID not in repr(key)
+
+    @pytest.mark.parametrize("field", ["access_key_id", "secret_access_key"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "",
+            "canary\ncredential_process=/bin/sh",
+            "canary\n",
+            "canary\rx",
+            "canary\x00",
+            "canary x",
+            "canary\tx",
+            "canary\x7f",
+            "canary\u2028x",
+            "canary\u00e9",
+            'canary"',
+            "canary\\x",
+            "'canary'",
+            "canary" + "k" * 1024,
+        ],
+        ids=[
+            "empty",
+            "another-setting",
+            "final-newline",
+            "carriage-return",
+            "nul",
+            "space",
+            "tab",
+            "delete",
+            "line-separator",
+            "not-ascii",
+            "double-quote",
+            "backslash",
+            "quoted",
+            "too-long",
+        ],
+    )
+    def test_a_key_that_could_change_the_file_is_refused(
+        self, field: str, value: str
+    ) -> None:
+        """Refuse either half with a text that does not say what was in it."""
+        body = {"access_key_id": KEY_ID, "secret_access_key": SECRET_KEY}
+
+        with pytest.raises(ValidationError) as refused:
+            StorageKey.model_validate(body | {field: value})
+
+        (error,) = refused.value.errors()
+        assert error["loc"] == (field,)
+        assert error["msg"] == (
+            "Value error, a credentials file would not take the storage key"
+        )

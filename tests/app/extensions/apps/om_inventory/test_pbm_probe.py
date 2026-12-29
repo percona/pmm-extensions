@@ -35,7 +35,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.extensions.apps.om_backup.scripts import STORAGE_KEY_FILE
+from app.extensions.apps.om_backup.scripts import (
+    STORAGE_CREDENTIAL_PATHS,
+    STORAGE_DROP_IN_PATH,
+    STORAGE_KEY_FILE,
+    STORAGE_KEY_PREVIOUS_DIR,
+    STORAGE_VARIABLES_PATH,
+)
 from app.extensions.apps.om_inventory.payload import probe
 from app.extensions.apps.shared.om.pbm import (
     PBM_UNRECORDED_RESTORE,
@@ -1160,6 +1166,158 @@ class TestStorageKeyFile:
         assert probe._storage_key_file_state() is None
 
 
+class TestStoredStorageKey:
+    """Report the files and the id of a storage key PMM stored, and nothing of the key."""
+
+    REF = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+    @pytest.fixture
+    def items(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> dict[str, tuple[str, ...]]:
+        """Move the files the probe looks for under ``tmp_path``.
+
+        :param monkeypatch: The patcher.
+        :param tmp_path: The test's temporary directory.
+        :return: The moved paths by item; their directories exist.
+        """
+        moved = {
+            item: tuple(f"{tmp_path}{path}" for path in paths)
+            for item, paths in probe.PBM_STORAGE_KEY_ITEMS.items()
+        }
+        for paths in moved.values():
+            for path in paths:
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(probe, "PBM_STORAGE_KEY_ITEMS", moved)
+        return moved
+
+    def test_they_are_the_files_the_uninstall_removes(self) -> None:
+        """Look for the files the host steps name."""
+        assert {
+            "credential": tuple(map(str, STORAGE_CREDENTIAL_PATHS.values())),
+            "drop_in": (str(STORAGE_DROP_IN_PATH),),
+            "variables": (str(STORAGE_VARIABLES_PATH),),
+            "previous": (str(STORAGE_KEY_PREVIOUS_DIR),),
+        } == probe.PBM_STORAGE_KEY_ITEMS
+
+    def test_no_file_is_an_empty_list(self, items: dict[str, tuple[str, ...]]) -> None:
+        """Tell a member with none of the files from one that cannot be read."""
+        assert items
+        assert probe._storage_key_items() == []
+
+    @pytest.mark.parametrize("suffix", ["", ".new"], ids=["whole", "half-written"])
+    @pytest.mark.parametrize("item", ["credential", "drop_in", "variables", "previous"])
+    def test_each_file_reports_its_item(
+        self, items: dict[str, tuple[str, ...]], item: str, suffix: str
+    ) -> None:
+        """Report an item for its last form, and for one an interrupted step left."""
+        Path(items[item][-1] + suffix).write_text("a-secret", encoding="utf-8")
+
+        assert probe._storage_key_items() == [item]
+
+    @pytest.mark.parametrize("suffix", ["", ".new"], ids=["whole", "half-written"])
+    def test_a_second_form_of_the_key_is_a_former_one(
+        self, items: dict[str, tuple[str, ...]], suffix: str
+    ) -> None:
+        """Report ``previous`` for a key in another form, as after a systemd upgrade."""
+        current, older, _ = items["credential"]
+        Path(current).touch()
+        Path(older + suffix).touch()
+
+        assert probe._storage_key_items() == ["credential", "previous"]
+
+    def test_one_form_half_written_again_is_no_second_one(
+        self, items: dict[str, tuple[str, ...]]
+    ) -> None:
+        """Report one item while a step writes the same form anew."""
+        current = items["credential"][0]
+        Path(current).touch()
+        Path(f"{current}.new").touch()
+
+        assert probe._storage_key_items() == ["credential"]
+
+    def test_a_file_that_cannot_be_looked_for_leaves_the_list_unknown(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        items: dict[str, tuple[str, ...]],
+    ) -> None:
+        """Never report fewer files than there may be."""
+        Path(items["drop_in"][0]).touch()
+        real_lstat = os.lstat
+
+        def fake_lstat(path: str) -> os.stat_result:
+            if path == items["previous"][0]:
+                raise PermissionError(path)
+            return real_lstat(path)
+
+        monkeypatch.setattr(probe.os, "lstat", fake_lstat)
+
+        assert probe._storage_key_items() is None
+
+    @pytest.mark.parametrize(
+        ("lines", "reported"),
+        [
+            (["PMM_STORAGE_KEY_REF={ref}"], REF),
+            (["A=1", "PMM_STORAGE_KEY_REF={ref}", "B=2"], REF),
+            (["AWS_SECRET_ACCESS_KEY=canary"], "absent"),
+            (["XPMM_STORAGE_KEY_REF={ref}"], "absent"),
+            (["PMM_STORAGE_KEY_REF=canary"], "invalid"),
+            (["PMM_STORAGE_KEY_REF={ref}canary"], "invalid"),
+            (["PMM_STORAGE_KEY_REF="], "invalid"),
+            (["PMM_STORAGE_KEY_REF={ref}", "PMM_STORAGE_KEY_REF={ref}"], "invalid"),
+        ],
+        ids=[
+            "alone",
+            "among-others",
+            "a-key",
+            "another-name",
+            "not-an-id",
+            "longer",
+            "empty",
+            "twice",
+        ],
+    )
+    def test_only_the_id_is_taken(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        items: dict[str, tuple[str, ...]],
+        lines: list[str],
+        reported: str,
+    ) -> None:
+        """Report the one variable, only as a UUID, from the file and the process."""
+        entries = [line.format(ref=self.REF).encode() for line in lines]
+        Path(items["variables"][0]).write_bytes(b"\n".join(entries) + b"\n")
+        monkeypatch.setattr(
+            probe, "_read_proc_bytes", lambda _pid, _name: b"\0".join(entries) + b"\0"
+        )
+
+        refs = probe._storage_key_refs(_unit())
+
+        assert refs == (reported, reported)
+
+    def test_no_file_and_no_agent(self, items: dict[str, tuple[str, ...]]) -> None:
+        """Report no stored id, and nothing of an agent that does not run."""
+        assert items
+
+        assert probe._storage_key_refs(_unit(MainPID="0")) == ("absent", None)
+
+    def test_what_cannot_be_read_is_unknown(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        items: dict[str, tuple[str, ...]],
+    ) -> None:
+        """Report neither id as absent where reading it is refused."""
+
+        def refuse(*_args: Any, **_kwargs: Any) -> bytes:
+            raise PermissionError
+
+        assert items
+        monkeypatch.setattr(probe, "open", refuse, raising=False)
+        monkeypatch.setattr(probe, "_read_proc_bytes", refuse)
+
+        assert probe._storage_key_refs(_unit()) == (None, None)
+
+
 class TestPbmAgentUnit:
     """Read the pbm-agent unit, taking one systemd cannot find as absent."""
 
@@ -1240,6 +1398,8 @@ class TestPbmAgentUnit:
         assert facts["unit_dropins"] is None
         assert facts["env_file_sets_uri"] is False
         assert facts["storage_key_file"] == "absent"
+        assert facts["storage_key_ref"] == "absent"
+        assert facts["storage_key_ref_running"] is None
         assert facts["uri_path"] is None
         assert facts["read_reason"] == "agent_not_running"
 

@@ -119,6 +119,23 @@ RESTORE_PARAMS: Mapping[BackupStepKind, Mapping[str, Any]] = {
 }
 #: The steps whose secret is the password of a user in MongoDB.
 USER_STEPS = (BackupStepKind.USERS_UPSERT, BackupStepKind.USER_LOGIN)
+#: The user a clean-up of PBM's records logs in as.
+RECORDS_LOGIN: Mapping[str, Any] = {"username": "it's me", "mongod_port": 27018}
+#: The id of the key every body that stores one carries, and its other parameters.
+KEY_REF = "11111111-2222-4333-8444-555555555555"
+STORAGE_KEY_PARAMS: Mapping[str, Any] = {
+    "action": "put",
+    "key_ref": KEY_REF,
+    "storage_id": "ab" * 32,
+    "expected_ref": "66666666-2222-4333-8444-555555555555",
+    "operation_id": "99999999-2222-4333-8444-555555555555",
+    "check": True,
+    "settled_commands": [COMMAND_ID],
+}
+#: The key itself, as such a body carries it.
+STORAGE_KEY_DOCUMENT = json.dumps(
+    {"access_key_id": KEY_ID, "secret_access_key": SECRET_KEY}
+)
 #: The line the agents step's query wrote on a three-member replica set with no PBM
 #: storage configuration, read from a secondary; recorded with PBM 2.17.0.
 AGENTS_UNCONFIGURED = (
@@ -262,3 +279,32 @@ def restore_body(step_kind: BackupStepKind, **overrides: Any) -> dict[str, Any]:
     if step_kind in USER_STEPS:
         body["secret"] = USER_PASSWORD
     return body | {"kind": PbmOperationKind.RESTORE_RUN.value, **overrides}
+
+
+def clean_records_body(action: str = "clean", **overrides: Any) -> dict[str, Any]:
+    """Build a valid body of the step that cleans PBM's own records.
+
+    :param action: What the step does.
+    :param overrides: Fields to replace.
+    :return: The JSON-shaped body.
+    """
+    params = {"os": "rocky", "action": action, "login": RECORDS_LOGIN}
+    body = plain_body(BackupStepKind.CLEAN_PBM_RECORDS, params=params)
+    return body | {"secret": USER_PASSWORD, **overrides}
+
+
+def storage_key_body(*, secret: str | None = None, **params: Any) -> dict[str, Any]:
+    """Build a valid body of the step that works on a member's storage key.
+
+    :param secret: The key, by default the one ``put`` stores and none for another action.
+    :param params: Parameters to replace; without ``put`` there is no ``key_ref``.
+    :return: The JSON-shaped body.
+    """
+    fields = {"os": "rocky", **STORAGE_KEY_PARAMS} | params
+    if fields["action"] == "put":
+        secret = secret or STORAGE_KEY_DOCUMENT
+    elif "key_ref" not in params:
+        del fields["key_ref"]
+    return plain_body(BackupStepKind.PBM_STORAGE_KEY, params=fields, secret=secret) | {
+        "kind": PbmOperationKind.CONFIGURE.value
+    }

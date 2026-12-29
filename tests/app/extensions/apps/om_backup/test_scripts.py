@@ -31,6 +31,7 @@ read-only bind mount in a mount namespace of its own. A run that outlives the st
 timeout fails.
 """
 
+import fcntl
 import functools
 import json
 import os
@@ -42,10 +43,12 @@ import stat
 import subprocess
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote, urlsplit
+from uuid import UUID
 
 import pytest
 from pydantic import SecretStr
@@ -54,6 +57,7 @@ from app.extensions.apps.om_backup.dispatch import STEP_TIMEOUTS_S
 from app.extensions.apps.om_backup.models import (
     BackupManifestResult,
     BackupStepKind,
+    CleanPbmRecordsResult,
     ClusterInventoryResult,
     CONNECTION_FILE_PATHS,
     ConnectionFileForm,
@@ -68,12 +72,18 @@ from app.extensions.apps.om_backup.models import (
     PbmDescribeBackupResult,
     PbmFsCheckResult,
     PbmInstallResult,
+    PbmRecordsAction,
     PbmRestoreStartResult,
     PbmRunningOperation,
     PbmStatusResult,
+    PbmStorageKeyParams,
+    PbmStorageKeyResult,
+    PreviousStorageKey,
     RestoreStateResult,
     RoleGrant,
     RolesMode,
+    StorageKeyAction,
+    StorageKeyOutcome,
     WriteBlockAction,
 )
 from app.extensions.apps.om_backup.outcome import (
@@ -85,6 +95,8 @@ from app.extensions.apps.om_backup.scripts import (
     _AGENT_BINARY,
     _AGENT_ENVIRONMENT_FILES,
     _ARCHIVE_READ_WAIT_S,
+    _CLEAN_RECORDS_QUERY,
+    _CLOCK_SKEW_MAX_S,
     _FS_CHECK_HEAD,
     _FS_CHECK_PATH,
     _FS_CHECK_PREFIX,
@@ -107,23 +119,32 @@ from app.extensions.apps.om_backup.scripts import (
     _INVENTORY_QUERY,
     _INVENTORY_READ_MAX_MS,
     _LAG_WAIT_S,
+    _LOCK_WAIT_S,
     _LOCKS_QUERY,
     _LOCKS_READ_MAX_S,
     _LOGIN_PAUSE_MS,
     _LOGIN_QUERY,
+    _MAJORITY_WAIT_MS,
     _MANIFEST_QUERY,
     _NAMES_MAX,
     _OUTPUT_MAX,
-    _RESTART_READY_QUERY,
+    _restart_ready_query,
     _RESTORE_READY_QUERY,
     _RESTORE_STATE_QUERY,
     _RESYNC_QUERY,
+    _STORAGE_KEY_LOCK,
+    _STORAGE_KEY_ORDER,
+    _STORAGE_QUERY,
+    _STORAGE_WAIT_S,
+    _UNSET_KEY_VARIABLES,
+    _UNSET_ROLE_VARIABLES,
     _USER_QUERY,
     _WITHDRAW_QUERY,
     _WRITE_BLOCK_QUERY,
     build_agent_restart_script,
     build_agents_script,
     build_backup_start_script,
+    build_clean_records_script,
     build_cluster_inventory_script,
     build_config_apply_script,
     build_delete_backup_script,
@@ -134,6 +155,7 @@ from app.extensions.apps.om_backup.scripts import (
     build_restore_start_script,
     build_restore_state_script,
     build_status_script,
+    build_storage_key_script,
     build_uninstall_script,
     build_user_login_script,
     build_users_upsert_script,
@@ -146,6 +168,10 @@ from app.extensions.apps.om_backup.scripts import (
     REPORT_PREFIX,
     STARTS_DIR,
     StepReport,
+    STORAGE_CREDENTIAL_PATHS,
+    STORAGE_DROP_IN_PATH,
+    STORAGE_KEY_PREVIOUS_DIR,
+    STORAGE_VARIABLES_PATH,
 )
 from app.extensions.apps.om_inventory.payload import probe
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR, render_script
@@ -224,7 +250,7 @@ _FS_CHECK_COMMANDS = frozenset(
 )
 _FS_CHECK_STARTERS = ("bash", "setpriv", "timeout")
 #: The stubs that run another program, which they find where their caller would.
-_RUNNER_STUBS = frozenset(["find", "setpriv", "timeout", "xargs"])
+_RUNNER_STUBS = frozenset(["find", "setpriv", "systemd-run", "timeout", "xargs"])
 #: The account database the ``getent`` and ``id`` stubs answer from: pbm-agent's user
 #: is in its own group and, by the group file, in ``adm``.
 _PASSWD_DB = "root:x:0:0:root:/root:/bin/bash\npbm:x:998:997::/home/pbm:/sbin/nologin\n"
@@ -260,23 +286,40 @@ _STUBS = {
         'case "$1" in\n'
         '  --version) printf "systemd %s (%s.1)\\n+PAM\\n" "$STUB_SYSTEMD" '
         '"$STUB_SYSTEMD" ;;\n'
+        '  daemon-reload) [ -z "${STUB_RELOAD_FAILS:-}" ] || exit 1 ;;\n'
         "  kill)\n"
         '    [ -z "${STUB_KILL_FAILS:-}" ] || exit 1\n'
-        '    rm -rf -- "$STUB_PROC/4242"\n'
+        '    rm -rf -- "$STUB_PROC/$(cat "$STUB_CAPTURE/agent-pid" 2>/dev/null || echo 4242)"\n'
         '    printf 0 > "$STUB_CAPTURE/agent-pid" ;;\n'
         "  start)\n"
         '    [ -z "${STUB_START_FAILS:-}" ] || exit 1\n'
-        '    mkdir -p -- "$STUB_PROC/5151"\n'
-        '    printf "5151 (pbm-agent) S %s 900\\n" "$(printf "%018d" 0 | sed "s/./0 /g")" '
-        '> "$STUB_PROC/5151/stat"\n'
-        '    printf 5151 > "$STUB_CAPTURE/agent-pid" ;;\n'
+        '    new=$(( $(cat "$STUB_CAPTURE/last-pid" 2>/dev/null || echo 5150) + 1 ))\n'
+        '    mkdir -p -- "$STUB_PROC/$new/root/run"\n'
+        '    printf "%s (pbm-agent) S %s 900\\n" "$new" '
+        '"$(printf "%018d" 0 | sed "s/./0 /g")" > "$STUB_PROC/$new/stat"\n'
+        "    units=${STUB_PROC%/proc}/etc/systemd/system/pbm-agent.service.d\n"
+        '    { printf "HOME=/\\n"; cat -- "$units/60-pmm-storage.env" 2>/dev/null\n'
+        '      printf "%s" "${STUB_AGENT_VARIABLES-}"; } | tr "\\n" "\\0" '
+        '> "$STUB_PROC/$new/environ"\n'
+        '    key=$(sed -n "s/^LoadCredential.*=pbm_storage://p" "$units/60-pmm-storage.conf" '
+        "2>/dev/null)\n"
+        '    if [ -n "${STUB_LOADS_INSTEAD+x}" ]; then\n'
+        '      printf "%s" "$STUB_LOADS_INSTEAD" > "$STUB_CAPTURE/loads"\n'
+        "      key=$STUB_CAPTURE/loads\n"
+        "    fi\n"
+        '    if [ -n "$key" ] && [ -z "${STUB_LOADS_NOTHING:-}" ]; then\n'
+        '      mkdir -p -- "$STUB_PROC/$new/root/run/credentials/pbm-agent.service"\n'
+        '      cp -- "$key" "$STUB_PROC/$new/root/run/credentials/pbm-agent.service/pbm_storage"\n'
+        "    fi\n"
+        '    printf "%s" "$new" > "$STUB_CAPTURE/last-pid"\n'
+        '    printf "%s" "$new" > "$STUB_CAPTURE/agent-pid" ;;\n'
         '  show) case "$*" in\n'
         "    *ExecMainStart*)\n"
         '      now=$(cat "$STUB_CAPTURE/agent-pid" 2>/dev/null || echo "${STUB_MAIN_PID-4242}")\n'
         "      state=active sub=running stamp='Sat 2026-12-26 09:41:11 UTC' order=1000\n"
         '      if [ "$now" = 0 ]; then state=failed sub=failed; fi\n'
-        '      if [ "$now" = 5151 ]; then\n'
-        "        stamp='Sat 2026-12-26 10:04:32 UTC' order=${STUB_NEW_ORDER:-2000}\n"
+        '      if [ "$now" -ge 5151 ]; then\n'
+        "        stamp='Sat 2026-12-26 10:04:32 UTC' order=${STUB_NEW_ORDER:-$((now - 3151))}\n"
         "      fi\n"
         '      printf "MainPID=%s\\nActiveState=%s\\nSubState=%s\\n" "$now" "$state" "$sub"\n'
         '      printf "User=%s\\n" "${STUB_USER-pbm}"\n'
@@ -332,6 +375,16 @@ _STUBS = {
         'case "$1" in -gn) printf "%s\\n" "$own_name" ;; *) printf "%s\\n" "$listed" ;; esac\n'
     ),
     "systemd-run": (
+        'if [[ "$*" = *" --unit=pmm-pbm-read-"* ]]; then\n'
+        '  [ -z "${STUB_UNIT_HANGS:-}" ] || exec /usr/bin/sleep 30\n'
+        "  for word; do case $word in Load*=pbm_storage:*) key=${word#*:} ;; esac; done\n"
+        '  while [ "$1" != /bin/sh ]; do shift; done\n'
+        '  export CREDENTIALS_DIRECTORY="$STUB_CAPTURE/unit"\n'
+        '  mkdir -p -- "$CREDENTIALS_DIRECTORY"\n'
+        '  cp -- "$key" "$CREDENTIALS_DIRECTORY/pbm_storage"\n'
+        '  if [ -n "${STUB_KEY_CHANGES:-}" ]; then printf "#" >> "$key"; fi\n'
+        '  exec "$@"\n'
+        "fi\n"
         'tries=$(( $(cat "$STUB_CAPTURE/probes" 2>/dev/null || echo 0) + 1 ))\n'
         'printf "%s" "$tries" > "$STUB_CAPTURE/probes"\n'
         '[ "$tries" -gt "${STUB_PROBE_FAILS:-0}" ] || exit 1\n'
@@ -353,13 +406,31 @@ _STUBS = {
         'printf "%s\\n" "${clock[reading]:-${clock[-1]}}"\n'
     ),
     "sync": 'exit "${STUB_SYNC_RC:-0}"\n',
+    "mv": (
+        'n=$(( $(cat "$STUB_CAPTURE/renames" 2>/dev/null || echo 0) + 1 ))\n'
+        'printf "%s" "$n" > "$STUB_CAPTURE/renames"\n'
+        'case " ${STUB_RENAMES_FAIL:-} " in *" $n "*) exit 1 ;; esac\n'
+        'if [ "$n" = "${STUB_RENAME_HELD:-}" ]; then\n'
+        '  : > "$STUB_CAPTURE/held"\n'
+        '  while [ ! -e "$STUB_CAPTURE/let-go" ]; do /usr/bin/sleep 0.05; done\n'
+        "fi\n"
+        'if [ "$n" = "${STUB_RENAME_KILLS:-}" ]; then\n'
+        '  /usr/bin/pkill -KILL -f "bash $STUB_SCRIPT"\n'
+        "  exit 1\n"
+        "fi\n"
+        'exec /usr/bin/mv "$@"\n'
+    ),
     "install": (
         'if [ "$1" != "-d" ]; then\n'
         '  args=("$@")\n'
         '  cp -- "${args[-2]}" "$STUB_CAPTURE/$(basename -- "${args[-1]}")"\n'
         "  exit\n"
         "fi\n"
-        'for path; do case $path in */var/lib/*) mkdir -p -- "$path" || exit ;; esac; done\n'
+        "for path; do\n"
+        "  case $path in\n"
+        '    */var/lib/* | */etc/credstore* | */pbm-agent.service.d) mkdir -p -- "$path" || exit ;;\n'
+        "  esac\n"
+        "done\n"
     ),
     "dpkg-query": (
         '[ -n "${STUB_INSTALLED:-}" ] || exit 1\n'
@@ -387,6 +458,16 @@ _STUBS = {
         'printf "Connecting to: %s\\n" "$OM_QUERY_URI"\n'
         'printf "MongoServerError: bad auth %s\\n" "$OM_QUERY_URI" >&2\n'
         'if [ -n "${STUB_MONGOSH_HANGS:-}" ]; then exec /usr/bin/sleep 30; fi\n'
+        'if [ -n "${STUB_STORAGE:-}" ] && [ "${query##*/}" = storage.js ]; then\n'
+        '  read -r -a answers <<<"$STUB_STORAGE"\n'
+        '  asked=$(cat "$STUB_CAPTURE/storage-asked" 2>/dev/null || echo 0)\n'
+        '  printf "%s" "$((asked + 1))" > "$STUB_CAPTURE/storage-asked"\n'
+        "  STUB_MONGOSH_WRITES=${answers[asked]:-${answers[-1]}}\n"
+        '  if [ "$STUB_MONGOSH_WRITES" = killed ]; then\n'
+        '    /usr/bin/pkill -KILL -f "bash $STUB_SCRIPT"\n'
+        "    exit 1\n"
+        "  fi\n"
+        "fi\n"
         'if [ -n "${STUB_MONGOSH_WRITES:-}" ]; then\n'
         '  printf "%s\\n" "$STUB_MONGOSH_WRITES" > "$OM_QUERY_OUT"\n'
         "fi\n"
@@ -438,6 +519,8 @@ _STUBS = {
         '    cp -r -- "$STUB_MARKER_FROM" "$STUB_MARKER_TO"\n'
         "  fi\n"
         "fi\n"
+        # A wait that takes no time ends before a stub it waits for on a busy machine.
+        "exec /usr/bin/sleep 0.02\n"
     ),
     "stat": (
         'if [ "$1" = -f ]; then printf "%s\\n" "${STUB_FS_TYPE:-tmpfs}"; exit 0; fi\n'
@@ -586,9 +669,10 @@ def run_step(
 ) -> StepRun:
     """Run one step's rendered script against the stubs, with ``/etc`` moved.
 
-    ``/proc`` and ``/var/lib`` move too, the ``PATH`` in the check's clean environment holds only
-    :data:`_FS_CHECK_COMMANDS` and :data:`_FS_CHECK_STARTERS`, and the script reads its
-    standard input from an empty pipe. A check that calls any other program fails.
+    ``/proc``, ``/var/lib`` and the storage key's lock move too, the ``PATH`` in the check's
+    clean environment holds only :data:`_FS_CHECK_COMMANDS` and :data:`_FS_CHECK_STARTERS`,
+    and the script reads its standard input from an empty pipe. A check that calls any other
+    program fails. Another run in the same directory finds what the earlier one left.
 
     :param tmp_path: The test's temporary directory.
     :param body: The step body.
@@ -600,8 +684,9 @@ def run_step(
     :return: What the run left behind.
     """
     root, stubs, capture, logs = (tmp_path / n for n in ("root", "bin", "cap", "log"))
-    for directory in (root / "etc", stubs, capture, logs):
+    for directory in (root / "etc", root / "run", stubs, capture, logs):
         directory.mkdir(parents=True, exist_ok=True)
+    script = tmp_path / "step.sh"
     env = {
         "PATH": f"{stubs}:/usr/bin:/bin",
         "HOME": str(tmp_path),
@@ -614,6 +699,7 @@ def run_step(
         "STUB_GROUP_DB": _GROUP_DB,
         "STUB_ALL_CAPS": _ALL_CAPS,
         "STUB_PROC": str(root / "proc"),
+        "STUB_SCRIPT": str(script),
         **(env or {}),
         **stub_env,
     }
@@ -638,18 +724,18 @@ def run_step(
         )
         path.chmod(0o755)
     check_bin = tmp_path / "check-bin"
-    check_bin.mkdir()
+    check_bin.mkdir(exist_ok=True)
     for name in _FS_CHECK_COMMANDS.union(_FS_CHECK_STARTERS):
-        stub, real = stubs / name, shutil.which(name)
-        if stub.exists() or real:
-            (check_bin / name).symlink_to(stub if stub.exists() else str(real))
+        stub, real, link = stubs / name, shutil.which(name), check_bin / name
+        if (stub.exists() or real) and not link.is_symlink():
+            link.symlink_to(stub if stub.exists() else str(real))
     unlisted = logs / "unlisted"
-    script = tmp_path / "step.sh"
     rendered = render_script(["bash", "-c", body], timeout_s=_TIMEOUT_S, secret=secret)
     moved = (
         rendered.replace("/etc/", f"{root}/etc/")
         .replace("/proc/", f"{root}/proc/")
         .replace("/var/lib/", f"{root}/var/lib/")
+        .replace(str(_STORAGE_KEY_LOCK), f"{root}{_STORAGE_KEY_LOCK}")
         .replace(_FS_CHECK_PATH, str(check_bin))
         .replace(
             "<<'OM_FS_CHECK' || true\nset -euo pipefail\n",
@@ -704,7 +790,8 @@ def step_secret(body: str) -> SecretStr | None:
 
     :param body: The step body.
     :return: The configuration for the configure step, the user's password for a user
-        step, the connection string for another step that reads one, else ``None``.
+        step, the key for the step that stores one, the connection string for another step
+        that reads one, else ``None``.
     """
     if CREDENTIAL_VAR not in body:
         return None
@@ -712,6 +799,8 @@ def step_secret(body: str) -> SecretStr | None:
         return SecretStr(USER_PASSWORD)
     if body == apply_body():
         return SecretStr(CONFIG_DOCUMENT)
+    if body == STORAGE_KEY_BODIES[StorageKeyAction.PUT]:
+        return SecretStr(f"{KEY_ID} {SECRET_KEY}")
     return connection_uri(SecretStr(_PASSWORD), _PORT)
 
 
@@ -776,7 +865,7 @@ def store_connection(
     :param text: The file's text, when not the string as the install writes it.
     """
     path = tmp_path / "root" / CONNECTION_FILE_PATHS[form].lstrip("/")
-    path.parent.mkdir(parents=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text or f"mongodb-uri: '{_URI}'\n", encoding="utf-8")
 
 
@@ -860,6 +949,64 @@ _OWN_LOGIN_BODY = build_write_block_script(
 )
 
 
+#: The body of the step that cleans PBM's records, for each action.
+CLEAN_RECORDS_BODIES: Mapping[PbmRecordsAction, str] = {
+    action: build_clean_records_script(nonce=_NONCE, action=action)
+    for action in PbmRecordsAction
+}
+
+
+#: Two keys, the storage, and the time the first step of a test was recorded at.
+_REF = UUID("11111111-2222-4333-8444-555555555555")
+_OTHER_REF = UUID("66666666-2222-4333-8444-555555555555")
+_STORAGE_ID = "ab" * 32
+_RECORDED_AT = 1798000000000
+
+
+def storage_key_body(
+    action: StorageKeyAction = StorageKeyAction.PUT,
+    *,
+    at: int = _RECORDED_AT,
+    **params: Any,
+) -> str:
+    """Render the storage key step's body, by default a checked one after no proven key.
+
+    :param action: What it does.
+    :param at: When it was recorded; also what tells its operation from another's.
+    :param params: Parameters to replace.
+    :return: The body.
+    """
+    fields = {
+        "os": OperatingSystem.UBUNTU,
+        "action": action,
+        "key_ref": _REF if action is StorageKeyAction.PUT else None,
+        "storage_id": _STORAGE_ID,
+        "operation_id": UUID(int=at, version=4),
+        "check": True,
+    }
+    return build_storage_key_script(
+        nonce=_NONCE, recorded_at=at, params=PbmStorageKeyParams(**fields | params)
+    )
+
+
+def uninstall_body(
+    os_: OperatingSystem = OperatingSystem.UBUNTU, *, at: int = _RECORDED_AT
+) -> str:
+    """Render the uninstall step's body.
+
+    :param os_: The member's OS.
+    :param at: When the step was recorded, in Unix milliseconds.
+    :return: The body.
+    """
+    return build_uninstall_script(nonce=_NONCE, recorded_at=at, os_=os_)
+
+
+#: The storage key step's body for each action.
+STORAGE_KEY_BODIES: Mapping[StorageKeyAction, str] = {
+    action: storage_key_body(action) for action in StorageKeyAction
+}
+
+
 def every_body() -> list[str]:
     """Render every step's body, on every OS.
 
@@ -867,7 +1014,7 @@ def every_body() -> list[str]:
     """
     return [
         *(install_body(os_) for os_ in OperatingSystem),
-        *(build_uninstall_script(nonce=_NONCE, os_=os_) for os_ in OperatingSystem),
+        *(uninstall_body(os_) for os_ in OperatingSystem),
         build_agents_script(nonce=_NONCE),
         build_cluster_inventory_script(nonce=_NONCE),
         apply_body(),
@@ -876,6 +1023,8 @@ def every_body() -> list[str]:
         *RESTORE_BODIES.values(),
         _AGENT_READ_BODY,
         _OWN_LOGIN_BODY,
+        *STORAGE_KEY_BODIES.values(),
+        *CLEAN_RECORDS_BODIES.values(),
     ]
 
 
@@ -934,7 +1083,7 @@ class TestEveryStep:
             (BackupStepKind.PBM_INSTALL_MEMBER, install_body()),
             (
                 BackupStepKind.PBM_UNINSTALL_MEMBER,
-                build_uninstall_script(nonce=_NONCE, os_=OperatingSystem.UBUNTU),
+                uninstall_body(),
             ),
             (BackupStepKind.PBM_AGENTS, build_agents_script(nonce=_NONCE)),
             (
@@ -948,6 +1097,14 @@ class TestEveryStep:
             ),
             *BACKUP_BODIES.items(),
             *RESTORE_BODIES.items(),
+            *(
+                (BackupStepKind.PBM_STORAGE_KEY, body)
+                for body in STORAGE_KEY_BODIES.values()
+            ),
+            *(
+                (BackupStepKind.CLEAN_PBM_RECORDS, body)
+                for body in CLEAN_RECORDS_BODIES.values()
+            ),
         ],
         ids=[
             "install",
@@ -958,6 +1115,8 @@ class TestEveryStep:
             *FS_CHECK_STEPS,
             *BACKUP_BODIES,
             *RESTORE_BODIES,
+            *(f"storage-key-{action}" for action in STORAGE_KEY_BODIES),
+            *(f"records-{action}" for action in CLEAN_RECORDS_BODIES),
         ],
     )
     def test_temporary_files_live_on_the_run_tmpfs_and_go(
@@ -1361,6 +1520,14 @@ class TestAgentEnvironmentFiles:
         )
 
 
+#: Every file but the replaced key that a storage key PMM stored may be in.
+_STORAGE_KEY_PATHS = (
+    STORAGE_DROP_IN_PATH,
+    STORAGE_VARIABLES_PATH,
+    *STORAGE_CREDENTIAL_PATHS.values(),
+)
+
+
 class TestUninstallRun:
     """Run the uninstall step for real against stubbed system commands."""
 
@@ -1374,16 +1541,21 @@ class TestUninstallRun:
     def test_everything_the_install_wrote_is_removed(
         self, tmp_path: Path, os_: OperatingSystem, removal: str
     ) -> None:
-        """Stop the agent, remove the drop-in, every connection file and the package."""
-        written = [str(DROP_IN_PATH), *CONNECTION_FILE_PATHS.values()]
+        """Stop the agent and remove the package and every file PMM wrote for it."""
+        written = [
+            str(DROP_IN_PATH),
+            *CONNECTION_FILE_PATHS.values(),
+            *map(str, _STORAGE_KEY_PATHS),
+            *(f"{path}.new" for path in _STORAGE_KEY_PATHS),
+            f"{STORAGE_KEY_PREVIOUS_DIR}/credential",
+            f"{STORAGE_KEY_PREVIOUS_DIR}.new/credential",
+        ]
         for path in written:
             target = tmp_path / "root" / path.lstrip("/")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("x", encoding="utf-8")
 
-        run = run_step(
-            tmp_path, build_uninstall_script(nonce=_NONCE, os_=os_), STUB_INSTALLED="1"
-        )
+        run = run_step(tmp_path, uninstall_body(os_), STUB_INSTALLED="1")
 
         assert run.returncode == 0
         assert f"{REPORT_PREFIX}:{_NONCE}:uninstalled" in run.stdout.splitlines()
@@ -1391,6 +1563,18 @@ class TestUninstallRun:
         assert removal in run.argv
         assert not any((tmp_path / "root" / p.lstrip("/")).exists() for p in written)
         assert not (tmp_path / "root" / str(DROP_IN_PATH.parent).lstrip("/")).exists()
+        assert not list((tmp_path / "root").rglob("storage-key-previous*"))
+
+    def test_the_record_of_sent_restores_stays(self, tmp_path: Path) -> None:
+        """Leave the starts of restores, which share a parent with the replaced key."""
+        starts = tmp_path / "root" / str(STARTS_DIR).lstrip("/")
+        starts.mkdir(parents=True)
+        (starts / "a-start").write_text("x", encoding="utf-8")
+
+        run = run_step(tmp_path, uninstall_body())
+
+        assert run.returncode == 0
+        assert (starts / "a-start").exists()
 
     @pytest.mark.parametrize("os_", list(OperatingSystem))
     def test_an_admin_storage_key_file_stays(
@@ -1405,9 +1589,7 @@ class TestUninstallRun:
         keys.write_text("AWS_SECRET_ACCESS_KEY=k\n", encoding="utf-8")
         keys.chmod(_PRIVATE_FILE)
 
-        run = run_step(
-            tmp_path, build_uninstall_script(nonce=_NONCE, os_=os_), STUB_INSTALLED="1"
-        )
+        run = run_step(tmp_path, uninstall_body(os_), STUB_INSTALLED="1")
 
         assert run.returncode == 0
         assert not connection.exists()
@@ -1429,7 +1611,7 @@ class TestUninstallRun:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text('PBM_MONGODB_URI=""\n', encoding="utf-8")
 
-        run = run_step(tmp_path, build_uninstall_script(nonce=_NONCE, os_=os_))
+        run = run_step(tmp_path, uninstall_body(os_))
 
         assert run.returncode == 0
         assert not target.exists()
@@ -1440,7 +1622,7 @@ class TestUninstallRun:
         """Purge a package an earlier removal left in dpkg's configuration-files state."""
         run = run_step(
             tmp_path,
-            build_uninstall_script(nonce=_NONCE, os_=OperatingSystem.UBUNTU),
+            uninstall_body(),
             STUB_INSTALLED="1",
             STUB_DPKG_STATUS="rc ",
         )
@@ -1450,10 +1632,7 @@ class TestUninstallRun:
 
     def test_an_absent_install_is_success(self, tmp_path: Path) -> None:
         """Converge on a member with nothing to remove."""
-        run = run_step(
-            tmp_path,
-            build_uninstall_script(nonce=_NONCE, os_=OperatingSystem.UBUNTU),
-        )
+        run = run_step(tmp_path, uninstall_body())
 
         assert run.returncode == 0
         outcome = read_outcome(BackupStepKind.PBM_UNINSTALL_MEMBER, _NONCE, run.stdout)
@@ -1870,8 +2049,8 @@ class TestConfigApplyRun:
                 "pbm_busy",
                 HostStepReason.PBM_BUSY,
                 (
-                    "PBM was running another operation and refused the configuration "
-                    "or the storage resync after it"
+                    "PBM was running another operation, which the step's change has to "
+                    "wait for"
                 ),
             ),
             (
@@ -5243,6 +5422,7 @@ const fs = require("fs");
 const world = JSON.parse(fs.readFileSync(process.env.FAKE_WORLD, "utf8"),
   (_, value) => (value?.$t === undefined ? value
     : {t: value.$t, getHighBitsUnsigned: () => value.$t}));
+const committed = JSON.parse(fs.readFileSync(process.env.FAKE_WORLD, "utf8")).pbm;
 const done = (what) => fs.appendFileSync(process.env.FAKE_WORLD + ".done",
   JSON.stringify(what) + "\\n");
 const failed = (code) => Object.assign(new Error("a-literal"), {code: code});
@@ -5323,7 +5503,29 @@ const stored = (name) => {
       .map((entry) => (fields ? project(entry, kept) : entry));
   };
   return {
-    find: (query, fields) => cursor(find(query, fields)),
+    find: (query, fields) => ({...cursor(find(query, fields)),
+      readConcern: (level) => {
+        if (!["local", "majority"].includes(level)) process.exit(9);
+        const late = level === "majority" && world.late_reads-- > 0;
+        return cursor((late ? committed : world.pbm)?.[name] ?? []);
+      }}),
+    updateOne: ({_id}, change, {writeConcern}) => {
+      if (writeConcern.w !== 1) process.exit(9);
+      if (world.update_error) throw failed(world.update_error);
+      if (world.size_fixed === name && change.$unset) throw failed(10003);
+      const entry = world.pbm[name].find((one) => one._id === _id);
+      for (const [operator, fields] of Object.entries(change)) {
+        for (const [path, value] of Object.entries(fields)) {
+          const keys = path.split(".");
+          const last = keys.pop();
+          const parent = keys.reduce((part, key) => part[key], entry);
+          if (operator === "$unset") delete parent[last];
+          else parent[last] = operator === "$mul" ? parent[last] * value : value;
+        }
+      }
+      done(entry);
+      return {modifiedCount: 1};
+    },
     findOne: (query, fields) => find(query, fields)[0] ?? null,
     countDocuments: (query) => find(query).length,
     deleteMany: (query, {writeConcern}) => {
@@ -7936,6 +8138,1164 @@ def _pbm_world(**collections: list[dict[str, Any]]) -> dict[str, Any]:
     return cluster(pbm={"pbmCmd": [], "pbmRestores": [], **collections}, mode=1)
 
 
+#: A second key, which the tests put in place of the first one.
+_OTHER_KEY = ("AKIACANARY0000000002", "canary/other+key0002")
+#: The renames of a checked ``put`` that replaces a proven key: the order file, the kept
+#: key, the credential, the variables and the drop-in; a put-back goes on with three more.
+_KEEPING, _CREDENTIAL, _VARIABLES, _DROP_IN = 2, 3, 4, 5
+#: The files that a storage key consists of, in the form of systemd 250 and later.
+_KEY_FILES = (
+    STORAGE_CREDENTIAL_PATHS[ConnectionFileForm.ENCRYPTED],
+    STORAGE_VARIABLES_PATH,
+    STORAGE_DROP_IN_PATH,
+)
+
+
+def key_text(ref: UUID, key: tuple[str, str]) -> str:
+    """Return a storage key as the member stores it.
+
+    :param ref: Its id.
+    :param key: Its two halves.
+    :return: The credentials file.
+    """
+    return (
+        f"# pmm-key-ref {ref}\n[default]\naws_access_key_id={key[0]}\n"
+        f"aws_secret_access_key={key[1]}\n"
+    )
+
+
+def run_storage_key(
+    tmp_path: Path,
+    body: str,
+    key: tuple[str, str] = (KEY_ID, SECRET_KEY),
+    *,
+    storage: str = "ok",
+    **stub: str,
+) -> StepRun:
+    """Run one storage key step on a member whose agent runs.
+
+    Another run in the same directory finds the key and the agent the earlier one left.
+
+    :param tmp_path: The test's temporary directory.
+    :param body: The step's body.
+    :param key: The two halves of the key that ``put`` stores.
+    :param storage: What the agent reports of its storage, one word for each question.
+    :param stub: More ``STUB_*`` variables steering the stubs.
+    :return: What the run left behind.
+    """
+    for counter in ("cap/renames", "cap/storage-asked", "log/argv"):
+        (tmp_path / counter).unlink(missing_ok=True)
+    if (tmp_path / "work").exists():
+        shutil.rmtree(tmp_path / "work")
+    store_connection(tmp_path, ConnectionFileForm.ENCRYPTED)
+    agent = tmp_path / "root/proc/4242"
+    if not (tmp_path / "cap/agent-pid").exists() and not agent.exists():
+        (agent / "root/run").mkdir(parents=True)
+        (agent / "comm").write_text("pbm-agent\n", encoding="utf-8")
+        (agent / "environ").write_text("HOME=/\0", encoding="utf-8")
+        (agent / "stat").write_text(
+            f"4242 (pbm-agent) S {'0 ' * 18}500\n", encoding="utf-8"
+        )
+    return run_step(
+        tmp_path,
+        body.replace(f"flock -w {_LOCK_WAIT_S}", "flock -w 1"),
+        secret=SecretStr(" ".join(key)) if CREDENTIAL_VAR in body else None,
+        **{"STUB_MONGOSH_WRITES": "ready", "STUB_STORAGE": storage} | stub,
+    )
+
+
+def key_state(tmp_path: Path) -> dict[str, str]:
+    """Return every file on the member that a storage key step may write.
+
+    :param tmp_path: The test's temporary directory.
+    :return: Their texts by path, without the connection string and the order file.
+    """
+    root = tmp_path / "root"
+    others = {
+        *(path.lstrip("/") for path in CONNECTION_FILE_PATHS.values()),
+        str(_STORAGE_KEY_ORDER).lstrip("/"),
+    }
+    return {
+        name: path.read_text(encoding="utf-8")
+        for top in ("etc", "var")
+        for path in sorted((root / top).rglob("*"))
+        if path.is_file() and (name := str(path.relative_to(root))) not in others
+    }
+
+
+def key_result(run: StepRun) -> PbmStorageKeyResult:
+    """Read what a storage key step reported of the member's key.
+
+    :param run: The run.
+    :return: The result, of a step that succeeded or failed.
+    """
+    summary = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY).summary
+    assert isinstance(summary, PbmStorageKeyResult)
+    return summary
+
+
+def replace_key(tmp_path: Path, *, at: int = _RECORDED_AT + 1, **stub: str) -> StepRun:
+    """Run the step that replaces the first key, which PMM proved, by the second.
+
+    :param tmp_path: The test's temporary directory.
+    :param at: When the step was recorded.
+    :param stub: As :func:`run_storage_key` takes it, ``storage`` too.
+    :return: What the run left behind.
+    """
+    body = storage_key_body(at=at, key_ref=_OTHER_REF, expected_ref=_REF)
+    return run_storage_key(tmp_path, body, _OTHER_KEY, **stub)
+
+
+@pytest.fixture
+def proven(tmp_path: Path) -> dict[str, str]:
+    """Store the first key on a member.
+
+    :param tmp_path: The test's temporary directory.
+    :return: The files the member then has, as :func:`key_state` returns them.
+    """
+    run = run_storage_key(tmp_path, storage_key_body())
+    assert key_result(run).result is StorageKeyOutcome.STORED
+    return key_state(tmp_path)
+
+
+class TestArchiveReadWithStorageKey:
+    """Run the reads of a backup's files on a member where PMM keeps a storage key."""
+
+    _LISTED = json.dumps(
+        {
+            "name": BACKUP_NAME,
+            "status": "done",
+            "type": "logical",
+            "replsets": [
+                {
+                    "name": "rs0",
+                    "status": "done",
+                    "node": "node-1:27017",
+                    "collections": ["shop.orders"],
+                }
+            ],
+        }
+    )
+    _WITH = f"pbm describe-backup {BACKUP_NAME} --with-collections -o json"
+    _WITHOUT = f"pbm describe-backup {BACKUP_NAME} -o json"
+
+    @staticmethod
+    def _store_key(
+        tmp_path: Path,
+        form: ConnectionFileForm = ConnectionFileForm.ENCRYPTED,
+        key: tuple[str, str] = (KEY_ID, SECRET_KEY),
+    ) -> Path:
+        """Put the connection string, a key and the drop-in that loads it on the member.
+
+        :param tmp_path: The test's temporary directory.
+        :param form: The form of both.
+        :param key: The key's halves.
+        :return: The key's file.
+        """
+        store_connection(tmp_path, form)
+        root = tmp_path / "root"
+        setting = {
+            ConnectionFileForm.ENCRYPTED: "LoadCredentialEncrypted",
+            ConnectionFileForm.LOAD_CREDENTIAL: "LoadCredential",
+        }[form]
+        path = root / STORAGE_CREDENTIAL_PATHS[form].relative_to("/")
+        path.write_text(key_text(_REF, key), encoding="utf-8")
+        drop_in = root / STORAGE_DROP_IN_PATH.relative_to("/")
+        drop_in.parent.mkdir(parents=True)
+        drop_in.write_text(
+            f"[Service]\n{setting}=pbm_storage:{path}\n", encoding="utf-8"
+        )
+        return path
+
+    def _describe(
+        self, tmp_path: Path, *, tries: int = _ARCHIVE_READ_WAIT_S, **stub: str
+    ) -> StepRun:
+        """Run the describe step that reads the namespaces.
+
+        :param tmp_path: The test's temporary directory.
+        :param tries: How often to look whether the unit ended, as ``sleep`` is stubbed.
+        :param stub: ``STUB_*`` variables steering the stubs.
+        :return: What the run left behind.
+        """
+        body = build_describe_backup_script(
+            nonce=_NONCE, name=BACKUP_NAME, with_namespaces=True
+        )
+        return run_step(
+            tmp_path,
+            body.replace(f"seq 1 {_ARCHIVE_READ_WAIT_S}", f"seq 1 {tries}"),
+            **{"STUB_COLLECTIONS": self._LISTED, "STUB_ANSWER": "{}"} | stub,
+        )
+
+    @pytest.mark.parametrize(
+        ("form", "setting"),
+        [
+            (ConnectionFileForm.ENCRYPTED, "LoadCredentialEncrypted"),
+            (ConnectionFileForm.LOAD_CREDENTIAL, "LoadCredential"),
+        ],
+    )
+    def test_a_unit_of_the_agents_user_gets_the_key(
+        self, tmp_path: Path, form: ConnectionFileForm, setting: str
+    ) -> None:
+        """Hand ``pbm`` the key as a credential, and the string through a pipe alone."""
+        path = self._store_key(tmp_path, form)
+
+        run = self._describe(tmp_path, STUB_UNIT_GROUP="pbm")
+
+        summary = backup_outcome(run, BackupStepKind.PBM_DESCRIBE_BACKUP).summary
+        assert isinstance(summary, PbmDescribeBackupResult)
+        assert [entry.ns for entry in summary.namespaces or []] == ["shop.orders"]
+        assert _pbm_commands(run) == [self._WITH]
+        (started,) = (
+            line for line in run.argv.splitlines() if line.startswith("systemd-run ")
+        )
+        for part in (
+            f"--unit=pmm-pbm-read-{_NONCE} ",
+            "-p User=pbm ",
+            f"-p RuntimeMaxSec={_ARCHIVE_READ_WAIT_S} ",
+            f"-p {setting}=pbm_storage:{path} ",
+            "-p Environment=AWS_CONFIG_FILE=/dev/null ",
+        ):
+            assert part in started
+        environments = {
+            name.split(".")[1]: text for name, text in run.environments.items()
+        }
+        assert _URI not in environments["systemd-run"]
+        assert f"PBM_MONGODB_URI={_URI}\n" in environments["pbm"]
+        assert (
+            f"AWS_SHARED_CREDENTIALS_FILE={tmp_path}/cap/unit/pbm_storage\n"
+            in environments["pbm"]
+        )
+        seen = [run.argv, run.stdout, run.stderr, *run.environments.values()]
+        assert not any(half in text for text in seen for half in (KEY_ID, SECRET_KEY))
+        assert not any(form in run.argv for form in secret_forms())
+
+    @pytest.mark.parametrize(
+        ("shown", "secret"),
+        [
+            (KEY_ID, "a-secret&<>key"),
+            ("a-secret&<>key", "a-secret&<>key"),
+            (r"a-secret\u0026\u003c\u003ekey", "a-secret&<>key"),
+            ("#k9", "#k9"),
+        ],
+        ids=["id", "secret", "escaped", "short"],
+    )
+    def test_a_document_holding_half_the_key_is_withheld(
+        self, tmp_path: Path, shown: str, secret: str
+    ) -> None:
+        """Print nothing of it, however short it is and also escaped for JSON."""
+        self._store_key(tmp_path, key=(KEY_ID, secret))
+        document = f'{{"name":"{BACKUP_NAME}","other":"{shown}"}}'
+
+        run = self._describe(tmp_path, STUB_COLLECTIONS=document)
+
+        assert _pbm_commands(run) == [self._WITH]
+        assert "pbm_exit:0" in run.stdout
+        assert shown not in run.stdout + run.stderr
+        assert '"other"' not in run.stdout
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            None,
+            f"[default]\naws_access_key_id={KEY_ID}\n",
+            f"[default]\naws_access_key_id={KEY_ID}\naws_secret_access_key=\n",
+        ],
+        ids=["no-file", "one-half", "empty-half"],
+    )
+    def test_a_key_that_cannot_be_read_starts_no_unit(
+        self, tmp_path: Path, text: str | None
+    ) -> None:
+        """Describe the backup without its namespaces, as the output is not searchable."""
+        path = self._store_key(tmp_path)
+        path.unlink()
+        path.parent.joinpath(path.name if text else "other").write_text(
+            text or "", encoding="utf-8"
+        )
+
+        run = self._describe(tmp_path)
+
+        assert run.returncode == 0
+        assert _pbm_commands(run) == [self._WITHOUT]
+        assert "systemd-run" not in run.argv
+
+    def test_a_key_that_changed_meanwhile_shows_nothing(self, tmp_path: Path) -> None:
+        """Drop an answer that was not searched for the key ``pbm`` may have used."""
+        self._store_key(tmp_path)
+
+        run = self._describe(tmp_path, STUB_KEY_CHANGES="1")
+
+        assert _pbm_commands(run) == [self._WITH, self._WITHOUT]
+        assert "shop.orders" not in run.stdout
+
+    @pytest.mark.parametrize(
+        ("stub", "exit_code", "listings"),
+        [({}, 0, 1), ({"STUB_KEY_CHANGES": "1"}, 1, 0)],
+        ids=["same-key", "changed-key"],
+    )
+    def test_a_manifest_shows_only_what_was_searched(
+        self, tmp_path: Path, stub: dict[str, str], exit_code: int, listings: int
+    ) -> None:
+        """Print an empty answer when the key changed while ``pbm`` ran."""
+        self._store_key(tmp_path)
+
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.BACKUP_MANIFEST,
+            STUB_COLLECTIONS=self._LISTED,
+            **stub,
+        )
+
+        assert f"pbm_exit:{exit_code}" in run.stdout
+        assert run.stdout.count("shop.orders") == listings
+
+    def test_a_unit_that_hangs_is_killed(self, tmp_path: Path) -> None:
+        """Kill the unit as well as the command that waits for it."""
+        self._store_key(tmp_path)
+
+        run = self._describe(tmp_path, tries=2, STUB_UNIT_HANGS="1")
+
+        assert _pbm_commands(run) == [self._WITHOUT]
+        assert f"systemctl kill -s KILL pmm-pbm-read-{_NONCE}" in run.argv.splitlines()
+
+    def test_a_manifest_reads_the_files_in_the_unit_too(self, tmp_path: Path) -> None:
+        """Read them as the describe step does."""
+        self._store_key(tmp_path)
+
+        run = run_backup_step(
+            tmp_path,
+            BackupStepKind.BACKUP_MANIFEST,
+            STUB_COLLECTIONS=self._LISTED,
+            STUB_MONGOSH_WRITES=_MANIFEST_LINE,
+        )
+
+        assert _pbm_commands(run) == [self._WITH]
+        assert "shop.orders" in run.stdout
+        assert f"--unit=pmm-pbm-read-{_NONCE} " in run.argv
+
+
+class TestStorageKeyRun:
+    """Run the storage key step for real against stubbed system commands."""
+
+    @pytest.mark.parametrize(
+        ("release", "form"),
+        [
+            ("255", ConnectionFileForm.ENCRYPTED),
+            ("250", ConnectionFileForm.ENCRYPTED),
+            ("249", ConnectionFileForm.LOAD_CREDENTIAL),
+            ("247", ConnectionFileForm.LOAD_CREDENTIAL),
+        ],
+    )
+    def test_a_key_is_stored_for_the_agent_alone(
+        self, tmp_path: Path, release: str, form: ConnectionFileForm
+    ) -> None:
+        """Write the key in the form of the release, private, and prove its use."""
+        run = run_storage_key(tmp_path, storage_key_body(), STUB_SYSTEMD=release)
+
+        assert run.returncode == 0
+        assert key_result(run).model_dump(exclude={"kind"}) == {
+            "result": StorageKeyOutcome.STORED,
+            "key_ref": _REF,
+            "previous": PreviousStorageKey.NONE,
+            "no_key_files": False,
+        }
+        root = tmp_path / "root"
+        credential = root / STORAGE_CREDENTIAL_PATHS[form].relative_to("/")
+        assert credential.read_text(encoding="utf-8") == key_text(
+            _REF, (KEY_ID, SECRET_KEY)
+        )
+        assert stat.S_IMODE(credential.stat().st_mode) == _PRIVATE_FILE
+        assert sorted(key_state(tmp_path)) == sorted(
+            str(path.relative_to("/"))
+            for path in (
+                STORAGE_CREDENTIAL_PATHS[form],
+                STORAGE_DROP_IN_PATH,
+                STORAGE_VARIABLES_PATH,
+            )
+        )
+
+    @pytest.mark.parametrize("storage", ["ok", "refused refused"])
+    def test_no_half_of_a_key_leaves_the_step(
+        self, tmp_path: Path, proven: dict[str, str], storage: str
+    ) -> None:
+        """Show neither key on a command line, in a variable or in any output."""
+        run = replace_key(tmp_path, storage=storage)
+
+        seen = [run.stdout, run.stderr, run.argv, *run.environments.values()]
+        assert run.argv
+        assert proven
+        assert not any(
+            half in text for text in seen for half in (KEY_ID, SECRET_KEY, *_OTHER_KEY)
+        )
+
+    @pytest.mark.parametrize("release", ["246", "239", "", "unknown"])
+    @pytest.mark.parametrize("action", list(StorageKeyAction))
+    def test_a_release_without_credentials_is_refused_before_any_change(
+        self, tmp_path: Path, action: StorageKeyAction, release: str
+    ) -> None:
+        """Refuse a systemd below 247, and one whose release cannot be read."""
+        run = run_storage_key(tmp_path, storage_key_body(action), STUB_SYSTEMD=release)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert run.returncode == 1
+        assert outcome.reason is HostStepReason.SYSTEMD_TOO_OLD
+        assert outcome.result.kind is StepResultKind.BLOCKED
+        assert key_state(tmp_path) == {}
+        assert not (tmp_path / "root" / _STORAGE_KEY_LOCK.relative_to("/")).exists()
+        assert not (tmp_path / "root" / _STORAGE_KEY_ORDER.relative_to("/")).exists()
+
+    def test_the_same_key_again_changes_nothing(
+        self, tmp_path: Path, proven: dict[str, str]
+    ) -> None:
+        """Report the key as unchanged, without a restart."""
+        run = run_storage_key(tmp_path, storage_key_body())
+
+        assert key_result(run).result is StorageKeyOutcome.UNCHANGED
+        assert _signals(run) == []
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.parametrize(
+        ("ref", "key"),
+        [(_REF, _OTHER_KEY), (_OTHER_REF, (KEY_ID, SECRET_KEY))],
+        ids=["same-id", "same-key"],
+    )
+    @pytest.mark.usefixtures("proven")
+    def test_only_the_whole_text_counts_as_the_same_key(
+        self, tmp_path: Path, ref: UUID, key: tuple[str, str]
+    ) -> None:
+        """Store a key that has only the id, or only the halves, of the stored one."""
+        body = storage_key_body(at=_RECORDED_AT + 1, key_ref=ref)
+
+        run = run_storage_key(tmp_path, body, key)
+
+        assert key_result(run).result is StorageKeyOutcome.STORED
+        assert key_state(tmp_path)[str(_KEY_FILES[0]).lstrip("/")] == key_text(ref, key)
+
+    @pytest.mark.parametrize(
+        ("storage", "reason", "previous"),
+        [
+            (
+                "refused ok",
+                HostStepReason.STORAGE_KEY_REFUSED,
+                PreviousStorageKey.RESTORED,
+            ),
+            (
+                "refused refused",
+                HostStepReason.STORAGE_KEY_REFUSED,
+                PreviousStorageKey.RESTORED_REFUSED,
+            ),
+            (
+                "silent ok",
+                HostStepReason.STORAGE_UNREACHABLE,
+                PreviousStorageKey.RESTORED,
+            ),
+        ],
+    )
+    def test_a_key_that_does_not_work_makes_way_for_the_former_one(
+        self,
+        tmp_path: Path,
+        proven: dict[str, str],
+        storage: str,
+        reason: HostStepReason,
+        previous: PreviousStorageKey,
+    ) -> None:
+        """Put the proven key back, and say how the storage takes it."""
+        run = replace_key(tmp_path, storage=storage)
+
+        assert run.returncode == 1
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is reason
+        result = key_result(run)
+        assert (result.result, result.key_ref) == (None, _REF)
+        assert result.previous is previous
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.usefixtures("proven")
+    def test_a_key_pmm_never_proved_is_not_put_back(self, tmp_path: Path) -> None:
+        """Leave the new key when PMM names no former one."""
+        body = storage_key_body(at=_RECORDED_AT + 1, key_ref=_OTHER_REF)
+
+        run = run_storage_key(tmp_path, body, _OTHER_KEY, storage="refused")
+
+        result = key_result(run)
+        assert (result.key_ref, result.previous) == (
+            _OTHER_REF,
+            PreviousStorageKey.NONE,
+        )
+        assert not list((tmp_path / "root").rglob("storage-key-previous*"))
+
+    @pytest.mark.parametrize("failing", [1, _KEEPING, _CREDENTIAL])
+    def test_up_to_the_first_rename_a_failure_changes_nothing(
+        self, tmp_path: Path, proven: dict[str, str], failing: int
+    ) -> None:
+        """Leave the member's key, and nothing half written beside it."""
+        run = replace_key(tmp_path, STUB_RENAMES_FAIL=str(failing))
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.WRITE_FAILED
+        assert outcome.summary is None
+        assert _signals(run) == []
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.parametrize("failing", [_VARIABLES, _DROP_IN])
+    def test_a_later_failure_puts_the_former_key_back(
+        self, tmp_path: Path, proven: dict[str, str], failing: int
+    ) -> None:
+        """Bring the whole former key back when a rename after the first one fails."""
+        run = replace_key(tmp_path, STUB_RENAMES_FAIL=str(failing))
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.WRITE_FAILED
+        assert key_result(run).previous is PreviousStorageKey.RESTORED
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.parametrize(
+        ("stub", "reason"),
+        [
+            *(
+                (stub, HostStepReason.PUT_BACK_FAILED)
+                for stub in (
+                    {"STUB_RENAMES_FAIL": f"{_VARIABLES} {_VARIABLES + 1}"},
+                    {"STUB_RENAMES_FAIL": f"{_VARIABLES} {_VARIABLES + 2}"},
+                    {"STUB_RENAMES_FAIL": f"{_VARIABLES} {_VARIABLES + 3}"},
+                    {"STUB_RELOAD_FAILS": "1"},
+                    {"STUB_START_FAILS": "1"},
+                )
+            ),
+            *(
+                (stub, HostStepReason.STORAGE_KEY_OVERRIDDEN)
+                for stub in (
+                    {"STUB_LOADS_NOTHING": "1"},
+                    {"STUB_AGENT_VARIABLES": "AWS_SHARED_CREDENTIALS_FILE=/x\n"},
+                )
+            ),
+        ],
+        ids=[
+            "credential",
+            "variables",
+            "drop-in",
+            "reload",
+            "start",
+            "no-credential",
+            "another-file",
+        ],
+    )
+    def test_a_put_back_that_fails_is_told_and_can_be_repeated(
+        self,
+        tmp_path: Path,
+        proven: dict[str, str],
+        stub: dict[str, str],
+        reason: HostStepReason,
+    ) -> None:
+        """Name a lasting setting as the cause, and keep the former key for a repeat."""
+        run = replace_key(tmp_path, **stub)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is reason
+        assert key_result(run).previous is PreviousStorageKey.NOT_RESTORED
+        kept = str(STORAGE_KEY_PREVIOUS_DIR / "credential").lstrip("/")
+        assert key_state(tmp_path)[kept] in proven.values()
+
+        again = replace_key(tmp_path, storage="refused ok")
+
+        assert key_result(again).previous is PreviousStorageKey.RESTORED
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.parametrize("check", [True, False])
+    @pytest.mark.parametrize(
+        "stub",
+        [
+            {"STUB_AGENT_VARIABLES": f"{name}=x\n"}
+            for name in (*_UNSET_KEY_VARIABLES, *_UNSET_ROLE_VARIABLES)
+        ]
+        + [
+            {"STUB_AGENT_VARIABLES": "AWS_SHARED_CREDENTIALS_FILE=/x\n"},
+            {"STUB_AGENT_VARIABLES": f"PMM_STORAGE_KEY_REF={_REF}\n"},
+            {"STUB_LOADS_NOTHING": "1"},
+            {"STUB_LOADS_INSTEAD": key_text(_REF, _OTHER_KEY)},
+            {"STUB_LOADS_INSTEAD": key_text(_OTHER_REF, (KEY_ID, SECRET_KEY))},
+            {"STUB_LOADS_INSTEAD": key_text(_REF, (KEY_ID, SECRET_KEY))[:-1]},
+        ],
+        ids=[
+            *_UNSET_KEY_VARIABLES,
+            *_UNSET_ROLE_VARIABLES,
+            "another-file",
+            "id-twice",
+            "nothing-loaded",
+            "another-key",
+            "another-id",
+            "no-line-end",
+        ],
+    )
+    def test_an_agent_that_does_not_use_exactly_the_key_fails_the_step(
+        self, tmp_path: Path, stub: dict[str, str], *, check: bool
+    ) -> None:
+        """Compare what the new process has, also when the storage is not asked."""
+        run = run_storage_key(tmp_path, storage_key_body(check=check), **stub)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.STORAGE_KEY_OVERRIDDEN
+        assert key_result(run).previous is PreviousStorageKey.NONE
+
+    @pytest.mark.parametrize(
+        "stub",
+        [
+            *({"STUB_RENAME_KILLS": str(n)} for n in range(1, _DROP_IN + 1)),
+            {"STUB_STORAGE": "killed"},
+        ],
+        ids=["order", "kept", "credential", "variables", "drop-in", "storage"],
+    )
+    @pytest.mark.usefixtures("proven")
+    def test_a_repeat_ends_what_a_killed_run_began(
+        self, tmp_path: Path, stub: dict[str, str]
+    ) -> None:
+        """Store the new key alone from wherever the step was killed."""
+        assert replace_key(tmp_path, **stub).returncode != 0
+
+        run = replace_key(tmp_path)
+
+        assert key_result(run).key_ref == _OTHER_REF
+        state = key_state(tmp_path)
+        assert sorted(state) == sorted(str(path).lstrip("/") for path in _KEY_FILES)
+        assert key_text(_OTHER_REF, _OTHER_KEY) in state.values()
+
+    @pytest.mark.usefixtures("proven")
+    def test_a_repeat_that_fails_says_what_the_killed_run_left(
+        self, tmp_path: Path
+    ) -> None:
+        """Report the key in place, though this run failed before it changed anything."""
+        replace_key(tmp_path, STUB_STORAGE="killed")
+        before = key_state(tmp_path)
+
+        run = replace_key(tmp_path, STUB_RENAMES_FAIL="2")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.WRITE_FAILED
+        result = key_result(run)
+        assert (result.result, result.key_ref) == (None, _OTHER_REF)
+        assert result.previous is PreviousStorageKey.NONE
+        assert _signals(run) == []
+        assert key_state(tmp_path) == before
+
+    def test_a_stored_key_the_storage_refuses_now_is_named(
+        self, tmp_path: Path, proven: dict[str, str]
+    ) -> None:
+        """Report the key in place when a repeat finds nothing to change."""
+        run = run_storage_key(tmp_path, storage_key_body(), storage="refused")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.STORAGE_KEY_REFUSED
+        assert key_result(run).key_ref == _REF
+        assert key_state(tmp_path) == proven
+
+    def test_another_operation_puts_back_the_key_a_killed_one_kept(
+        self, tmp_path: Path, proven: dict[str, str]
+    ) -> None:
+        """Keep the proven key, and never the stored one that no step proved."""
+        replace_key(tmp_path, STUB_STORAGE="killed")
+
+        run = replace_key(tmp_path, at=_RECORDED_AT + 2, storage="refused ok")
+
+        assert key_result(run).previous is PreviousStorageKey.RESTORED
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.parametrize(
+        ("params", "former"),
+        [
+            ({"expected_ref": _OTHER_REF}, _OTHER_REF),
+            ({"expected_ref": _REF, "storage_id": "cd" * 32}, None),
+        ],
+        ids=["another-key", "another-storage"],
+    )
+    @pytest.mark.usefixtures("proven")
+    def test_another_operation_drops_a_kept_key_of_no_use(
+        self, tmp_path: Path, params: dict[str, Any], former: UUID | None
+    ) -> None:
+        """Keep the stored key instead when it is the proven one, and else none."""
+        replace_key(tmp_path, STUB_STORAGE="killed")
+        third = UUID("77777777-2222-4333-8444-555555555555")
+        body = storage_key_body(at=_RECORDED_AT + 2, key_ref=third, **params)
+
+        run = run_storage_key(tmp_path, body, storage="refused ok")
+
+        assert key_result(run).key_ref == (former or third)
+        assert len(key_state(tmp_path)) == len(_KEY_FILES)
+
+    @pytest.mark.skipif(_AS_ROOT, reason="root writes through any mode")
+    def test_a_kept_key_that_cannot_be_removed_is_told(
+        self, tmp_path: Path, proven: dict[str, str]
+    ) -> None:
+        """Fail after the new key was proven, and end the change with a repeat."""
+        replace_key(tmp_path, STUB_STORAGE="killed")
+        kept = tmp_path / "root" / STORAGE_KEY_PREVIOUS_DIR.relative_to("/")
+        kept.chmod(0o500)
+
+        run = replace_key(tmp_path)
+        kept.chmod(0o700)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.STORAGE_KEY_LEFTOVER
+        assert key_result(run).key_ref == _OTHER_REF
+        assert key_result(replace_key(tmp_path)).result is StorageKeyOutcome.STORED
+        assert sorted(key_state(tmp_path)) == sorted(proven)
+
+    def test_a_kept_key_goes_only_after_a_later_check_of_the_storage(
+        self, tmp_path: Path
+    ) -> None:
+        """Ask ``tidy`` for a state newer than one PBM repeats, and ``put`` for any."""
+        put = run_storage_key(tmp_path, storage_key_body())
+        replace_key(tmp_path, STUB_STORAGE="killed")
+        tidy = storage_key_body(
+            StorageKeyAction.TIDY, at=_RECORDED_AT + 2, expected_ref=_REF
+        )
+
+        run = run_storage_key(tmp_path, tidy)
+
+        asked = [
+            set(re.findall(r"^OM_QUERY_SINCE=(\d+)$", "\n".join(texts), re.MULTILINE))
+            for texts in (put.environments.values(), run.environments.values())
+        ]
+        assert asked == [{"1"}, {"1", "25"}]
+
+    def test_tidy_keeps_a_key_it_cannot_prove(self, tmp_path: Path) -> None:
+        """Change nothing where a killed change left no former key."""
+        run_storage_key(tmp_path, storage_key_body())
+        unkept = storage_key_body(at=_RECORDED_AT + 1, key_ref=_OTHER_REF)
+        run_storage_key(tmp_path, unkept, _OTHER_KEY, STUB_RENAME_KILLS="3")
+        before = {
+            name: text
+            for name, text in key_state(tmp_path).items()
+            if not name.endswith(".new")
+        }
+
+        tidy = storage_key_body(StorageKeyAction.TIDY, at=_RECORDED_AT + 2)
+        run = run_storage_key(tmp_path, tidy)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.STORAGE_KEY_UNPROVEN
+        assert _signals(run) == []
+        assert key_state(tmp_path) == before
+        assert key_text(_OTHER_REF, _OTHER_KEY) in before.values()
+
+    @pytest.mark.parametrize("killed", [_VARIABLES, _DROP_IN])
+    def test_tidy_puts_the_former_key_back_after_a_kill_between_two_renames(
+        self, tmp_path: Path, proven: dict[str, str], killed: int
+    ) -> None:
+        """Return to the proven key when the files in place belong to two keys."""
+        replace_key(tmp_path, STUB_RENAME_KILLS=str(killed))
+        tidy = storage_key_body(
+            StorageKeyAction.TIDY, at=_RECORDED_AT + 2, expected_ref=_REF
+        )
+
+        run = run_storage_key(tmp_path, tidy)
+
+        assert key_result(run).previous is PreviousStorageKey.RESTORED
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.usefixtures("proven")
+    def test_tidy_puts_no_key_of_another_storage_back(self, tmp_path: Path) -> None:
+        """Keep both keys when the storage is not the one the former key was for."""
+        replace_key(tmp_path, STUB_STORAGE="killed")
+        before = key_state(tmp_path)
+        tidy = storage_key_body(
+            StorageKeyAction.TIDY,
+            at=_RECORDED_AT + 2,
+            expected_ref=_REF,
+            storage_id="cd" * 32,
+        )
+
+        run = run_storage_key(tmp_path, tidy, storage="refused")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.STORAGE_KEY_UNDECIDED
+        assert _signals(run) == []
+        assert key_state(tmp_path) == before
+
+    def test_tidy_puts_the_working_key_back_after_a_killed_change(
+        self, tmp_path: Path, proven: dict[str, str]
+    ) -> None:
+        """Never delete the former key while the new one is refused."""
+        replace_key(tmp_path, STUB_STORAGE="killed")
+        tidy = storage_key_body(
+            StorageKeyAction.TIDY, at=_RECORDED_AT + 2, expected_ref=_REF
+        )
+
+        run = run_storage_key(tmp_path, tidy, storage="refused ok")
+
+        result = key_result(run)
+        assert result.result is StorageKeyOutcome.TIDIED
+        assert result.previous is PreviousStorageKey.RESTORED
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.usefixtures("proven")
+    def test_tidy_decides_nothing_without_a_proof(self, tmp_path: Path) -> None:
+        """Keep both keys while the agent says nothing of the storage."""
+        replace_key(tmp_path, STUB_STORAGE="killed")
+        before = key_state(tmp_path)
+        tidy = storage_key_body(
+            StorageKeyAction.TIDY, at=_RECORDED_AT + 2, expected_ref=_REF
+        )
+
+        run = run_storage_key(tmp_path, tidy, storage="silent")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.STORAGE_KEY_UNDECIDED
+        assert key_state(tmp_path) == before
+
+    @pytest.mark.usefixtures("proven")
+    def test_tidy_removes_the_former_key_once_the_new_one_works(
+        self, tmp_path: Path
+    ) -> None:
+        """Leave the new key alone, without a restart."""
+        replace_key(tmp_path, STUB_STORAGE="killed")
+        tidy = storage_key_body(
+            StorageKeyAction.TIDY, at=_RECORDED_AT + 2, expected_ref=_REF
+        )
+
+        run = run_storage_key(tmp_path, tidy)
+
+        assert key_result(run).key_ref == _OTHER_REF
+        assert _signals(run) == []
+        assert len(key_state(tmp_path)) == len(_KEY_FILES)
+
+    @pytest.mark.parametrize("action", [StorageKeyAction.REMOVE, StorageKeyAction.TIDY])
+    def test_a_member_without_a_key_needs_no_change(
+        self, tmp_path: Path, action: StorageKeyAction
+    ) -> None:
+        """Report success without a restart where there is nothing to remove."""
+        run = run_storage_key(tmp_path, storage_key_body(action))
+
+        assert run.returncode == 0
+        assert key_result(run).key_ref is None
+        assert _signals(run) == []
+        assert key_state(tmp_path) == {}
+
+    @pytest.mark.parametrize(
+        "variables",
+        ["", "AWS_SHARED_CREDENTIALS_FILE=/etc/x\nAWS_CONFIG_FILE=/etc/y\n"],
+        ids=["none", "of-a-person"],
+    )
+    @pytest.mark.usefixtures("proven")
+    def test_remove_leaves_no_key_of_pmms(self, tmp_path: Path, variables: str) -> None:
+        """Remove every file and restart, whatever credentials file a person names."""
+        body = storage_key_body(
+            StorageKeyAction.REMOVE, at=_RECORDED_AT + 1, check=False, storage_id=None
+        )
+
+        run = run_storage_key(tmp_path, body, STUB_AGENT_VARIABLES=variables)
+
+        assert key_result(run).result is StorageKeyOutcome.REMOVED
+        assert len(_signals(run)) == len(["kill", "start"])
+        assert key_state(tmp_path) == {}
+
+    @pytest.mark.parametrize(
+        "stub",
+        [
+            {
+                "STUB_AGENT_VARIABLES": "AWS_SHARED_CREDENTIALS_FILE="
+                "/run/credentials/pbm-agent.service/pbm_storage\n"
+            },
+            {"STUB_LOADS_INSTEAD": "x"},
+        ],
+        ids=["variable", "credential"],
+    )
+    @pytest.mark.usefixtures("proven")
+    def test_remove_fails_while_the_agent_still_has_a_key_of_pmms(
+        self, tmp_path: Path, stub: dict[str, str]
+    ) -> None:
+        """Fail when another drop-in still hands the agent PMM's credential."""
+        body = storage_key_body(
+            StorageKeyAction.REMOVE, at=_RECORDED_AT + 1, check=False, storage_id=None
+        )
+
+        run = run_storage_key(tmp_path, body, **stub)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.STORAGE_KEY_OVERRIDDEN
+
+    @staticmethod
+    def _stop_agent(tmp_path: Path) -> None:
+        """End the member's agent, as a person or a failure would.
+
+        :param tmp_path: The test's temporary directory.
+        """
+        current = tmp_path / "cap/agent-pid"
+        shutil.rmtree(tmp_path / "root/proc" / current.read_text(encoding="utf-8"))
+        current.write_text("0", encoding="utf-8")
+
+    @pytest.mark.parametrize(
+        ("running", "stub"),
+        [
+            (True, {"STUB_START_FAILS": "1"}),
+            (False, {"STUB_START_FAILS": "1"}),
+            (False, {"STUB_MONGOSH_WRITES": "no_primary"}),
+            (False, {"STUB_MONGOSH_WRITES": "restore_waiting"}),
+        ],
+        ids=["does-not-return", "does-not-start", "no-primary", "restore-waiting"],
+    )
+    @pytest.mark.usefixtures("proven")
+    def test_remove_leaves_no_key_where_no_agent_runs(
+        self, tmp_path: Path, stub: dict[str, str], *, running: bool
+    ) -> None:
+        """Remove every file, and say that the agent is down."""
+        if not running:
+            self._stop_agent(tmp_path)
+        body = storage_key_body(
+            StorageKeyAction.REMOVE, at=_RECORDED_AT + 1, check=False, storage_id=None
+        )
+
+        run = run_storage_key(tmp_path, body, **stub)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.AGENT_NOT_RESTARTED
+        assert key_result(run).key_ref is None
+        assert key_result(run).no_key_files is True
+        assert bool(_signals(run)) is ("STUB_START_FAILS" in stub)
+        assert key_state(tmp_path) == {}
+
+    @pytest.mark.parametrize(
+        ("left", "directory"),
+        [
+            *((path, False) for path in STORAGE_CREDENTIAL_PATHS.values()),
+            (STORAGE_KEY_PREVIOUS_DIR, True),
+            (STORAGE_DROP_IN_PATH, True),
+            (STORAGE_VARIABLES_PATH, True),
+        ],
+        ids=lambda value: value.name if isinstance(value, PurePosixPath) else None,
+    )
+    @pytest.mark.usefixtures("proven")
+    def test_remove_never_calls_a_member_clean_with_a_file_left(
+        self, tmp_path: Path, left: PurePosixPath, *, directory: bool
+    ) -> None:
+        """Say that a file is left even where no key can be read from any."""
+        root = tmp_path / "root"
+        self._stop_agent(tmp_path)
+        for name in key_state(tmp_path):
+            (root / name).unlink()
+        path = root / left.relative_to("/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if directory:
+            path.mkdir()
+            path /= "unreadable"
+        path.write_text("not a key\n", encoding="utf-8")
+        body = storage_key_body(
+            StorageKeyAction.REMOVE, at=_RECORDED_AT + 1, check=False, storage_id=None
+        )
+
+        run = run_storage_key(tmp_path, body, STUB_RELOAD_FAILS="1")
+
+        assert run.returncode == 1
+        assert key_result(run).key_ref is None
+        assert key_result(run).no_key_files is False
+        assert path.exists()
+
+    @pytest.mark.usefixtures("proven")
+    def test_remove_never_calls_a_member_clean_with_its_agent_left(
+        self, tmp_path: Path
+    ) -> None:
+        """Say no to a member without files whose agent cannot be killed."""
+        for name in key_state(tmp_path):
+            (tmp_path / "root" / name).unlink()
+        body = storage_key_body(
+            StorageKeyAction.REMOVE, at=_RECORDED_AT + 1, check=False, storage_id=None
+        )
+
+        run = run_storage_key(tmp_path, body, STUB_KILL_FAILS="1")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.AGENT_NOT_RESTARTED
+        assert key_state(tmp_path) == {}
+        assert key_result(run).no_key_files is False
+
+    @pytest.mark.usefixtures("proven")
+    def test_remove_starts_an_agent_that_did_not_run(self, tmp_path: Path) -> None:
+        """Succeed once the new process proves to have no key."""
+        self._stop_agent(tmp_path)
+        body = storage_key_body(
+            StorageKeyAction.REMOVE, at=_RECORDED_AT + 1, check=False, storage_id=None
+        )
+
+        run = run_storage_key(tmp_path, body)
+
+        assert key_result(run).result is StorageKeyOutcome.REMOVED
+        assert key_state(tmp_path) == {}
+
+    @pytest.mark.parametrize("running", [True, False])
+    @pytest.mark.usefixtures("proven")
+    def test_remove_keeps_the_key_a_unit_may_still_load(
+        self, tmp_path: Path, *, running: bool
+    ) -> None:
+        """Leave the credential while systemd still has the setting that names it."""
+        if not running:
+            self._stop_agent(tmp_path)
+        body = storage_key_body(
+            StorageKeyAction.REMOVE, at=_RECORDED_AT + 1, check=False, storage_id=None
+        )
+
+        run = run_storage_key(tmp_path, body, STUB_RELOAD_FAILS="1")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.AGENT_NOT_RESTARTED
+        assert key_result(run).key_ref == _REF
+        assert list(key_state(tmp_path)) == [str(_KEY_FILES[0]).lstrip("/")]
+
+    @pytest.mark.parametrize("check", [True, False])
+    def test_remove_changes_nothing_without_a_primary(
+        self, tmp_path: Path, proven: dict[str, str], *, check: bool
+    ) -> None:
+        """Refuse while an agent runs, or while the key may have to come back."""
+        if check:
+            self._stop_agent(tmp_path)
+        body = storage_key_body(
+            StorageKeyAction.REMOVE, at=_RECORDED_AT + 1, check=check
+        )
+
+        run = run_storage_key(tmp_path, body, STUB_MONGOSH_WRITES="no_primary")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.NO_PRIMARY
+        assert outcome.summary is None
+        assert key_state(tmp_path) == proven
+
+    def test_a_checked_remove_puts_the_key_back(
+        self, tmp_path: Path, proven: dict[str, str]
+    ) -> None:
+        """Return to the key when the storage does not work without it."""
+        body = storage_key_body(
+            StorageKeyAction.REMOVE, at=_RECORDED_AT + 1, expected_ref=_REF
+        )
+
+        run = run_storage_key(tmp_path, body, storage="silent ok")
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.STORAGE_UNREACHABLE
+        assert key_result(run).previous is PreviousStorageKey.RESTORED
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.parametrize(
+        "word",
+        [
+            HostStepReason.PBM_BUSY,
+            HostStepReason.RESTORE_WAITING,
+            HostStepReason.NO_PRIMARY,
+        ],
+    )
+    def test_a_busy_cluster_keeps_its_agent_and_key(
+        self, tmp_path: Path, proven: dict[str, str], word: HostStepReason
+    ) -> None:
+        """Refuse before any change while the agent must not be restarted."""
+        run = replace_key(tmp_path, STUB_MONGOSH_WRITES=word.value)
+
+        assert backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY).reason is word
+        assert _signals(run) == []
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.parametrize("uninstall", [False, True])
+    def test_a_step_waits_for_another_and_then_gives_up(
+        self, tmp_path: Path, proven: dict[str, str], *, uninstall: bool
+    ) -> None:
+        """Change nothing while another step holds the member's storage key."""
+        body = (
+            uninstall_body(at=_RECORDED_AT + 1)
+            if uninstall
+            else storage_key_body(StorageKeyAction.REMOVE, at=_RECORDED_AT + 1)
+        )
+        lock = tmp_path / "root" / _STORAGE_KEY_LOCK.relative_to("/")
+
+        with lock.open("a", encoding="utf-8") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            run = run_storage_key(tmp_path, body)
+
+        assert backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY).reason is (
+            HostStepReason.STEP_RUNNING
+        )
+        assert "disable" not in run.argv
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.parametrize("newer", list(StorageKeyAction))
+    def test_a_step_that_starts_late_changes_nothing(
+        self, tmp_path: Path, newer: StorageKeyAction
+    ) -> None:
+        """Refuse a given up step after a newer one, whatever that one did."""
+        first = run_storage_key(tmp_path, storage_key_body(newer, at=_RECORDED_AT + 9))
+        assert first.returncode == 0
+        before = key_state(tmp_path)
+
+        run = replace_key(tmp_path)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.SUPERSEDED
+        assert outcome.summary is None
+        assert _signals(run) == []
+        assert key_state(tmp_path) == before
+
+    @pytest.mark.parametrize(
+        "earlier", [(), (storage_key_body(),)], ids=["no-key", "key"]
+    )
+    def test_a_step_that_starts_after_a_removal_of_pbm_stores_nothing(
+        self, tmp_path: Path, earlier: tuple[str, ...]
+    ) -> None:
+        """Refuse a given up step once PBM was removed, also after a repeated removal."""
+        removal = uninstall_body(at=_RECORDED_AT + 9)
+        for body in (*earlier, removal, removal):
+            assert run_storage_key(tmp_path, body).returncode == 0
+
+        run = replace_key(tmp_path, at=_RECORDED_AT + 8)
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_STORAGE_KEY)
+        assert outcome.reason is HostStepReason.SUPERSEDED
+        assert _signals(run) == []
+        assert key_state(tmp_path) == {}
+
+    def test_a_removal_of_pbm_that_starts_late_changes_nothing(
+        self, tmp_path: Path, proven: dict[str, str]
+    ) -> None:
+        """Keep the agent and the key that a newer step gave it."""
+        run = run_storage_key(tmp_path, uninstall_body(at=_RECORDED_AT - 1))
+
+        outcome = backup_outcome(run, BackupStepKind.PBM_UNINSTALL_MEMBER)
+        assert outcome.reason is HostStepReason.SUPERSEDED
+        assert "disable" not in run.argv
+        assert key_state(tmp_path) == proven
+
+    @pytest.mark.usefixtures("proven")
+    def test_a_held_step_and_a_newer_one_never_mix(self, tmp_path: Path) -> None:
+        """Hold the lock over the older step's change, so that a newer one follows it."""
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            older = pool.submit(
+                replace_key, tmp_path, STUB_RENAME_HELD=str(_CREDENTIAL)
+            )
+            held = tmp_path / "cap/held"
+            deadline = time.monotonic() + _TIMEOUT_S
+            while not held.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert held.exists()
+            lock = tmp_path / "root" / _STORAGE_KEY_LOCK.relative_to("/")
+            with (
+                lock.open("a", encoding="utf-8") as other,
+                pytest.raises(BlockingIOError),
+            ):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (tmp_path / "cap/let-go").touch()
+
+        assert key_result(older.result()).key_ref == _OTHER_REF
+        newer = storage_key_body(at=_RECORDED_AT + 2, expected_ref=_OTHER_REF)
+        assert key_result(run_storage_key(tmp_path, newer)).key_ref == _REF
+
+    def test_a_time_far_ahead_of_the_members_clock_does_not_count(
+        self, tmp_path: Path
+    ) -> None:
+        """Go on after a step that a wrong clock recorded in the future."""
+        order = tmp_path / "root" / _STORAGE_KEY_ORDER.relative_to("/")
+        order.parent.mkdir(parents=True)
+        ahead = int(time.time()) + 2 * _CLOCK_SKEW_MAX_S
+        order.write_text(f"{ahead * 1000}\n", encoding="utf-8")
+
+        run = run_storage_key(tmp_path, storage_key_body())
+
+        assert key_result(run).result is StorageKeyOutcome.STORED
+        assert order.read_text(encoding="utf-8") == f"{_RECORDED_AT}\n"
+
+
 class TestLocksQuery:
     """Run the status step's query for the locks against made-up replica sets."""
 
@@ -8248,6 +9608,8 @@ class TestRestoreStateQuery:
         assert run_query(tmp_path, _RESTORE_STATE_QUERY, world) == "no_primary\n"
 
 
+#: The question before a restart, as the restart step asks it.
+_RESTART_READY_QUERY = _restart_ready_query(StepReport.PBM_BUSY_ELSEWHERE)
 #: Every restore query, with the variables it needs.
 _RESTORE_QUERIES = {
     "state": (_RESTORE_STATE_QUERY, {}),
@@ -8255,6 +9617,7 @@ _RESTORE_QUERIES = {
     "restart": (_RESTART_READY_QUERY, {}),
     "withdraw": (_WITHDRAW_QUERY, {"OM_QUERY_NAME": RESTORE_NAME}),
     "write-block": (_WRITE_BLOCK_QUERY, {"OM_QUERY_ACTION": "read"}),
+    "clean-records": (_CLEAN_RECORDS_QUERY, {"OM_QUERY_ACTION": "clean"}),
     "user": (
         _USER_QUERY,
         {
@@ -8300,7 +9663,9 @@ class TestRestoreQueries:
 
         assert line == "login_failed\n"
 
-    @pytest.mark.parametrize("name", ["state", "restart", "withdraw", "write-block"])
+    @pytest.mark.parametrize(
+        "name", ["state", "restart", "withdraw", "write-block", "clean-records"]
+    )
     def test_a_replica_set_without_a_primary_has_its_own_word(
         self, tmp_path: Path, name: str
     ) -> None:
@@ -8398,6 +9763,49 @@ class TestRestoreQueries:
         world = _pbm_world(**{collection: [_lock(heartbeat_at, type="backup")]})
 
         assert run_query(tmp_path, _RESTART_READY_QUERY, world) == f"{word}\n"
+
+    def test_a_storage_key_step_names_a_live_lock_as_busy(self, tmp_path: Path) -> None:
+        """Ask the same question with the word of that step."""
+        world = _pbm_world(pbmLock=[_lock(970, type="backup")])
+        query = _restart_ready_query(StepReport.PBM_BUSY)
+
+        assert run_query(tmp_path, query, world) == "pbm_busy\n"
+
+    @pytest.mark.parametrize(
+        ("agent", "word"),
+        [
+            ({}, "ok"),
+            ({"hb": {"$t": 1000}}, "silent"),
+            ({"n": "node-2:27017"}, "silent"),
+            (
+                {"stors": {"ok": False, "e": "status code: 403, request id: x"}},
+                "refused",
+            ),
+            ({"stors": {"ok": False, "e": "StatusCode: 401, RequestID: x"}}, "refused"),
+            ({"stors": {"ok": False, "e": "status code: 404"}}, "silent"),
+            ({"stors": {"ok": False, "e": "dial tcp: lookup host"}}, "silent"),
+            ({"stors": {"ok": False}}, "silent"),
+        ],
+        ids=[
+            "works",
+            "old-heartbeat",
+            "another-member",
+            "refused",
+            "refused-id",
+            "no-bucket",
+            "unreachable",
+            "no-error",
+        ],
+    )
+    def test_the_storage_is_read_from_the_members_new_agent(
+        self, tmp_path: Path, agent: dict[str, Any], word: str
+    ) -> None:
+        """Count only a heartbeat newer than asked, and only a refusal of the key as one."""
+        world = _pbm_world(pbmAgents=[_AGENT | {"hb": {"$t": 1001}} | agent])
+        quick = _STORAGE_QUERY.replace(f"{_STORAGE_WAIT_S * 1000};", "50;")
+
+        assert quick != _STORAGE_QUERY
+        assert run_query(tmp_path, quick, world, OM_QUERY_SINCE="1") == f"{word}\n"
 
     @pytest.mark.parametrize(
         ("commands", "answer"),
@@ -8857,3 +10265,341 @@ class TestRestoreQueries:
         line = run_query(tmp_path, query, _pbm_world() | change, **variables)
 
         assert line == "users_not_restored\n"
+
+
+#: Every field of a storage that PBM 2.18.0 masks as a secret, by the storage's name in a
+#: configuration: the ``MaskedString`` fields of its types, by their names in BSON.
+_PBM_MASKED_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "s3": (
+        "credentials.access-key-id",
+        "credentials.secret-access-key",
+        "credentials.session-token",
+        "credentials.vault.secret",
+        "credentials.vault.token",
+        "serverSideEncryption.sseCustomerKey",
+    ),
+    "minio": (
+        "credentials.access-key-id",
+        "credentials.secret-access-key",
+        "credentials.session-token",
+    ),
+    "gcs": ("credentials.clientEmail", "credentials.privateKey"),
+    "azure": ("credentials.key",),
+    "oss": (
+        "credentials.accessKeyId",
+        "credentials.accessKeySecret",
+        "credentials.securityToken",
+        "credentials.roleArn",
+        "credentials.sessionName",
+        "serverSideEncryption.encryptionKeyId",
+    ),
+    "oci": (
+        "credentials.userPrincipal.tenancy",
+        "credentials.userPrincipal.user",
+        "credentials.userPrincipal.fingerprint",
+        "credentials.userPrincipal.privateKey",
+        "credentials.userPrincipal.privateKeyPassphrase",
+        "serverSideEncryption.sseCustomerKey",
+    ),
+}
+
+
+def _keyed_storage(name: str, fields: Sequence[str]) -> dict[str, Any]:
+    """Return a storage as PBM stores it, with a canary in each of some fields.
+
+    :param name: The storage's name.
+    :param fields: The fields, with a dot before each nested name.
+    :return: The storage's document.
+    """
+    options: dict[str, Any] = {"bucket": "kept-bucket"}
+    for field_path in fields:
+        *parents, last = field_path.split(".")
+        part = options
+        for parent in parents:
+            part = part.setdefault(parent, {})
+        part[last] = f"canary-ż-{field_path}"
+    return {"type": name, name: options}
+
+
+def _keyed_world(storage: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a made-up replica set whose PBM records all carry a storage.
+
+    :param storage: The storage's document.
+    :return: The replica set, with one record more that carries none.
+    """
+    return _pbm_world(
+        pbmConfig=[
+            {"_id": "main", "storage": storage, "pitr": {"enabled": False}},
+            {"_id": "profile", "name": "second", "profile": True, "storage": storage},
+        ],
+        pbmBackups=[
+            {"_id": "b1", "name": BACKUP_NAME, "store": storage},
+            {"_id": "b2", "name": "old", "store": {"type": "filesystem"}},
+        ],
+        pbmCmd=[
+            {"_id": "c1", "cmd": "addConfigProfile", "profile": {"storage": storage}}
+        ],
+    )
+
+
+def _records_count(found: int, changed: int, left: int) -> dict[str, int]:
+    """Return the counts of one collection.
+
+    :param found: The documents that held a key.
+    :param changed: The changed ones.
+    :param left: Those that still hold one.
+    :return: The counts, without the collection's name.
+    """
+    return {"found": found, "changed": changed, "left": left}
+
+
+class TestCleanRecordsQuery:
+    """Run the query that cleans PBM's records against made-up replica sets."""
+
+    @staticmethod
+    def _counts(
+        tmp_path: Path,
+        world: Mapping[str, Any],
+        *,
+        action: PbmRecordsAction = PbmRecordsAction.CLEAN,
+        query: str = _CLEAN_RECORDS_QUERY,
+    ) -> dict[str, dict[str, int]]:
+        """Run the query and return its counts.
+
+        :param tmp_path: The test's temporary directory.
+        :param world: The replica set.
+        :param action: What to do.
+        :param query: The query.
+        :return: The counts by collection, which the step's reader accepts.
+        """
+        line = run_query(tmp_path, query, world, OM_QUERY_ACTION=action.value)
+        assert "canary" not in line
+        result = CleanPbmRecordsResult.model_validate(
+            {"kind": BackupStepKind.CLEAN_PBM_RECORDS, **json.loads(line)}
+        )
+        return {
+            count.name: count.model_dump(exclude={"name"})
+            for count in result.collections
+        }
+
+    @pytest.mark.parametrize("storage", list(_PBM_MASKED_FIELDS))
+    def test_no_field_that_pbm_masks_stays(self, tmp_path: Path, storage: str) -> None:
+        """Remove every one, wherever a record carries the storage, and keep the rest."""
+        fields = _PBM_MASKED_FIELDS[storage]
+        world = _keyed_world(_keyed_storage(storage, fields))
+
+        counts = self._counts(tmp_path, world)
+
+        assert counts == {
+            "pbmConfig": _records_count(2, 2, 0),
+            "pbmBackups": _records_count(1, 1, 0),
+            "pbmCmd": _records_count(1, 1, 0),
+        }
+        changed = TestRestoreQueries._done(tmp_path)
+        assert [entry["_id"] for entry in changed] == ["main", "profile", "b1", "c1"]
+        assert "canary" not in json.dumps(changed)
+        assert all("kept-bucket" in json.dumps(entry) for entry in changed)
+
+    @pytest.mark.parametrize(
+        "name", ["sseCustomerKey", "SSECUSTOMERKEY", "Credentials"]
+    )
+    def test_a_key_is_found_in_any_case_and_depth(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        """Find a field by its name alone, in a list too."""
+        world = _pbm_world(
+            pbmConfig=[{"_id": "main", "a": {"b": [{"c": 1}, {name: "canary"}]}}]
+        )
+
+        counts = self._counts(tmp_path, world)
+
+        assert counts["pbmConfig"] == _records_count(1, 1, 0)
+        assert "canary" not in json.dumps(TestRestoreQueries._done(tmp_path))
+
+    @pytest.mark.parametrize(
+        "held",
+        [
+            {},
+            None,
+            "",
+            {"access-key-id": "", "vault": {"token": None}},
+            {"key": "xxx", "number": 0},
+            {"insecure": True, "verify": False},
+        ],
+        ids=["empty-block", "null", "empty", "empty-fields", "overwritten", "switch"],
+    )
+    def test_a_field_without_a_key_is_none(self, tmp_path: Path, held: object) -> None:
+        """Count and change nothing where PBM stored an empty field."""
+        world = _pbm_world(pbmConfig=[{"_id": "main", "credentials": held}])
+
+        counts = self._counts(tmp_path, world)
+
+        assert counts["pbmConfig"] == _records_count(0, 0, 0)
+        assert TestRestoreQueries._done(tmp_path) == []
+
+    def test_a_reading_changes_nothing(self, tmp_path: Path) -> None:
+        """Count what a clean-up would find."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+
+        counts = self._counts(tmp_path, world, action=PbmRecordsAction.READ)
+
+        assert counts == {
+            "pbmConfig": _records_count(2, 0, 2),
+            "pbmBackups": _records_count(1, 0, 1),
+            "pbmCmd": _records_count(1, 0, 1),
+        }
+        assert TestRestoreQueries._done(tmp_path) == []
+
+    @pytest.mark.parametrize("action", list(PbmRecordsAction))
+    @pytest.mark.parametrize("collection", ["pbmLock", "pbmLockOp"])
+    def test_a_live_operation_stops_both(
+        self, tmp_path: Path, collection: str, action: PbmRecordsAction
+    ) -> None:
+        """Touch nothing beside an agent that still works."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+        world["pbm"][collection] = [_lock(970, type="resync")]
+
+        line = run_query(
+            tmp_path, _CLEAN_RECORDS_QUERY, world, OM_QUERY_ACTION=action.value
+        )
+
+        assert line == "pbm_busy\n"
+        assert TestRestoreQueries._done(tmp_path) == []
+
+    def test_an_old_lock_stops_nothing(self, tmp_path: Path) -> None:
+        """Clean up after an agent that was killed at its work."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+        world["pbm"]["pbmLock"] = [_lock(969)]
+
+        assert self._counts(tmp_path, world)["pbmConfig"] == _records_count(2, 2, 0)
+
+    def test_a_capped_collection_of_a_fixed_size_is_overwritten(
+        self, tmp_path: Path
+    ) -> None:
+        """Keep each text's length in bytes where the server refuses another size."""
+        storage = _keyed_storage("oci", _PBM_MASKED_FIELDS["oci"])
+        world = _keyed_world(storage) | {"size_fixed": "pbmCmd"}
+
+        counts = self._counts(tmp_path, world)
+
+        assert counts["pbmCmd"] == _records_count(1, 1, 0)
+        command = TestRestoreQueries._done(tmp_path)[-1]
+        options = command["profile"]["storage"]["oci"]
+        key = f"canary-ż-{_PBM_MASKED_FIELDS['oci'][0]}"
+        assert options["credentials"]["userPrincipal"]["tenancy"] == "x" * len(
+            key.encode()
+        )
+        assert "canary" not in json.dumps(command)
+
+    @pytest.mark.parametrize(
+        ("held", "after"),
+        [
+            ({"key": "canary", "number": 7}, {"key": "x" * 6, "number": 0}),
+            ({"number": 7, "insecure": True}, {"number": 0, "insecure": True}),
+        ],
+        ids=["text-and-number", "number"],
+    )
+    def test_a_number_is_overwritten_too(
+        self, tmp_path: Path, held: dict[str, object], after: dict[str, object]
+    ) -> None:
+        """Leave no number of a key, and a switch, which is none, as it is."""
+        world = _pbm_world(pbmCmd=[{"_id": "c1", "credentials": held}])
+
+        counts = self._counts(tmp_path, world | {"size_fixed": "pbmCmd"})
+
+        assert counts["pbmCmd"] == _records_count(1, 1, 0)
+        assert TestRestoreQueries._done(tmp_path)[-1]["credentials"] == after
+
+    def test_a_key_that_is_neither_text_nor_number_cannot_be_overwritten(
+        self, tmp_path: Path
+    ) -> None:
+        """Say that it is left, rather than count a part of the change as all of it."""
+        held = {"key": "canary", "raw": {"_bsontype": "Binary"}}
+        world = _pbm_world(pbmCmd=[{"_id": "c1", "credentials": held}])
+
+        counts = self._counts(tmp_path, world | {"size_fixed": "pbmCmd"})
+
+        assert counts["pbmCmd"] == _records_count(1, 1, 1)
+
+    def test_a_refused_write_leaves_the_key(self, tmp_path: Path) -> None:
+        """Count what a user without the right to write could not change."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+
+        counts = self._counts(tmp_path, world | {"update_error": 13})
+
+        assert counts["pbmConfig"] == _records_count(2, 0, 2)
+
+    @pytest.mark.parametrize(
+        ("late_reads", "wait_ms", "left"), [(9, 30_000, 0), (99, 0, 2)]
+    )
+    def test_a_change_counts_once_most_members_have_it(
+        self, tmp_path: Path, late_reads: int, wait_ms: int, left: int
+    ) -> None:
+        """Read again until they do, and count the rest as left when they do not."""
+        world = _keyed_world(_keyed_storage("azure", _PBM_MASKED_FIELDS["azure"]))
+        query = _CLEAN_RECORDS_QUERY.replace(
+            f"Date.now() + {_MAJORITY_WAIT_MS};", f"Date.now() + {wait_ms};"
+        )
+
+        counts = self._counts(tmp_path, world | {"late_reads": late_reads}, query=query)
+
+        assert f"Date.now() + {wait_ms};" in query
+        assert counts["pbmConfig"] == _records_count(2, 2, left)
+
+
+class TestCleanRecordsRun:
+    """Run the step that cleans PBM's records for real against stubbed host commands."""
+
+    @pytest.mark.parametrize(
+        ("action", "left", "reason"),
+        [
+            (PbmRecordsAction.CLEAN, 0, None),
+            (PbmRecordsAction.CLEAN, 12, HostStepReason.SECRETS_LEFT),
+            (PbmRecordsAction.READ, 12, None),
+        ],
+        ids=["clean", "left", "read"],
+    )
+    def test_only_a_clean_up_fails_for_a_key_that_is_left(
+        self,
+        tmp_path: Path,
+        action: PbmRecordsAction,
+        left: int,
+        reason: HostStepReason | None,
+    ) -> None:
+        """Report the counts either way, on a member that lost the agent's string."""
+        counts = [
+            {"name": name, **_records_count(12, 0, number)}
+            for name, number in (("pbmConfig", 0), ("pbmBackups", left), ("pbmCmd", 0))
+        ]
+
+        run = run_step(
+            tmp_path,
+            CLEAN_RECORDS_BODIES[action],
+            secret=connection_uri(SecretStr(_PASSWORD), _PORT, "pmm automation"),
+            STUB_MONGOSH_WRITES=json.dumps(
+                {"collections": counts}, separators=(",", ":")
+            ),
+        )
+
+        outcome = backup_outcome(run, BackupStepKind.CLEAN_PBM_RECORDS)
+        assert run.returncode == int(reason is not None)
+        assert outcome.reason is reason
+        assert isinstance(outcome.summary, CleanPbmRecordsResult)
+        assert outcome.summary.model_dump()["collections"] == counts
+        printed = run.argv + run.stdout + run.stderr
+        assert not any(form in printed for form in secret_forms())
+
+    def test_a_live_operation_ends_the_step_without_counts(
+        self, tmp_path: Path
+    ) -> None:
+        """Report the word the query wrote."""
+        run = run_step(
+            tmp_path,
+            CLEAN_RECORDS_BODIES[PbmRecordsAction.CLEAN],
+            secret=connection_uri(SecretStr(_PASSWORD), _PORT, "pmm automation"),
+            STUB_MONGOSH_WRITES=HostStepReason.PBM_BUSY.value,
+        )
+
+        outcome = backup_outcome(run, BackupStepKind.CLEAN_PBM_RECORDS)
+        assert run.returncode == 1
+        assert (outcome.reason, outcome.summary) == (HostStepReason.PBM_BUSY, None)

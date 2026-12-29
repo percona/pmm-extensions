@@ -65,7 +65,10 @@ alone, and names a backup only as a positional parameter. The inventory step run
 ``pbm``'s exit status, the JSON document it answered with, for
 :mod:`~app.extensions.apps.om_backup.outcome` to parse: a storage location among it
 reaches the task log and goes no further. A document
-holding the connection string or its password is withheld whole. Of an error they print
+holding the connection string or its password is withheld whole. Where PMM keeps a storage
+key on the member, reading a backup's files runs ``pbm`` in a transient unit that gets the
+key as a credential and the string on its standard input, and a document holding either
+half of the key is withheld too. Of an error they print
 only the fixed words of :data:`~app.extensions.apps.shared.om.pbm.PBM_KNOWN_ERRORS` it
 matches, of the storage resync log only fixed texts, and of anything else ``pbm`` printed
 nothing. An error a printed document carries, such as an agent's or a backup's, is reduced
@@ -82,6 +85,12 @@ runner's variable: the write block step the connection string of another user in
 the agent's, and the user step its user's password, which that one ``mongosh`` gets beside
 the agent's string. No error a query meets is printed, as the server's may name the user or
 quote a document.
+
+The storage key step's secret, the two halves of an access key, reaches the script through
+the runner's variable as well. It leaves the shell only through a ``printf`` builtin, into
+the stdin of ``systemd-creds`` or into a file that only root reads. Its result carries the
+key's id and fixed words, and nothing of the key. The step and the uninstall hold one lock
+on the member, and a storage key step older than the last one that ran changes nothing.
 """
 
 import base64
@@ -105,8 +114,13 @@ from app.extensions.apps.om_backup.models import (
     PbmAgentAction,
     PbmAgentDocument,
     PbmCheckDocument,
+    PbmRecordsAction,
+    PbmStorageKeyParams,
+    PreviousStorageKey,
     RoleGrant,
     RolesMode,
+    StorageKeyAction,
+    StorageKeyOutcome,
     WriteBlockAction,
 )
 from app.extensions.apps.shared.om.exec_artifact import CREDENTIAL_VAR
@@ -137,11 +151,17 @@ __all__ = [
     "PBM_USER",
     "REPORT_PREFIX",
     "STARTS_DIR",
+    "STORAGE_CREDENTIAL_PATHS",
+    "STORAGE_DROP_IN_PATH",
     "STORAGE_KEY_FILE",
+    "STORAGE_KEY_PREVIOUS_DIR",
+    "STORAGE_KEY_WAITS_S",
+    "STORAGE_VARIABLES_PATH",
     "StepReport",
     "build_agent_restart_script",
     "build_agents_script",
     "build_backup_start_script",
+    "build_clean_records_script",
     "build_cluster_inventory_script",
     "build_config_apply_script",
     "build_delete_backup_script",
@@ -152,6 +172,7 @@ __all__ = [
     "build_restore_start_script",
     "build_restore_state_script",
     "build_status_script",
+    "build_storage_key_script",
     "build_uninstall_script",
     "build_user_login_script",
     "build_users_upsert_script",
@@ -173,6 +194,31 @@ PBM_USER = "om_pbm"
 #: The root-only environment file an admin may keep storage keys in, which the drop-in
 #: loads when it exists; neither PMM nor the package writes or removes it.
 STORAGE_KEY_FILE = PurePosixPath("/etc/pbm-agent/storage.env")
+#: The name a storage key PMM stores on a member is stored and loaded under.
+_STORAGE_CREDENTIAL_NAME = "pbm_storage"
+#: Where each form keeps that key, beside the connection string of that form and never in
+#: PBM's configuration.
+STORAGE_CREDENTIAL_PATHS: Mapping[ConnectionFileForm, PurePosixPath] = {
+    form: PurePosixPath(path).with_name(_STORAGE_CREDENTIAL_NAME)
+    for form, path in CONNECTION_FILE_PATHS.items()
+}
+#: The drop-in that loads that key, and the file of the variables that name it, which
+#: hold its path and its id and no secret. systemd reads only ``*.conf`` there itself.
+STORAGE_DROP_IN_PATH = DROP_IN_PATH.with_name("60-pmm-storage.conf")
+STORAGE_VARIABLES_PATH = DROP_IN_PATH.with_name("60-pmm-storage.env")
+#: The root-only directory with the key a change replaces, until that change ends. The
+#: inventory probe names these files too, and a test keeps them equal.
+STORAGE_KEY_PREVIOUS_DIR = PurePosixPath(
+    "/var/lib/pmm-extensions/om-backup/storage-key-previous"
+)
+#: What the name of any of them ends with while it is written.
+_STAGING_SUFFIX = ".new"
+#: When the newest step that worked on the member's storage key was recorded, in Unix
+#: milliseconds. It holds no secret, and nothing removes it, also not the removal of PBM.
+_STORAGE_KEY_ORDER = STORAGE_KEY_PREVIOUS_DIR.with_name("storage-key-order")
+#: The lock of every step that changes those files, and how long one waits for it.
+_STORAGE_KEY_LOCK = PurePosixPath("/run/pmm-om-backup-storage-key.lock")
+_LOCK_WAIT_S = 10
 
 #: The root-only directory with a file for each dispatch that sent a restore, and for how
 #: many days one is kept. It outlives a reboot and the removal of PBM.
@@ -196,6 +242,34 @@ _ENCRYPTED_SYSTEMD = 250
 _LOAD_CREDENTIAL_SYSTEMD = 247
 #: Where systemd puts the agent's credential, named by path since ``%d`` needs 251.
 _AGENT_CREDENTIAL = f"/run/credentials/{AGENT_UNIT}/{_CREDENTIAL_NAME}"
+#: Where systemd puts the storage key for the agent's process alone.
+_LOADED_STORAGE_KEY = f"/run/credentials/{AGENT_UNIT}/{_STORAGE_CREDENTIAL_NAME}"
+#: The drop-in setting that loads the storage key in each form it is stored in.
+_STORAGE_KEY_SETTINGS: Mapping[ConnectionFileForm, str] = {
+    ConnectionFileForm.ENCRYPTED: "LoadCredentialEncrypted",
+    ConnectionFileForm.LOAD_CREDENTIAL: "LoadCredential",
+}
+#: The variable with the id of the key the agent was started with, and the others PMM sets
+#: for the AWS library: the key's file, and no file of a role or another profile.
+_KEY_REF_VAR = "PMM_STORAGE_KEY_REF"
+_STORAGE_VARIABLES = {
+    "AWS_SHARED_CREDENTIALS_FILE": _LOADED_STORAGE_KEY,
+    "AWS_CONFIG_FILE": "/dev/null",
+}
+#: The variables the AWS library would take a key, a profile or a role from instead.
+_UNSET_KEY_VARIABLES = (
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_ACCESS_KEY",
+    "AWS_SECRET_KEY",
+    "AWS_SESSION_TOKEN",
+)
+_UNSET_ROLE_VARIABLES = (
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+)
 #: The fixed, non-secret credential a transient unit loads to show credentials work.
 _PROBE_CREDENTIAL = "om-probe"
 #: How long that unit may take, in seconds, how often it is tried, and the pause
@@ -996,7 +1070,7 @@ class StepReport(StrEnum):
     :cvar AGENTS_END: The agents read ended.
     :cvar APPLIED: PBM took the configuration and a storage resync started.
     :cvar PBM_BUSY: PBM refused the configuration, or the resync after it, while
-        another operation ran.
+        another operation ran, or one is alive that a restart of the agent would end.
     :cvar CONFIG_REFUSED: PBM refused the configuration for any other reason.
     :cvar MASKED_VALUE: The configuration held a value ``pbm config`` prints masked,
         and was not applied.
@@ -1071,6 +1145,18 @@ class StepReport(StrEnum):
     :cvar WRITE_BLOCK_UNAVAILABLE: The write block cannot be switched.
     :cvar WRITE_BLOCK_FAILED: The switch of the write block had no effect.
     :cvar USERS_NOT_RESTORED: The user was not changed, or cannot log in.
+    :cvar SYSTEMD_TOO_OLD: systemd is older than 247, or its release cannot be read.
+    :cvar WRITE_FAILED: A file of the storage key was not written or put in place.
+    :cvar STORAGE_KEY_REFUSED: The storage refused the key the agent used.
+    :cvar STORAGE_UNREACHABLE: The agent reported no working storage in time.
+    :cvar STORAGE_KEY_OVERRIDDEN: The agent does not use what the step set.
+    :cvar STORAGE_KEY_UNPROVEN: The agent does not use the stored key.
+    :cvar STORAGE_KEY_UNDECIDED: Which of two stored keys works is not known.
+    :cvar STORAGE_KEY_LEFTOVER: A file of another storage key could not be removed.
+    :cvar PUT_BACK_FAILED: The former storage key could not be put back.
+    :cvar STEP_RUNNING: Another step works on the member's storage key.
+    :cvar SUPERSEDED: A step requested later already changed the member's storage key.
+    :cvar SECRETS_LEFT: PBM's collections still hold a key, or most members may.
     """
 
     INSTALLED = "installed"
@@ -1141,6 +1227,18 @@ class StepReport(StrEnum):
     WRITE_BLOCK_UNAVAILABLE = HostStepReason.WRITE_BLOCK_UNAVAILABLE.value
     WRITE_BLOCK_FAILED = HostStepReason.WRITE_BLOCK_FAILED.value
     USERS_NOT_RESTORED = HostStepReason.USERS_NOT_RESTORED.value
+    SYSTEMD_TOO_OLD = HostStepReason.SYSTEMD_TOO_OLD.value
+    WRITE_FAILED = HostStepReason.WRITE_FAILED.value
+    STORAGE_KEY_REFUSED = HostStepReason.STORAGE_KEY_REFUSED.value
+    STORAGE_UNREACHABLE = HostStepReason.STORAGE_UNREACHABLE.value
+    STORAGE_KEY_OVERRIDDEN = HostStepReason.STORAGE_KEY_OVERRIDDEN.value
+    STORAGE_KEY_UNPROVEN = HostStepReason.STORAGE_KEY_UNPROVEN.value
+    STORAGE_KEY_UNDECIDED = HostStepReason.STORAGE_KEY_UNDECIDED.value
+    STORAGE_KEY_LEFTOVER = HostStepReason.STORAGE_KEY_LEFTOVER.value
+    PUT_BACK_FAILED = HostStepReason.PUT_BACK_FAILED.value
+    STEP_RUNNING = HostStepReason.STEP_RUNNING.value
+    SUPERSEDED = HostStepReason.SUPERSEDED.value
+    SECRETS_LEFT = HostStepReason.SECRETS_LEFT.value
 
 
 #: The variables a restore step's ``mongosh`` reads what it was asked for from: a
@@ -1373,22 +1471,77 @@ _RESTORE_READY_QUERY = (
     "};\n"
     f"{_ANSWER_TAIL}"
 )
-#: The query the restart step runs before it kills an agent: whether any PBM operation is
-#: alive, or a restore waits that the new agent could still take.
-_RESTART_READY_QUERY = (
+
+
+def _restart_ready_query(busy: StepReport) -> str:
+    """Return the query a step runs before it kills an agent.
+
+    :param busy: The word for a PBM operation that is alive.
+    :return: A query that writes :data:`_READY` unless one is, or a restore waits that the
+        new agent could still take.
+    """
+    return (
+        f"{_PRIMARY_QUERY}"
+        f"{_RESTORES_QUERY}"
+        "const answer = () => {\n"
+        "  const conn = openPrimary();\n"
+        f'  if (conn === null) return "{_NO_PRIMARY}";\n'
+        '  const admin = conn.getDB("admin");\n'
+        "  const locks = locksOf(admin);\n"
+        "  const now = clusterTimeOf(conn);\n"
+        f"  if (locks.some((lock) => now - lock.heartbeat_at <= {PBM_HEARTBEAT_MAX_S})) {{\n"
+        f'    return "{busy}";\n'
+        "  }\n"
+        f'  return commandsOf(admin).some(isWaiting) ? "{StepReport.RESTORE_WAITING}"\n'
+        f'    : "{_READY}";\n'
+        "};\n"
+        f"{_ANSWER_TAIL}"
+    )
+
+
+#: How long a storage key step waits for its agent to report the storage, in seconds.
+_STORAGE_WAIT_S = 60
+#: How long that query, and the one before a restart, may run with their connections.
+_STORAGE_READ_MAX_S = 100
+_READY_READ_MAX_S = 90
+#: How much newer than the query's start the agent's heartbeat must be, in seconds: any
+#: after a restart, and otherwise one after PBM's next check, as it repeats an "ok" for 15.
+_NEXT_HEARTBEAT_S = 1
+_RECHECKED_HEARTBEAT_S = 25
+#: The words a storage key step's query writes for what the agent reports of the storage.
+_STORAGE_OK = "ok"
+_STORAGE_REFUSED = "refused"
+_STORAGE_SILENT = "silent"
+#: The query a storage key step runs for that. PBM's error is only searched for the status
+#: of a refused key, and a read that fails is tried again until the time ends.
+_STORAGE_QUERY = (
     f"{_PRIMARY_QUERY}"
     f"{_RESTORES_QUERY}"
+    f"const newer = Number(process.env.{_QUERY_SINCE_VAR});\n"
     "const answer = () => {\n"
-    "  const conn = openPrimary();\n"
-    f'  if (conn === null) return "{_NO_PRIMARY}";\n'
-    '  const admin = conn.getDB("admin");\n'
-    "  const locks = locksOf(admin);\n"
-    "  const now = clusterTimeOf(conn);\n"
-    f"  if (locks.some((lock) => now - lock.heartbeat_at <= {PBM_HEARTBEAT_MAX_S})) {{\n"
-    f'    return "{StepReport.PBM_BUSY_ELSEWHERE}";\n'
+    f"  const end = Date.now() + {_STORAGE_WAIT_S * 1000};\n"
+    "  let conn = null;\n"
+    "  let me = null;\n"
+    "  let from = null;\n"
+    "  while (Date.now() < end) {\n"
+    "    try {\n"
+    '      if (me === null) me = helloOf(connect("directConnection=true")).me;\n'
+    "      if (conn === null) conn = openPrimary();\n"
+    "      if (from === null) from = clusterTimeOf(conn);\n"
+    '      const agent = conn.getDB("admin").getCollection("pbmAgents")\n'
+    '        .findOne({n: me}, {hb: 1, "stors.ok": 1, "stors.e": 1});\n'
+    "      if (agent && secondsOf(agent.hb) >= from + newer) {\n"
+    f'        if (agent.stors?.ok) return "{_STORAGE_OK}";\n'
+    "        if (/status ?code: 40[13]\\b/i.test(String(agent.stors?.e))) {\n"
+    f'          return "{_STORAGE_REFUSED}";\n'
+    "        }\n"
+    "      }\n"
+    "    } catch (error) {\n"
+    "      conn = null;\n"
+    "    }\n"
+    "    sleep(1000);\n"
     "  }\n"
-    f'  return commandsOf(admin).some(isWaiting) ? "{StepReport.RESTORE_WAITING}"\n'
-    f'    : "{_READY}";\n'
+    f'  return "{_STORAGE_SILENT}";\n'
     "};\n"
     f"{_ANSWER_TAIL}"
 )
@@ -1418,6 +1571,95 @@ _WITHDRAW_QUERY = (
     f'  if (commands.countDocuments(named) > 0) return "{StepReport.WITHDRAW_FAILED}";\n'
     f'  if (records.countDocuments({{name: name}}) > 0) return "{StepReport.RESTORE_STARTED}";\n'
     "  return text({deleted: deleted, id: found.length ? idOf(found[0]._id) : null});\n"
+    "};\n"
+    f"{_ANSWER_TAIL}"
+)
+#: PBM's collections that can hold a key, and the fields that are one, in lower case: every
+#: field PBM masks as a secret is one of them or lies in ``credentials``.
+_KEYED_COLLECTIONS = json.dumps(["pbmConfig", "pbmBackups", "pbmCmd"])
+_KEYED_FIELDS = json.dumps(["credentials", "ssecustomerkey", "encryptionkeyid"])
+#: MongoDB's code for a change of a document's size in a capped collection, which older
+#: releases refuse.
+_CAPPED_SIZE_FIXED = 10003
+#: The query the step that cleans PBM's records runs. It assigns each write inside its
+#: ``try``, as ``mongosh`` lets a returned one fail outside it.
+_CLEAN_RECORDS_QUERY = (
+    f"{_PRIMARY_QUERY}"
+    f"{_RESTORES_QUERY}"
+    f"const keyed = new Set({_KEYED_FIELDS});\n"
+    'const isMap = (value) => value !== null && typeof value === "object"\n'
+    "  && !value._bsontype && !(value instanceof Date);\n"
+    "const leavesOf = (value, path) => (isMap(value)\n"
+    "  ? Object.keys(value).flatMap((key) => leavesOf(value[key], path.concat(key)))\n"
+    "  : [[path, value]]);\n"
+    'const isNumber = (value) => typeof value === "number"\n'
+    '  || ["Int32", "Long", "Double", "Decimal128"].includes(value._bsontype);\n'
+    "const isKey = ([, value]) => value !== null && value !== undefined\n"
+    '  && typeof value !== "boolean"\n'
+    '  && !(typeof value === "string" && /^x*$/.test(value))\n'
+    "  && !(isNumber(value) && Number(String(value)) === 0);\n"
+    "const keysIn = (value, path = []) => (isMap(value) ? Object.keys(value) : [])\n"
+    "  .flatMap((key) => (keyed.has(key.toLowerCase())\n"
+    "    ? leavesOf(value[key], path.concat(key)).filter(isKey)\n"
+    "      .map(([leaf, text]) => ({field: path.concat(key), leaf: leaf, text: text}))\n"
+    "    : keysIn(value[key], path.concat(key))));\n"
+    "const holding = (collection, level) => collection.find({}).readConcern(level)\n"
+    "  .toArray().filter((entry) => keysIn(entry).length);\n"
+    "const removeFrom = (collection, entry) => {\n"
+    "  const keys = keysIn(entry);\n"
+    "  const change = (operators) => whole(collection.updateOne({_id: entry._id},\n"
+    "    Object.fromEntries(Object.entries(operators).filter(([, fields]) => fields.length)\n"
+    "      .map(([operator, fields]) => [operator, Object.fromEntries(fields)])),\n"
+    "    {writeConcern: {w: 1}}).modifiedCount);\n"
+    "  let changed = 0;\n"
+    "  let fixed = false;\n"
+    "  try {\n"
+    '    changed = change({$unset: keys.map(({field}) => [field.join("."), ""])});\n'
+    "  } catch (error) {\n"
+    f"    fixed = error.code === {_CAPPED_SIZE_FIXED};\n"
+    "  }\n"
+    "  if (!fixed) return changed;\n"
+    "  try {\n"
+    "    // A product with 0 keeps a number's type, and so its size.\n"
+    '    changed = change({$set: keys.filter(({text}) => typeof text === "string")\n'
+    '        .map(({leaf, text}) => [leaf.join("."), "x".repeat(Buffer.byteLength(text))]),\n'
+    "      $mul: keys.filter(({text}) => isNumber(text))\n"
+    '        .map(({leaf}) => [leaf.join("."), 0])});\n'
+    "  } catch (error) {\n"
+    "    changed = 0;\n"
+    "  }\n"
+    "  return changed;\n"
+    "};\n"
+    "const answer = () => {\n"
+    "  const conn = openPrimary();\n"
+    f'  if (conn === null) return "{_NO_PRIMARY}";\n'
+    '  const admin = conn.getDB("admin");\n'
+    "  const locks = locksOf(admin);\n"
+    "  const now = clusterTimeOf(conn);\n"
+    f"  if (locks.some((lock) => now - lock.heartbeat_at <= {PBM_HEARTBEAT_MAX_S})) {{\n"
+    f'    return "{StepReport.PBM_BUSY}";\n'
+    "  }\n"
+    f"  const counts = {_KEYED_COLLECTIONS}.map((name) => ({{name: name, found: 0,\n"
+    "    changed: 0, left: 0}));\n"
+    "  const readAgain = () => counts.filter((count) => {\n"
+    '    const [here, most] = ["local", "majority"].map((level) =>\n'
+    "      holding(admin.getCollection(count.name), level).map(({_id}) => String(_id)));\n"
+    "    count.left = new Set(here.concat(most)).size;\n"
+    "    return most.some((id) => !here.includes(id));\n"
+    "  }).length > 0;\n"
+    "  readAgain();\n"
+    "  for (const count of counts) count.found = count.left;\n"
+    f'  if (process.env.{_QUERY_ACTION_VAR} === "{PbmRecordsAction.CLEAN}") {{\n'
+    "    for (const count of counts) {\n"
+    "      const collection = admin.getCollection(count.name);\n"
+    '      for (const entry of holding(collection, "local")) {\n'
+    "        count.changed += removeFrom(collection, entry);\n"
+    "      }\n"
+    "    }\n"
+    f"    const end = Date.now() + {_MAJORITY_WAIT_MS};\n"
+    "    while (readAgain() && Date.now() < end) sleep(1000);\n"
+    "  }\n"
+    "  return text({collections: counts});\n"
     "};\n"
     f"{_ANSWER_TAIL}"
 )
@@ -1548,8 +1790,18 @@ _LOGIN_QUERY = (
     "};\n"
     f"{_ANSWER_TAIL}"
 )
-#: How long the restart step waits for a killed agent to be gone, in seconds.
+#: How long a restart waits for a killed agent to be gone, in seconds.
 _AGENT_KILL_WAIT_S = 30
+#: The most a storage key step waits, in seconds: for the lock, the probe, the question
+#: before a restart and, as a key may be put back, twice for a restart and the storage.
+STORAGE_KEY_WAITS_S = (
+    _LOCK_WAIT_S
+    + _PROBE_ATTEMPTS * _PROBE_TIMEOUT_S
+    + (_PROBE_ATTEMPTS - 1) * _PROBE_RETRY_S
+    + _READY_READ_MAX_S
+    + 2
+    * (_AGENT_KILL_WAIT_S + _AGENT_START_WAIT_S + _AGENT_SETTLE_S + _STORAGE_READ_MAX_S)
+)
 
 
 def connection_uri(
@@ -1750,6 +2002,15 @@ def _probe_credentials() -> str:
     )
 
 
+#: Bash that sets ``systemd_release`` to systemd's release as a number, or to nothing when
+#: it cannot be read.
+_READ_SYSTEMD_RELEASE = (
+    "systemd_release=\n"
+    "read -r _ systemd_release _ < <(systemctl --version) || true\n"
+    "systemd_release=${systemd_release%%[!0-9]*}\n"
+)
+
+
 def _configure_form(form: ConnectionFileForm) -> str:
     """Return the bash that stores the string and writes the drop-in for one form.
 
@@ -1792,8 +2053,7 @@ def build_install_script(*, nonce: str, os_: OperatingSystem, pbm_version: str) 
     return (
         f"{_preamble(nonce)}"
         f"want={shlex.quote(pbm_version)}\n"
-        "read -r _ systemd_release _ < <(systemctl --version)\n"
-        "systemd_release=${systemd_release%%[!0-9]*}\n"
+        f"{_READ_SYSTEMD_RELEASE}"
         'if [ -z "$systemd_release" ]; then\n'
         "  echo 'cannot read the systemd release' >&2\n"
         "  exit 1\n"
@@ -1837,18 +2097,41 @@ def build_install_script(*, nonce: str, os_: OperatingSystem, pbm_version: str) 
     )
 
 
-def build_uninstall_script(*, nonce: str, os_: OperatingSystem) -> str:
+def _storage_key_leftovers() -> str:
+    """Return the bash that removes every file a storage key PMM stored may be in.
+
+    :return: Bash removing the key in each form, the drop-in, its variables, the
+        replaced key and whatever an interrupted write of them left.
+    """
+    files = [
+        STORAGE_DROP_IN_PATH,
+        STORAGE_VARIABLES_PATH,
+        *STORAGE_CREDENTIAL_PATHS.values(),
+    ]
+    names = " ".join(f"{path} {path}{_STAGING_SUFFIX}" for path in files)
+    previous = STORAGE_KEY_PREVIOUS_DIR
+    return f"rm -f -- {names}\nrm -rf -- {previous} {previous}{_STAGING_SUFFIX}\n"
+
+
+def build_uninstall_script(
+    *, nonce: str, recorded_at: int, os_: OperatingSystem
+) -> str:
     """Render the ``pbm_uninstall_member`` step's body.
 
-    Stops and disables the agent, removes the drop-in and every connection file the
-    install may have written, removes the package, purging it on Ubuntu so dpkg keeps
-    none of its configuration files, and removes the agent's environment file if one
-    is left. What is already absent is skipped, so a repeat converges, and a package
-    an earlier removal left in dpkg's configuration-files state is purged. The
-    repository stays enabled, and an admin's :data:`STORAGE_KEY_FILE` stays in place
-    with its directory.
+    Stops and disables the agent, removes the drop-ins, every connection file the
+    install may have written and every file a storage key PMM stored may be in, removes
+    the package, purging it on Ubuntu so dpkg keeps none of its configuration files, and
+    removes the agent's environment file if one is left. What is already absent is
+    skipped, so a repeat converges, and a package an earlier removal left in dpkg's
+    configuration-files state is purged. The repository stays enabled, and an admin's
+    :data:`STORAGE_KEY_FILE` stays in place with its directory. A storage key step that
+    still runs refuses the removal, as it could write its key back afterwards, and so
+    does one that was recorded later and ran. The removal leaves
+    :data:`_STORAGE_KEY_ORDER` behind, so that an older storage key step stores nothing
+    after PBM is installed again.
 
     :param nonce: The dispatch's nonce.
+    :param recorded_at: As :func:`_refuse_superseded` takes it.
     :param os_: The member's OS.
     :return: The body.
     """
@@ -1870,10 +2153,14 @@ def build_uninstall_script(*, nonce: str, os_: OperatingSystem) -> str:
     return (
         f"{_preamble(nonce)}"
         "export DEBIAN_FRONTEND=noninteractive\n"
+        f"{_hold_storage_key()}"
+        'stop() { report "$1"; exit 1; }\n'
+        f"{_refuse_superseded(recorded_at)}"
         f"if systemctl cat {AGENT_UNIT} >/dev/null 2>&1; then\n"
         f"  systemctl disable --now {AGENT_UNIT}\n"
         "fi\n"
         f"rm -f -- {DROP_IN_PATH} {files}\n"
+        f"{_storage_key_leftovers()}"
         f"for dir in {DROP_IN_PATH.parent} {group_dir.parent}; do\n"
         '  if [ -d "$dir" ]; then rmdir --ignore-fail-on-non-empty -- "$dir"; fi\n'
         "done\n"
@@ -1971,7 +2258,14 @@ def _wait_or_kill(limit_s: int) -> str:
     )
 
 
-def _run_query(name: str, query: str, unread: StepReport, *, env: str = "") -> str:
+def _run_query(
+    name: str,
+    query: str,
+    unread: StepReport,
+    *,
+    env: str = "",
+    limit_s: int | None = None,
+) -> str:
     """Return the bash that runs one fixed query in ``mongosh`` with the agent's string.
 
     The query is written to ``$work/<name>.js`` and writes its result to
@@ -1985,11 +2279,24 @@ def _run_query(name: str, query: str, unread: StepReport, *, env: str = "") -> s
     :param unread: The report when ``mongosh`` fails or the query wrote nothing.
     :param env: More ``NAME=value`` assignments, each followed by a space, for the
         ``mongosh`` process alone.
+    :param limit_s: After how many seconds to kill ``mongosh``, or ``None`` to leave it to
+        the step's own limit.
     :return: Bash reporting ``unread`` and stopping when the query wrote nothing.
     """
+    command = _query_command(name, env=env)
+    if limit_s is not None:
+        return (
+            f"{_write_query(name, query)}"
+            f"{command} &\n"
+            f"{_wait_or_kill(limit_s)}"
+            f'if [ "$rc" -ne 0 ] || [ ! -s "$work/{name}.json" ]; then\n'
+            f"  report {unread}\n"
+            "  exit 1\n"
+            "fi\n"
+        )
     return (
         f"{_write_query(name, query)}"
-        f"if ! {_query_command(name, env=env)} "
+        f"if ! {command} "
         f'|| [ ! -s "$work/{name}.json" ]; then\n'
         f"  report {unread}\n"
         "  exit 1\n"
@@ -2702,8 +3009,9 @@ def _backup_head(nonce: str, connection: str | None = None, first: str = "") -> 
     :return: The preamble, bash's own temporary files moved to the private directory,
         ``uri`` read, and the functions that print what ``pbm`` answered. ``section``
         prints a file between two reports, withholding one that holds the connection
-        string or, from :data:`_WITHHELD_PASSWORD_MIN` characters on, its password, and one
-        that was not searched for both to its end, and cutting one at :data:`_OUTPUT_MAX`
+        string, one of ``key_halves`` or, from :data:`_WITHHELD_PASSWORD_MIN` characters
+        on, the password, as they are or as ``pbm`` writes them in JSON, and one that was
+        not searched for all of them to its end, and cutting one at :data:`_OUTPUT_MAX`
         bytes. ``answer`` takes a ``pbm`` command's exit status and the first key of the
         document it prints, and prints both its streams reduced: of stdout, the document
         ending its last line, which is all ``-o json`` promises, when it starts with that
@@ -2721,10 +3029,18 @@ def _backup_head(nonce: str, connection: str | None = None, first: str = "") -> 
         "password=${uri#*://}\n"
         "password=${password%%@*}\n"
         "password=${password#*:}\n"
+        "key_halves=()\n"
         "withheld() {\n"
-        "  printf '%s\\n' \"$uri\" || return\n"
+        '  local half secrets=("${key_halves[@]}")\n'
         f'  if [ "${{#password}}" -ge {_WITHHELD_PASSWORD_MIN} ]; then '
-        "printf '%s\\n' \"$password\"; fi\n"
+        'secrets+=("$password"); fi\n'
+        "  printf '%s\\n' \"$uri\" || return\n"
+        '  for half in "${secrets[@]}"; do\n'
+        "    printf '%s\\n' \"$half\" || return\n"
+        "    half=${half//&/'\\u0026'}\n"
+        "    half=${half//</'\\u003c'}\n"
+        "    printf '%s\\n' \"${half//>/'\\u003e'}\" || return\n"
+        "  done\n"
         "}\n"
         "section() {\n"
         "  local found=\n"
@@ -2897,17 +3213,114 @@ def build_backup_start_script(*, nonce: str) -> str:
     )
 
 
-def _read_archive() -> str:
+def _read_loaded_key() -> str:
+    """Return the bash functions that read the storage key pbm-agent's drop-in loads.
+
+    :return: Bash defining ``read_loaded_key``, which sets ``setting`` to the drop-in's
+        line that loads the key, empty when it loads none, and ``loaded`` to the key's
+        text, empty when it cannot be read; and ``split_key``, which has ``withheld``
+        name both halves of ``loaded``, and fails when one is missing.
+    """
+    readers = {
+        ConnectionFileForm.ENCRYPTED: "systemd-creds decrypt "
+        f'--name={_STORAGE_CREDENTIAL_NAME} "$path" -',
+        ConnectionFileForm.LOAD_CREDENTIAL: 'cat -- "$path"',
+    }
+    forms = "".join(
+        f"    *{setting}={_STORAGE_CREDENTIAL_NAME}:*)\n"
+        f"      path={STORAGE_CREDENTIAL_PATHS[form]}\n"
+        f"      setting={setting}={_STORAGE_CREDENTIAL_NAME}:$path\n"
+        f"      loaded=$({readers[form]} 2>/dev/null) || loaded= ;;\n"
+        for form, setting in _STORAGE_KEY_SETTINGS.items()
+    )
+    return (
+        "read_loaded_key() {\n"
+        "  local path\n"
+        "  setting='' loaded=''\n"
+        f"  case $(cat -- {STORAGE_DROP_IN_PATH} 2>/dev/null) in\n"
+        f"{forms}"
+        "  esac\n"
+        "}\n"
+        "split_key() {\n"
+        "  local name half\n"
+        "  for name in aws_access_key_id aws_secret_access_key; do\n"
+        '    half=${loaded#*"$name="}\n'
+        '    if [ "$half" = "$loaded" ]; then return 1; fi\n'
+        "    half=${half%%$'\\n'*}\n"
+        '    if [ -z "$half" ]; then return 1; fi\n'
+        '    key_halves+=("$half")\n'
+        "  done\n"
+        "}\n"
+    )
+
+
+def _read_archive(nonce: str) -> str:
     """Return the bash that has ``pbm`` describe ``$1`` with its files' namespaces.
 
+    ``pbm`` opens the storage itself for that. Where PMM keeps a storage key on the
+    member, ``pbm`` runs in a transient unit as pbm-agent's user, to which systemd hands
+    the key as it does to pbm-agent, so no file is left when the step is killed. The unit
+    reads the connection string from its standard input, as systemd shows a unit's
+    variables to anyone.
+
+    :param nonce: The dispatch's nonce, which names the unit.
     :return: Bash leaving what ``pbm`` printed in ``$work/pbm.out`` and
         ``$work/pbm.err`` and its exit status in ``rc``, that of a killed command when
-        it did not end in :data:`_ARCHIVE_READ_WAIT_S` seconds.
+        it did not end in :data:`_ARCHIVE_READ_WAIT_S` seconds. It fails and leaves both
+        files empty when the key cannot be read, or changed meanwhile, as the output is
+        searched for it.
     """
+    variables = " ".join((*_UNSET_KEY_VARIABLES, *_UNSET_ROLE_VARIABLES))
+    unit_command = (
+        "IFS= read -r PBM_MONGODB_URI; export PBM_MONGODB_URI; "
+        "export AWS_SHARED_CREDENTIALS_FILE="
+        f'"$CREDENTIALS_DIRECTORY/{_STORAGE_CREDENTIAL_NAME}"; '
+        'exec pbm describe-backup "$1" --with-collections -o json </dev/null'
+    )
+    properties = " ".join(
+        f"-p {setting}"
+        for setting in (
+            '"User=${user:-root}"',
+            "PrivateMounts=yes",
+            "UMask=0077",
+            "LimitCORE=0",
+            f"RuntimeMaxSec={_ARCHIVE_READ_WAIT_S}",
+            '"$setting"',
+            "Environment=AWS_CONFIG_FILE=/dev/null",
+            shlex.quote(f"UnsetEnvironment={variables}"),
+        )
+    )
     return (
-        'PBM_MONGODB_URI=$uri pbm describe-backup "$1" --with-collections -o json '
+        f"{_read_loaded_key()}"
+        f"unit=pmm-pbm-read-{nonce}\n"
+        "read_loaded_key\n"
+        "used=$loaded\n"
+        'if [ -z "$setting" ]; then\n'
+        '  PBM_MONGODB_URI=$uri pbm describe-backup "$1" --with-collections -o json '
         '</dev/null >"$work/pbm.out" 2>"$work/pbm.err" &\n'
+        "elif split_key; then\n"
+        f"  user=$(systemctl show -p User --value {AGENT_UNIT}) || user=\n"
+        '  systemctl stop "$unit" 2>/dev/null || true\n'
+        "  # shellcheck disable=SC2016  # the unit's shell expands it\n"
+        "  printf '%s\\n' \"$uri\" |\n"
+        '    systemd-run --quiet --pipe --wait --collect --unit="$unit" '
+        f'{properties} /bin/sh -c {shlex.quote(unit_command)} sh "$1" '
+        '>"$work/pbm.out" 2>"$work/pbm.err" &\n'
+        "else\n"
+        '  : >"$work/pbm.out"\n'
+        '  : >"$work/pbm.err"\n'
+        "  (exit 1) &\n"
+        "fi\n"
         f"{_wait_or_kill(_ARCHIVE_READ_WAIT_S)}"
+        'if [ -n "$setting" ]; then\n'
+        '  systemctl kill -s KILL "$unit" 2>/dev/null || true\n'
+        "fi\n"
+        "read_loaded_key\n"
+        'if [ "$loaded" != "$used" ]; then\n'
+        '  : >"$work/pbm.out"\n'
+        '  : >"$work/pbm.err"\n'
+        "  rc=1\n"
+        "fi\n"
     )
 
 
@@ -2928,7 +3341,7 @@ def build_describe_backup_script(
     describe = _run_pbm('describe-backup "$1"', "name")
     if with_namespaces:
         describe = (
-            f"{_read_archive()}"
+            f"{_read_archive(nonce)}"
             f'if [ "$rc" -eq 0 ] && [ "$(stat -c %s "$work/pbm.out")" -lt {_OUTPUT_MAX} ]; '
             "then\n"
             'answer "$rc" name\n'
@@ -2981,7 +3394,7 @@ def build_manifest_script(
         f"{_backup_head(nonce)}"
         f"{_require_mongosh()}"
         f"{_name_backup(name)}"
-        f"{_read_archive()}"
+        f"{_read_archive(nonce)}"
         'answer "$rc" name\n'
         f"{query}"
         f'section "$work/manifest.json" {StepReport.MANIFEST_BEGIN} '
@@ -3056,6 +3469,7 @@ _QUERY_STOPS: Mapping[str, StepReport] = {
         StepReport.RESTORE_STARTED,
         StepReport.WITHDRAW_UNSUPPORTED,
         StepReport.WITHDRAW_FAILED,
+        StepReport.PBM_BUSY,
         StepReport.PBM_BUSY_ELSEWHERE,
         StepReport.WRITE_BLOCK_UNAVAILABLE,
         StepReport.WRITE_BLOCK_FAILED,
@@ -3064,29 +3478,33 @@ _QUERY_STOPS: Mapping[str, StepReport] = {
 }
 
 
-def _ask(query: str, *, env: str = "") -> str:
+def _ask(query: str, *, env: str = "", limit_s: int | None = None) -> str:
     """Return the bash that runs a restore step's query and stops on its word.
 
     :param query: The query, one ending with :data:`_ANSWER_TAIL`.
     :param env: As :func:`_run_query` takes it.
+    :param limit_s: As :func:`_run_query` takes it.
     :return: Bash that leaves the query's document in ``$work/restore.json``.
     """
-    return (
-        f"{_run_query('restore', query, StepReport.CLUSTER_UNREADABLE, env=env)}"
-        f"{_stop_on('restore', _QUERY_STOPS)}"
+    run = _run_query(
+        "restore", query, StepReport.CLUSTER_UNREADABLE, env=env, limit_s=limit_s
     )
+    return f"{run}{_stop_on('restore', _QUERY_STOPS)}"
 
 
-def _ask_ready(query: str, settled_commands: Sequence[str]) -> str:
+def _ask_ready(
+    query: str, settled_commands: Sequence[str], *, limit_s: int | None = None
+) -> str:
     """Return the bash that goes on only when a query found nothing in the way.
 
     :param query: The query, one that writes :data:`_READY`.
     :param settled_commands: The ids of the commands without a record to pass over.
+    :param limit_s: As :func:`_run_query` takes it.
     :return: The bash.
     """
     settled = shlex.quote(",".join(settled_commands))
     return (
-        f"{_ask(query, env=f'{_QUERY_SETTLED_VAR}={settled} ')}"
+        f"{_ask(query, env=f'{_QUERY_SETTLED_VAR}={settled} ', limit_s=limit_s)}"
         f'if ! grep -qx {_READY} "$work/restore.json"; then\n'
         f"  report {StepReport.CLUSTER_UNREADABLE}\n"
         "  exit 1\n"
@@ -3253,6 +3671,30 @@ def build_write_block_script(
     )
 
 
+def build_clean_records_script(*, nonce: str, action: PbmRecordsAction) -> str:
+    """Render the ``clean_pbm_records`` step's body.
+
+    :param nonce: The dispatch's nonce.
+    :param action: What to do.
+    :return: The body, reading its login's connection string from :data:`CREDENTIAL_VAR`.
+        After a clean-up that left a key it reports :attr:`StepReport.SECRETS_LEFT`,
+        behind the counts.
+    """
+    unfinished = (
+        'if grep -q \'"left":[1-9]\' "$work/restore.json"; then\n'
+        f"  report {StepReport.SECRETS_LEFT}\n"
+        "  exit 1\n"
+        "fi\n"
+    )
+    return (
+        f"{_backup_head(nonce, f'uri=${CREDENTIAL_VAR}\n')}"
+        f"{_require_mongosh()}"
+        f"{_ask(_CLEAN_RECORDS_QUERY, env=f'{_QUERY_ACTION_VAR}={action} ')}"
+        f"{_ANSWER_SECTION}"
+        f"{unfinished if action is PbmRecordsAction.CLEAN else ''}"
+    )
+
+
 def build_users_upsert_script(
     *, nonce: str, username: str, roles: Sequence[RoleGrant], roles_mode: RolesMode
 ) -> str:
@@ -3365,16 +3807,60 @@ def _agent_process() -> str:
     )
 
 
+def _restart_agent() -> str:
+    """Return the bash function that replaces the agent ``read_agent`` just found.
+
+    It kills the agent with ``SIGKILL``, which ends a frozen process without letting it go
+    on, where a plain restart would wake it first.
+
+    :return: Bash defining ``restart_agent``, to be called where its failure is handled,
+        after the functions of :func:`_agent_process`. It fails unless that process is gone
+        and the unit keeps another one, started later, for :data:`_AGENT_SETTLE_S` seconds,
+        with no pbm-agent beside it, and leaves the killed one in ``previous`` and when it
+        had started in ``previous_started``.
+    """
+    return (
+        "restart_agent() {\n"
+        "  local i settled previous_order=$order previous_ticks\n"
+        "  previous=$pid\n"
+        "  # shellcheck disable=SC2034  # only the restart step reports it\n"
+        "  previous_started=$started\n"
+        '  previous_ticks=$(ticks "$previous")\n'
+        '  if [ "$previous" -ne 0 ]; then\n'
+        f"    systemctl kill -s SIGKILL {AGENT_UNIT} >/dev/null 2>&1 || true\n"
+        f"    for ((i = 0; i < {_AGENT_KILL_WAIT_S}; i++)); do\n"
+        '      if [ "$(ticks "$previous")" != "$previous_ticks" ]; then break; fi\n'
+        "      sleep 1\n"
+        "    done\n"
+        '    if [ "$(ticks "$previous")" = "$previous_ticks" ]; then return 1; fi\n'
+        "  fi\n"
+        f"  systemctl reset-failed {AGENT_UNIT} >/dev/null 2>&1 || true\n"
+        f"  systemctl start --no-block {AGENT_UNIT} >/dev/null 2>&1 || true\n"
+        f"  for ((i = 0; i < {_AGENT_START_WAIT_S}; i++)); do\n"
+        '    if replaced "$previous_order"; then break; fi\n'
+        "    sleep 1\n"
+        "  done\n"
+        '  replaced "$previous_order" || return 1\n'
+        "  settled=$pid\n"
+        f"  sleep {_AGENT_SETTLE_S}\n"
+        '  replaced "$previous_order" && [ "$pid" = "$settled" ] || return 1\n'
+        "  count_others\n"
+        '  [ "$others" -eq 0 ]\n'
+        "}\n"
+        "replaced() {\n"
+        '  read_agent && [ "$state" = active:running ] && [ "$pid" -ne 0 ] '
+        '&& [ -n "$started" ] && [ "$order" -gt "$1" ]\n'
+        "}\n"
+    )
+
+
 def build_agent_restart_script(
     *, nonce: str, action: PbmAgentAction, settled_commands: Sequence[str]
 ) -> str:
     """Render the ``pbm_agent_restart`` step's body.
 
     A reading asks systemd alone. A restart first asks the primary whether it may
-    (:data:`_RESTART_READY_QUERY`), then kills the agent with ``SIGKILL``, which ends a
-    frozen process without letting it go on, where a plain restart would wake it first.
-    It counts only when that process is gone and the unit keeps another one, started
-    later, for :data:`_AGENT_SETTLE_S` seconds, with no pbm-agent beside it.
+    (:func:`_restart_ready_query`), then replaces the agent (:func:`_restart_agent`).
 
     :param nonce: The dispatch's nonce.
     :param action: What to do.
@@ -3382,48 +3868,26 @@ def build_agent_restart_script(
     :return: The body.
     """
     restart = action is PbmAgentAction.RESTART
+    ready_query = _restart_ready_query(StepReport.PBM_BUSY_ELSEWHERE)
     head = (
         f"{_backup_head(nonce)}"
         f"{_require_mongosh()}"
-        f"{_ask_ready(_RESTART_READY_QUERY, settled_commands)}"
+        f"{_ask_ready(ready_query, settled_commands)}"
         if restart
         else _preamble(nonce)
     )
     replace = (
-        "previous=$pid previous_started=$started previous_order=$order\n"
-        'previous_ticks=$(ticks "$previous")\n'
-        f"not_restarted() {{ report {StepReport.AGENT_NOT_RESTARTED}; exit 1; }}\n"
-        'if [ "$previous" -ne 0 ]; then\n'
-        f"  systemctl kill -s SIGKILL {AGENT_UNIT} >/dev/null 2>&1 || true\n"
-        f"  for ((i = 0; i < {_AGENT_KILL_WAIT_S}; i++)); do\n"
-        '    if [ "$(ticks "$previous")" != "$previous_ticks" ]; then break; fi\n'
-        "    sleep 1\n"
-        "  done\n"
-        '  if [ "$(ticks "$previous")" = "$previous_ticks" ]; then not_restarted; fi\n'
+        "if ! restart_agent; then\n"
+        f"  report {StepReport.AGENT_NOT_RESTARTED}\n"
+        "  exit 1\n"
         "fi\n"
-        f"systemctl reset-failed {AGENT_UNIT} >/dev/null 2>&1 || true\n"
-        f"systemctl start --no-block {AGENT_UNIT} >/dev/null 2>&1 || true\n"
-        "replaced() {\n"
-        '  read_agent && [ "$state" = active:running ] && [ "$pid" -ne 0 ] '
-        '&& [ -n "$started" ] && [ "$order" -gt "$previous_order" ]\n'
-        "}\n"
-        f"for ((i = 0; i < {_AGENT_START_WAIT_S}; i++)); do\n"
-        "  if replaced; then break; fi\n"
-        "  sleep 1\n"
-        "done\n"
-        "replaced || not_restarted\n"
-        "settled=$pid\n"
-        f"sleep {_AGENT_SETTLE_S}\n"
-        "replaced || not_restarted\n"
-        'if [ "$pid" != "$settled" ]; then not_restarted; fi\n'
-        "count_others\n"
-        'if [ "$others" -ne 0 ]; then not_restarted; fi\n'
         if restart
         else "previous=0 previous_started=\ncount_others\n"
     )
     return (
         f"{head}"
         f"{_agent_process()}"
+        f"{_restart_agent() if restart else ''}"
         "read_agent\n"
         f"{replace}"
         "number() { case $1 in '' | 0) printf null ;; *) printf '%s' \"$1\" ;; esac; }\n"
@@ -3436,4 +3900,681 @@ def build_agent_restart_script(
         '"$(number "$pid")" "$(number "$started")" "$others" "$foreign" "$(date +%s)" '
         '"$(number "$previous")" "$(number "$previous_started")"\n'
         f"report {StepReport.RESULT_END}\n"
+    )
+
+
+#: Goes before a function that only some of the storage key actions run.
+_SOME_ACTIONS = "# shellcheck disable=SC2317,SC2329  # not every action runs it\n"
+#: How far a kept time may be ahead of the member's clock and still count, in seconds.
+_CLOCK_SKEW_MAX_S = 3600
+#: The names of the files in :data:`STORAGE_KEY_PREVIOUS_DIR`.
+_KEPT_CREDENTIAL = "credential"
+_KEPT_DROP_IN = "drop-in"
+_KEPT_VARIABLES = "variables"
+_KEPT_RECORD = "record"
+
+
+def _hold_storage_key() -> str:
+    """Return the bash that keeps every other step off the member's storage key.
+
+    :return: Bash holding a lock until the script and what it started are gone, however
+        they end, and reporting :attr:`StepReport.STEP_RUNNING` and stopping when another
+        step keeps it for longer than :data:`_LOCK_WAIT_S` seconds.
+    """
+    return (
+        f"if ! {{ exec {{lock}}>>{_STORAGE_KEY_LOCK}; }} 2>/dev/null "
+        f'|| ! flock -w {_LOCK_WAIT_S} "$lock"; then\n'
+        f"  report {StepReport.STEP_RUNNING}\n"
+        "  exit 1\n"
+        "fi\n"
+    )
+
+
+def _refuse_superseded(recorded_at: int) -> str:
+    """Return the bash that stops a step older than the last one that ran on the key.
+
+    A step whose operation was given up may still start late. By then a newer one may have
+    stored another key, or removed it or PBM, and this step knows nothing of that.
+
+    :param recorded_at: When PMM Extensions recorded the step, in Unix milliseconds. A
+        repeat of the same dispatch has the same time.
+    :return: Bash, to be run with the lock of :func:`_hold_storage_key` and a function
+        ``stop`` that reports ``$1`` and ends the step. It keeps the time in
+        :data:`_STORAGE_KEY_ORDER`. A kept time too far ahead of the member's clock, as of
+        a server whose clock was wrong, does not count. A server's clock that was set back
+        by less makes newer steps look older until it has caught up.
+    """
+    parents = f"{_STORAGE_KEY_ORDER.parent.parent} {_STORAGE_KEY_ORDER.parent}"
+    return (
+        f"order_file={_STORAGE_KEY_ORDER} recorded_at={recorded_at} last_recorded=\n"
+        'if [ -f "$order_file" ]; then read -r last_recorded <"$order_file" || true; fi\n'
+        "case $last_recorded in '' | *[!0-9]*) last_recorded=0 ;; esac\n"
+        'if [ "$last_recorded" -gt "$recorded_at" ] && '
+        f'[ "$last_recorded" -le "$((($(date +%s) + {_CLOCK_SKEW_MAX_S}) * 1000))" ]; '
+        "then\n"
+        f"  stop {StepReport.SUPERSEDED}\n"
+        "fi\n"
+        f"for directory in {parents}; do\n"
+        '  [ -d "$directory" ] || install -d -m 0700 -o root -g root "$directory" '
+        f"2>/dev/null || stop {StepReport.WRITE_FAILED}\n"
+        "done\n"
+        f'if ! {{ printf \'%s\\n\' "$recorded_at" >"$order_file{_STAGING_SUFFIX}" '
+        f'&& sync -- "$order_file{_STAGING_SUFFIX}" '
+        f'&& mv -f -- "$order_file{_STAGING_SUFFIX}" "$order_file" '
+        '&& sync -- "${order_file%/*}"; } 2>/dev/null; then\n'
+        f'  rm -f -- "$order_file{_STAGING_SUFFIX}" 2>/dev/null || true\n'
+        f"  stop {StepReport.WRITE_FAILED}\n"
+        "fi\n"
+    )
+
+
+def _storage_key_texts() -> str:
+    """Return the bash functions that print what the files around a storage key hold.
+
+    :return: Bash defining ``variables_text``, the variables for the id ``$1``, and
+        ``drop_in_text``, the drop-in that loads the key in the form ``$1``.
+    """
+    variables = " ".join(
+        shlex.quote(f"{name}={value}") for name, value in _STORAGE_VARIABLES.items()
+    )
+    drop_ins = "".join(
+        f"    {form}) printf '%s\\n' {_storage_drop_in(form)} ;;\n"
+        for form in _STORAGE_KEY_SETTINGS
+    )
+    return (
+        f"variables_text() {{ printf '%s\\n' {variables} \"{_KEY_REF_VAR}=$1\"; }}\n"
+        f"{_SOME_ACTIONS}"
+        "drop_in_text() {\n"
+        "  case $1 in\n"
+        f"{drop_ins}"
+        "  esac\n"
+        "}\n"
+    )
+
+
+def _storage_drop_in(form: ConnectionFileForm) -> str:
+    """Return the lines of the drop-in that loads a storage key, as shell words.
+
+    :param form: How the key is stored.
+    :return: The lines. The variables come from a file, as any later file wins over an
+        ``Environment=``, and the agent does not start without it.
+    """
+    path = STORAGE_CREDENTIAL_PATHS[form]
+    return shlex.join(
+        [
+            "[Service]",
+            f"UnsetEnvironment={' '.join(_UNSET_KEY_VARIABLES)}",
+            f"UnsetEnvironment={' '.join(_UNSET_ROLE_VARIABLES)}",
+            f"EnvironmentFile={STORAGE_VARIABLES_PATH}",
+            f"{_STORAGE_KEY_SETTINGS[form]}={_STORAGE_CREDENTIAL_NAME}:{path}",
+        ]
+    )
+
+
+def _stored_storage_key() -> str:
+    """Return the bash functions that read and remove a storage key's files.
+
+    :return: Bash defining ``same``, whether the file ``$1`` holds the text ``$2`` and a
+        line's end; ``read_stored``, which sets ``stored`` to the form of the key in use,
+        that the drop-in names or else that there is, ``stored_text`` to its text with an
+        ``x`` after it, so that a missing line's end counts, and ``ref`` to the id in its
+        first line, each empty when there is none; ``read_record``, which sets
+        ``kept_ref``, ``kept_storage`` and ``kept_operation``; and ``keep_only``, which
+        removes the key in every form but ``$1`` and what an interrupted write left.
+    """
+    settings = "".join(
+        f"    *{setting}={_STORAGE_CREDENTIAL_NAME}:*) found={form} ;;\n"
+        for form, setting in _STORAGE_KEY_SETTINGS.items()
+    )
+    unused = STORAGE_CREDENTIAL_PATHS[ConnectionFileForm.GROUP_FILE]
+    return (
+        f"{_SOME_ACTIONS}"
+        'same() { [[ $(cat -- "$1" 2>/dev/null && printf x) == "$2"$\'\\n\'x ]]; }\n'
+        "form_of() {\n"
+        '  case $(cat -- "$1" 2>/dev/null) in\n'
+        f"{settings}"
+        "    *) found= ;;\n"
+        "  esac\n"
+        "}\n"
+        "text_of() {\n"
+        f'  if [ "$1" = {ConnectionFileForm.ENCRYPTED} ]; then\n'
+        f"    systemd-creds decrypt --name={_STORAGE_CREDENTIAL_NAME} "
+        '"${paths[$1]}" - 2>/dev/null\n'
+        "  else\n"
+        '    cat -- "${paths[$1]}" 2>/dev/null\n'
+        "  fi\n"
+        "}\n"
+        "read_stored() {\n"
+        "  local other found hex='[0-9a-f]' re\n"
+        "  re=\"^# pmm-key-ref ($hex{8}(-$hex{4}){3}-$hex{12})\"$'\\n'\n"
+        "  stored_text='' ref=''\n"
+        '  form_of "$drop_in"\n'
+        "  stored=$found\n"
+        '  if [ -z "$stored" ] || [ ! -f "${paths[$stored]}" ]; then\n'
+        '    for other in "${!paths[@]}" "$form"; do\n'
+        '      if [ -f "${paths[$other]}" ]; then stored=$other; fi\n'
+        "    done\n"
+        "  fi\n"
+        '  if [ -n "$stored" ]; then\n'
+        '    stored_text=$(text_of "$stored" && printf x) || stored_text=\n'
+        "  fi\n"
+        "  if [[ $stored_text =~ $re ]]; then ref=${BASH_REMATCH[1]}; fi\n"
+        "}\n"
+        "read_record() {\n"
+        "  local name value\n"
+        "  kept_ref='' kept_storage='' kept_operation=''\n"
+        "  while IFS='=' read -r name value; do\n"
+        "    case $name in\n"
+        "      key_ref) kept_ref=$value ;;\n"
+        "      storage_id) kept_storage=$value ;;\n"
+        "      operation_id) kept_operation=$value ;;\n"
+        "    esac\n"
+        f'  done 2>/dev/null <"$kept/{_KEPT_RECORD}" || true\n'
+        "}\n"
+        "remove_unfinished() {\n"
+        '  rm -f -- "${unfinished[@]}" 2>/dev/null '
+        f'&& rm -rf -- "$kept{_STAGING_SUFFIX}" 2>/dev/null\n'
+        "}\n"
+        "keep_only() {\n"
+        f"  local other unneeded=({unused})\n"
+        '  for other in "${!paths[@]}"; do\n'
+        '    if [ "$other" != "$1" ]; then unneeded+=("${paths[$other]}"); fi\n'
+        "  done\n"
+        '  rm -f -- "${unneeded[@]}" 2>/dev/null && remove_unfinished\n'
+        "}\n"
+    )
+
+
+def _storage_key_proofs() -> str:
+    """Return the bash functions that prove which storage key pbm-agent uses.
+
+    Both read the process systemd names, and systemd again afterwards, so that only one
+    process counts. Nothing of the key leaves the shell: the text that the process loaded
+    is compared by bash itself, which starts no other process with it.
+
+    :return: Bash defining ``uses_key``, whether the agent loaded the text ``$1``, which
+        ends with an ``x``, and has exactly the variables for the id ``$2``; ``uses_none``,
+        whether it has nothing of a key of PMM's; and ``check_storage``, which sets
+        ``storage`` to what the agent reports of it, by a heartbeat at least ``$1`` seconds
+        newer than the call (:data:`_STORAGE_QUERY`).
+    """
+    expected = "".join(
+        f"      {shlex.quote(f'{name}={value}')}) seen+='{number}' ;;\n"
+        for number, (name, value) in enumerate(_STORAGE_VARIABLES.items(), start=1)
+    )
+    refused = " | ".join(
+        f"{name}=*"
+        for name in (
+            *_STORAGE_VARIABLES,
+            _KEY_REF_VAR,
+            *_UNSET_KEY_VARIABLES,
+            *_UNSET_ROLE_VARIABLES,
+        )
+    )
+    return (
+        "read_process() {\n"
+        '  read_agent && [ "$state" = active:running ] && [ "$pid" -ne 0 ] || return 1\n'
+        "  first=$pid first_order=$order entries=()\n"
+        "  mapfile -d '' -t entries 2>/dev/null <\"/proc/$first/environ\" || return 1\n"
+        '  [ "${#entries[@]}" -gt 0 ]\n'
+        "}\n"
+        "same_process() {\n"
+        '  read_agent && [ "$state" = active:running ] && [ "$pid" = "$first" ] '
+        '&& [ "$order" = "$first_order" ]\n'
+        "}\n"
+        "uses_key() {\n"
+        "  local entry first first_order entries seen='' loaded_text\n"
+        "  read_process || return 1\n"
+        '  for entry in "${entries[@]}"; do\n'
+        "    case $entry in\n"
+        f"{expected}"
+        f"      \"{_KEY_REF_VAR}=$2\") seen+='0' ;;\n"
+        f"      {refused}) return 1 ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  case $seen in 012 | 021 | 102 | 120 | 201 | 210) ;; *) return 1 ;; esac\n"
+        '  loaded_text=$(cat -- "/proc/$first/root$loaded" 2>/dev/null && printf x) '
+        "|| return 1\n"
+        '  [[ $loaded_text == "$1" ]] && same_process\n'
+        "}\n"
+        f"{_SOME_ACTIONS}"
+        "uses_none() {\n"
+        "  local entry first first_order entries\n"
+        "  read_process || return 1\n"
+        '  for entry in "${entries[@]}"; do\n'
+        f'    case $entry in {_KEY_REF_VAR}=* | *"$loaded"*) return 1 ;; esac\n'
+        "  done\n"
+        '  [ -d "/proc/$first/root/run" ] && [ ! -e "/proc/$first/root$loaded" ] '
+        "&& same_process\n"
+        "}\n"
+        f"{_write_query('storage', _STORAGE_QUERY)}"
+        "check_storage() {\n"
+        "  local rc pid alive\n"
+        '  rm -f -- "$work/storage.json"\n'
+        f"  {_query_command('storage', env=f'{_QUERY_SINCE_VAR}=$1 ')} &\n"
+        f"{_wait_or_kill(_STORAGE_READ_MAX_S)}"
+        '  storage=$(cat -- "$work/storage.json" 2>/dev/null) || storage=\n'
+        "}\n"
+    )
+
+
+def _storage_key_changes() -> str:
+    """Return the bash functions that put a storage key in place, keep one and bring it back.
+
+    Every file is written beside its place, brought to the disk and renamed, the credential
+    first and the drop-in last, as the agent does not start with a drop-in whose credential
+    is missing. A key is copied on the member as it is stored, never in clear on ``/run``.
+
+    :return: Bash defining ``put_in_place``, which renames the variables and the drop-in;
+        ``reload_agent``, which restarts the agent with them; ``keep_stored``, which makes
+        :data:`STORAGE_KEY_PREVIOUS_DIR` hold the key PMM last proved, when the member has
+        it, and never one that was not; ``may_put_back``, whether that key may come back,
+        so only for the same storage; and ``put_back``, which leaves in ``returned`` how
+        the storage took it, and sets ``overridden`` when it fails as the new process does
+        not use that key.
+    """
+    suffix = _STAGING_SUFFIX
+    return (
+        "put_in_place() {\n"
+        f'  mv -f -- "$variables{suffix}" "$variables" 2>/dev/null '
+        f'&& mv -f -- "$drop_in{suffix}" "$drop_in" 2>/dev/null '
+        '&& sync -- "${drop_in%/*}" "${paths[$1]%/*}" 2>/dev/null\n'
+        "}\n"
+        "reload_agent() { systemctl daemon-reload && read_agent && restart_agent; }\n"
+        f"{_SOME_ACTIONS}"
+        "write_record() {\n"
+        '  printf \'key_ref=%s\\nstorage_id=%s\\noperation_id=%s\\n\' "$1" "$storage_id" '
+        '"$operation_id" >"$2" 2>/dev/null && sync -- "$2" 2>/dev/null\n'
+        "}\n"
+        f"{_SOME_ACTIONS}"
+        "keep_stored() {\n"
+        '  if [ -e "$kept" ]; then\n'
+        "    read_record\n"
+        '    if [ "$kept_operation" = "$operation_id" ]; then return 0; fi\n'
+        '    if [ -n "$expected_ref" ] && [ "$kept_ref" = "$expected_ref" ] '
+        '&& [ "$kept_storage" = "$storage_id" ]; then\n'
+        f'      write_record "$kept_ref" "$kept/{_KEPT_RECORD}{suffix}" '
+        f'&& mv -f -- "$kept/{_KEPT_RECORD}{suffix}" "$kept/{_KEPT_RECORD}" 2>/dev/null\n'
+        "      return\n"
+        "    fi\n"
+        "  fi\n"
+        "  read_stored\n"
+        '  if [ -z "$expected_ref" ] || [ "$ref" != "$expected_ref" ]; then\n'
+        '    rm -rf -- "$kept" 2>/dev/null\n'
+        "    return\n"
+        "  fi\n"
+        f'  mkdir -m 0700 -- "$kept{suffix}" 2>/dev/null '
+        f'&& cp -- "${{paths[$stored]}}" "$kept{suffix}/{_KEPT_CREDENTIAL}" 2>/dev/null '
+        f'&& {{ drop_in_text "$stored" >"$kept{suffix}/{_KEPT_DROP_IN}"; }} 2>/dev/null '
+        f'&& {{ variables_text "$ref" >"$kept{suffix}/{_KEPT_VARIABLES}"; }} 2>/dev/null '
+        f'&& write_record "$ref" "$kept{suffix}/{_KEPT_RECORD}" '
+        f'&& sync -- "$kept{suffix}"/* "$kept{suffix}" 2>/dev/null '
+        '&& rm -rf -- "$kept" 2>/dev/null '
+        f'&& mv -T -- "$kept{suffix}" "$kept" 2>/dev/null '
+        '&& sync -- "${kept%/*}" 2>/dev/null || return 1\n'
+        "  # shellcheck disable=SC2034  # only a change of the key reads it\n"
+        "  made=yes\n"
+        "}\n"
+        "may_put_back() {\n"
+        '  [ -n "$expected_ref" ] && [ -d "$kept" ] || return 1\n'
+        "  read_record\n"
+        '  [ "$kept_ref" = "$expected_ref" ] && [ "$kept_storage" = "$storage_id" ]\n'
+        "}\n"
+        "put_back() {\n"
+        "  local found path\n"
+        f'  form_of "$kept/{_KEPT_DROP_IN}"\n'
+        '  [ -n "$found" ] || return 1\n'
+        "  path=${paths[$found]}\n"
+        "  remove_unfinished "
+        '&& install -d -m 0700 -o root -g root "${path%/*}" 2>/dev/null '
+        f'&& cp -- "$kept/{_KEPT_CREDENTIAL}" "$path{suffix}" 2>/dev/null '
+        f'&& cp -- "$kept/{_KEPT_VARIABLES}" "$variables{suffix}" 2>/dev/null '
+        f'&& cp -- "$kept/{_KEPT_DROP_IN}" "$drop_in{suffix}" 2>/dev/null '
+        f'&& chmod 0600 -- "$path{suffix}" '
+        f'&& chmod 0644 -- "$variables{suffix}" "$drop_in{suffix}" '
+        f'&& sync -- "$path{suffix}" "$variables{suffix}" "$drop_in{suffix}" 2>/dev/null '
+        f'&& mv -f -- "$path{suffix}" "$path" 2>/dev/null '
+        '&& put_in_place "$found" && reload_agent || return 1\n'
+        "  read_stored\n"
+        '  [ "$stored" = "$found" ] && [ "$ref" = "$expected_ref" ] || return 1\n'
+        '  if ! uses_key "$stored_text" "$ref"; then overridden=yes; return 1; fi\n'
+        '  keep_only "$stored" || return 1\n'
+        f"  returned={PreviousStorageKey.RESTORED}\n"
+        '  if [ -n "$check" ]; then\n'
+        f"    check_storage {_NEXT_HEARTBEAT_S}\n"
+        f'    if [ "$storage" = {_STORAGE_REFUSED} ]; then '
+        f"returned={PreviousStorageKey.RESTORED_REFUSED}; fi\n"
+        "  fi\n"
+        '  rm -rf -- "$kept" 2>/dev/null\n'
+        "}\n"
+    )
+
+
+def _storage_key_ends() -> str:
+    """Return the bash functions a storage key step ends with.
+
+    :return: Bash defining ``stop``, which reports the failure ``$1``, alone while nothing
+        was changed, by this run or an earlier one, and otherwise as ``finish`` does;
+        ``agent_gone``, which fails unless no pbm-agent process is left; ``finish``, which
+        reports the result ``$2``, empty for a failure, with the id of the key the member
+        now stores, what became of the former one, ``$3``, and whether no file of any key
+        is left, nor a process that could not be replaced, and then the failure ``$1``, if
+        any; ``finish_with_one``, which removes every key but the one in the form ``$1``
+        and reports the result ``$2``; ``put_back_failed``, which names the setting that
+        keeps the former key from the agent, too, when that is why; ``fail``, which puts
+        the former key back, when it may, and reports the failure ``$1``; and
+        ``verify_storage``, which fails unless the agent reports a working storage.
+    """
+    return (
+        "stop() {\n"
+        f'  if [ -n "$changed" ]; then finish "$1" "" {PreviousStorageKey.NONE}; fi\n'
+        '  report "$1"\n'
+        "  exit 1\n"
+        "}\n"
+        "no_key_files() {\n"
+        "  local file\n"
+        '  for file in "${key_files[@]}"; do\n'
+        '    if [ -e "$file" ] || [ -L "$file" ]; then return 1; fi\n'
+        "  done\n"
+        "}\n"
+        "agent_gone() {\n"
+        '  read_agent && [ "$pid" -eq 0 ] || return 1\n'
+        "  count_others\n"
+        '  [ "$others" -eq 0 ]\n'
+        "}\n"
+        "finish() {\n"
+        "  local gone=false\n"
+        "  read_stored\n"
+        f'  if no_key_files && {{ [ "$1" != {StepReport.AGENT_NOT_RESTARTED} ] '
+        "|| agent_gone; }; then gone=true; fi\n"
+        f"  report {StepReport.RESULT_BEGIN}\n"
+        '  printf \'{"result":%s,"key_ref":%s,"previous":"%s","no_key_files":%s}\\n\' '
+        '"$(quoted "$2")" "$(quoted "$ref")" "$3" "$gone"\n'
+        f"  report {StepReport.RESULT_END}\n"
+        '  if [ -z "$1" ]; then exit 0; fi\n'
+        '  report "$1"\n'
+        "  exit 1\n"
+        "}\n"
+        'quoted() { if [ -n "$1" ]; then printf \'"%s"\' "$1"; else printf null; fi; }\n'
+        "put_back_failed() {\n"
+        f"  local reason={StepReport.PUT_BACK_FAILED}\n"
+        f'  if [ -n "$overridden" ]; then reason={StepReport.STORAGE_KEY_OVERRIDDEN}; fi\n'
+        f'  finish "$reason" "" {PreviousStorageKey.NOT_RESTORED}\n'
+        "}\n"
+        "finish_with_one() {\n"
+        '  if ! { keep_only "$1" && rm -rf -- "$kept" 2>/dev/null; }; then\n'
+        f'    finish {StepReport.STORAGE_KEY_LEFTOVER} "" {PreviousStorageKey.NONE}\n'
+        "  fi\n"
+        f'  finish "" "$2" {PreviousStorageKey.NONE}\n'
+        "}\n"
+        f"{_SOME_ACTIONS}"
+        "fail() {\n"
+        '  if [ -z "$changed" ] || ! may_put_back; then stop "$1"; fi\n'
+        "  put_back || put_back_failed\n"
+        '  finish "$1" "" "$returned"\n'
+        "}\n"
+        f"{_SOME_ACTIONS}"
+        "verify_storage() {\n"
+        f"  check_storage {_NEXT_HEARTBEAT_S}\n"
+        "  case $storage in\n"
+        f"    {_STORAGE_OK}) ;;\n"
+        f"    {_STORAGE_REFUSED}) fail {StepReport.STORAGE_KEY_REFUSED} ;;\n"
+        f"    *) fail {StepReport.STORAGE_UNREACHABLE} ;;\n"
+        "  esac\n"
+        "}\n"
+    )
+
+
+def _put_storage_key(key_ref: str) -> str:
+    """Return the bash that stores the step's key and has the agent use it.
+
+    The key is in place already only when the whole text is, stored and loaded, never by
+    its id alone, which its first line ties to it. Up to the rename of the credential a
+    failure changed nothing, unless an earlier run already had: then the key is stored, or
+    the former one is kept.
+
+    :param key_ref: The key's id.
+    :return: The bash.
+    """
+    suffix = _STAGING_SUFFIX
+    return (
+        f"key_ref={shlex.quote(key_ref)}\n"
+        f"key_id=${{{CREDENTIAL_VAR}%% *}} key_secret=${{{CREDENTIAL_VAR}#* }}\n"
+        "key_text() {\n"
+        "  printf '# pmm-key-ref %s\\n[default]\\naws_access_key_id=%s\\n"
+        'aws_secret_access_key=%s\\n\' "$key_ref" "$key_id" "$key_secret"\n'
+        "}\n"
+        "wanted=$(key_text && printf x)\n"
+        "path=${paths[$form]}\n"
+        "unchanged() {\n"
+        '  [ ! -e "$kept" ] || return 1\n'
+        "  read_stored\n"
+        '  [ "$stored" = "$form" ] && [[ $stored_text == "$wanted" ]] '
+        '&& same "$drop_in" "$(drop_in_text "$form")" '
+        '&& same "$variables" "$(variables_text "$key_ref")" '
+        '&& uses_key "$wanted" "$key_ref"\n'
+        "}\n"
+        "write_new() {\n"
+        '  install -d -m 0700 -o root -g root "${path%/*}" 2>/dev/null '
+        '&& install -d -m 0755 "${drop_in%/*}" 2>/dev/null || return 1\n'
+        f'  if [ "$form" = {ConnectionFileForm.ENCRYPTED} ]; then\n'
+        "    key_text | systemd-creds encrypt "
+        f'--name={_STORAGE_CREDENTIAL_NAME} - "$path{suffix}" 2>/dev/null || return 1\n'
+        "  else\n"
+        f'    {{ key_text >"$path{suffix}"; }} 2>/dev/null || return 1\n'
+        "  fi\n"
+        f'  {{ variables_text "$key_ref" >"$variables{suffix}"; }} 2>/dev/null '
+        f'&& {{ drop_in_text "$form" >"$drop_in{suffix}"; }} 2>/dev/null '
+        f'&& chmod 0600 -- "$path{suffix}" '
+        f'&& chmod 0644 -- "$variables{suffix}" "$drop_in{suffix}" '
+        f'&& sync -- "$path{suffix}" "$variables{suffix}" "$drop_in{suffix}" 2>/dev/null\n'
+        "}\n"
+        "give_up() {\n"
+        "  remove_unfinished || true\n"
+        '  if [ -n "$made" ]; then rm -rf -- "$kept" 2>/dev/null || true; fi\n'
+        f"  stop {StepReport.WRITE_FAILED}\n"
+        "}\n"
+        "read_stored\n"
+        'if [ -e "$kept" ] || [[ $stored_text == "$wanted" ]]; then changed=yes; fi\n'
+        f"result={StorageKeyOutcome.UNCHANGED}\n"
+        "if ! unchanged; then\n"
+        f"  result={StorageKeyOutcome.STORED}\n"
+        "  require_one_agent\n"
+        '  if [ -n "$check" ]; then keep_stored || give_up; fi\n'
+        "  write_new || give_up\n"
+        f'  mv -f -- "$path{suffix}" "$path" 2>/dev/null || give_up\n'
+        "  changed=yes\n"
+        f'  put_in_place "$form" || fail {StepReport.WRITE_FAILED}\n'
+        f"  reload_agent || fail {StepReport.AGENT_NOT_RESTARTED}\n"
+        f'  uses_key "$wanted" "$key_ref" || fail {StepReport.STORAGE_KEY_OVERRIDDEN}\n'
+        "fi\n"
+        'if [ -n "$check" ]; then verify_storage; fi\n'
+        'finish_with_one "$form" "$result"\n'
+    )
+
+
+def _remove_storage_key() -> str:
+    """Return the bash that has the agent use no key of PMM's and removes every one.
+
+    Only what PMM sets has to be gone from the process: a person's own variables may name
+    another credentials file. Without ``check`` no key is kept or put back, and with it a
+    key an interrupted run kept still is.
+
+    Without ``check`` the files of the key also go when the agent does not start again,
+    or did not run at all, as no process can then need them. The primary is asked before
+    an agent is killed or started, but not before the files of one that is gone are
+    removed.
+
+    :return: The bash, which asks before a restart by itself.
+    """
+    return (
+        "remove_settings() {\n"
+        '  rm -f -- "$drop_in" "$variables" 2>/dev/null '
+        '&& sync -- "${drop_in%/*}" 2>/dev/null\n'
+        "}\n"
+        "remove_unused() {\n"
+        '  [ -z "$check" ] && systemctl daemon-reload && agent_gone '
+        '&& keep_only "" && rm -rf -- "$kept" 2>/dev/null\n'
+        "}\n"
+        "may_start=yes\n"
+        'if [ -z "$check" ] && agent_gone; then may_start=; else ask_ready; fi\n'
+        'if [ -z "$check" ]; then expected_ref=; fi\n'
+        'if [ -e "$kept" ]; then changed=yes; fi\n'
+        'if [ -e "$drop_in" ] || [ -e "$variables" ] || ! uses_none; then\n'
+        "  require_one_agent\n"
+        '  if [ -n "$check" ] && ! keep_stored; then\n'
+        "    remove_unfinished || true\n"
+        f"    stop {StepReport.WRITE_FAILED}\n"
+        "  fi\n"
+        "  changed=yes\n"
+        '  if [ -d "${drop_in%/*}" ]; then\n'
+        f"    remove_settings || fail {StepReport.WRITE_FAILED}\n"
+        "  fi\n"
+        '  if [ -z "$may_start" ]; then\n'
+        f"    remove_unused || fail {StepReport.AGENT_NOT_RESTARTED}\n"
+        f"    (ask_ready) >/dev/null || fail {StepReport.AGENT_NOT_RESTARTED}\n"
+        "  fi\n"
+        "  if ! reload_agent; then\n"
+        "    remove_unused || true\n"
+        f"    fail {StepReport.AGENT_NOT_RESTARTED}\n"
+        "  fi\n"
+        f"  uses_none || fail {StepReport.STORAGE_KEY_OVERRIDDEN}\n"
+        "fi\n"
+        'if [ -n "$check" ]; then verify_storage; fi\n'
+        f'finish_with_one "" {StorageKeyOutcome.REMOVED}\n'
+    )
+
+
+def _tidy_storage_key() -> str:
+    """Return the bash that leaves only the storage key that works.
+
+    With two keys on the member only the running agent's fresh report of the storage tells
+    which one that is. Without such a proof both stay.
+
+    :return: The bash, which asks before a restart by itself, as most often there is none.
+    """
+    return (
+        "proven() {\n"
+        '  [ -n "$ref" ] && same "$variables" "$(variables_text "$ref")" '
+        '&& uses_key "$stored_text" "$ref"\n'
+        "}\n"
+        "return_former() {\n"
+        "  ask_ready\n"
+        "  require_one_agent\n"
+        "  put_back || put_back_failed\n"
+        f'  if [ "$returned" = {PreviousStorageKey.RESTORED_REFUSED} ]; then\n'
+        f'    finish {StepReport.STORAGE_KEY_REFUSED} "" "$returned"\n'
+        "  fi\n"
+        f'  finish "" {StorageKeyOutcome.TIDIED} "$returned"\n'
+        "}\n"
+        "read_stored\n"
+        'if [ -z "$stored" ] && [ ! -e "$drop_in" ] && [ ! -e "$variables" ] '
+        '&& [ ! -e "$kept" ]; then\n'
+        f'  finish "" {StorageKeyOutcome.TIDIED} {PreviousStorageKey.NONE}\n'
+        "fi\n"
+        "if ! proven; then\n"
+        "  if may_put_back; then return_former; fi\n"
+        f"  stop {StepReport.STORAGE_KEY_UNPROVEN}\n"
+        "fi\n"
+        'if [ -e "$kept" ]; then\n'
+        f'  if [ -z "$check" ]; then stop {StepReport.STORAGE_KEY_UNDECIDED}; fi\n'
+        f"  check_storage {_RECHECKED_HEARTBEAT_S}\n"
+        f'  if [ "$storage" = {_STORAGE_REFUSED} ] && may_put_back; then '
+        "return_former; fi\n"
+        f'  if [ "$storage" != {_STORAGE_OK} ] || ! proven; then '
+        f"stop {StepReport.STORAGE_KEY_UNDECIDED}; fi\n"
+        "fi\n"
+        f'finish_with_one "$stored" {StorageKeyOutcome.TIDIED}\n'
+    )
+
+
+def build_storage_key_script(
+    *, nonce: str, recorded_at: int, params: PbmStorageKeyParams
+) -> str:
+    """Render the ``pbm_storage_key`` step's body.
+
+    The key is a systemd credential that only pbm-agent's process gets, in the form of an
+    AWS credentials file, and the agent's environment only names it. Below systemd 247 no
+    process has a copy of its own, so there the step refuses. Before it restarts the agent
+    the step asks the primary whether it may (:func:`_restart_ready_query`), and every
+    change ends with a proof of the key the new process uses. When that fails, or the
+    storage does not work, the former key comes back.
+
+    Re-running converges from wherever a run was stopped, as a key that is replaced stays
+    in :data:`STORAGE_KEY_PREVIOUS_DIR` until the new one is proven. One step at a time
+    works on a member, and one that starts after a newer one ran changes nothing.
+
+    :param nonce: The dispatch's nonce.
+    :param recorded_at: As :func:`_refuse_superseded` takes it.
+    :param params: What to do and which keys and storage it is about.
+    :return: The body, for ``put`` reading the key from :data:`CREDENTIAL_VAR`, its two
+        halves with a space between them.
+    """
+    ready = _ask_ready(
+        _restart_ready_query(StepReport.PBM_BUSY),
+        params.settled_commands,
+        limit_s=_READY_READ_MAX_S,
+    )
+    paths = " ".join(
+        f"[{form}]={STORAGE_CREDENTIAL_PATHS[form]}" for form in _STORAGE_KEY_SETTINGS
+    )
+    files = (
+        *STORAGE_CREDENTIAL_PATHS.values(),
+        STORAGE_DROP_IN_PATH,
+        STORAGE_VARIABLES_PATH,
+    )
+    unfinished = " ".join(f"{path}{_STAGING_SUFFIX}" for path in files)
+    key_files = " ".join(map(str, files))
+    connection = f"{_read_connection()}{_require_mongosh()}"
+    put = params.key_ref is not None
+    remove = params.action is StorageKeyAction.REMOVE
+    if params.key_ref is not None:
+        change = _put_storage_key(str(params.key_ref))
+    else:
+        change = _remove_storage_key() if remove else _tidy_storage_key()
+    return (
+        f"{_preamble(nonce)}"
+        "TMPDIR=$work\n"
+        f"{_READ_SYSTEMD_RELEASE}"
+        f'if [ "${{systemd_release:-0}}" -lt {_LOAD_CREDENTIAL_SYSTEMD} ]; then\n'
+        f"  report {StepReport.SYSTEMD_TOO_OLD}\n"
+        "  exit 1\n"
+        "fi\n"
+        f"{_hold_storage_key()}"
+        f"form={ConnectionFileForm.LOAD_CREDENTIAL}\n"
+        f'if [ "$systemd_release" -ge {_ENCRYPTED_SYSTEMD} ]; then '
+        f"form={ConnectionFileForm.ENCRYPTED}; fi\n"
+        f"declare -A paths=({paths})\n"
+        f"drop_in={STORAGE_DROP_IN_PATH} variables={STORAGE_VARIABLES_PATH}\n"
+        f"kept={STORAGE_KEY_PREVIOUS_DIR} loaded={_LOADED_STORAGE_KEY}\n"
+        f"unfinished=({unfinished})\n"
+        f'key_files=({key_files} "${{unfinished[@]}}" "$kept" "$kept{_STAGING_SUFFIX}")\n'
+        f"storage_id='{params.storage_id or ''}' operation_id={params.operation_id}\n"
+        f"expected_ref='{params.expected_ref or ''}'\n"
+        f"check='{'yes' if params.check else ''}'\n"
+        "changed='' made='' overridden=''\n"
+        f"{_storage_key_texts()}"
+        f"{_stored_storage_key()}"
+        f"{_agent_process()}"
+        f"{_restart_agent()}"
+        f"{_storage_key_proofs()}"
+        f"{_storage_key_changes()}"
+        f"{_storage_key_ends()}"
+        "require_one_agent() {\n"
+        "  if read_agent; then\n"
+        "    count_others\n"
+        '    if [ "$others" -eq 0 ]; then return; fi\n'
+        "  fi\n"
+        f"  stop {StepReport.AGENT_NOT_RESTARTED}\n"
+        "}\n"
+        f"{_refuse_superseded(recorded_at)}"
+        f"remove_unfinished || stop {StepReport.WRITE_FAILED}\n"
+        f"{_probe_credentials() if put else ''}"
+        f"{'' if remove else connection}"
+        "ask_ready() {\n"
+        f"{connection if remove else ''}"
+        f"{ready}"
+        "}\n"
+        f"{'ask_ready\n' if put else ''}"
+        f"{change}"
     )

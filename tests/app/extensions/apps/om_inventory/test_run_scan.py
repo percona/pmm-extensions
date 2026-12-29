@@ -661,6 +661,7 @@ class TestRunScan:
                     "package_version": "2.17.0",
                     "uri_path": "/etc/pbm-agent/pbm_connection.yaml",
                     "storage_key_file": "too_open",
+                    "storage_key_items": ["credential", "previous"],
                 },
                 "owned_packages": ["percona-server-mongodb"],
                 "system": {"os_id": "ubuntu"},
@@ -687,6 +688,7 @@ class TestRunScan:
             "pbm.host.package_version": "2.17.0",
             "pbm.host.uri_path": "/etc/pbm-agent/pbm_connection.yaml",
             "pbm.host.storage_key_file": "too_open",
+            "pbm.host.storage_key_items": ["credential", "previous"],
         }
 
     @pytest.mark.asyncio

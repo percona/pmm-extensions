@@ -25,19 +25,21 @@ parameters carry the configuration's version, and a shared-directory check step'
 storage directory, the check's id, its token and the members' numbers, and a step on
 one backup the backup's name and times, so a repeated dispatch key carrying another
 value is refused. So do a restore's steps their fields, the names of a user and its roles
-among them, never the password that comes with a user.
+among them, never the password that comes with a user, and a storage key step the id of
+the key, never the key.
 """
 
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import assert_never
+from typing import Any, assert_never
 
 from pydantic import SecretStr
 
 from app.extensions.apps.om_backup.models import (
     BackupManifestStepWrite,
     BackupStepKind,
+    CleanPbmRecordsStepWrite,
     ClusterInventoryStepWrite,
     HostStepWrite,
     PbmAgentRestartStepWrite,
@@ -52,8 +54,10 @@ from app.extensions.apps.om_backup.models import (
     PbmRestoreStartStepWrite,
     PbmRestoreWithdrawStepWrite,
     PbmStatusStepWrite,
+    PbmStorageKeyStepWrite,
     PbmUninstallStepWrite,
     RestoreStateStepWrite,
+    StorageKey,
     UserLoginStepWrite,
     UsersUpsertStepWrite,
     WriteBlockStepWrite,
@@ -62,6 +66,7 @@ from app.extensions.apps.om_backup.scripts import (
     build_agent_restart_script,
     build_agents_script,
     build_backup_start_script,
+    build_clean_records_script,
     build_cluster_inventory_script,
     build_config_apply_script,
     build_delete_backup_script,
@@ -72,12 +77,14 @@ from app.extensions.apps.om_backup.scripts import (
     build_restore_start_script,
     build_restore_state_script,
     build_status_script,
+    build_storage_key_script,
     build_uninstall_script,
     build_user_login_script,
     build_users_upsert_script,
     build_withdraw_script,
     build_write_block_script,
     connection_uri,
+    STORAGE_KEY_WAITS_S,
 )
 from app.extensions.apps.shared.om.dispatch import HostStepRequest
 from app.extensions.apps.shared.om.exec_artifact import ScriptScratch
@@ -248,6 +255,16 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
         target_kind=StepTargetKind.MEMBER,
         idempotent=True,
     ),
+    BackupStepKind.PBM_STORAGE_KEY: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
+    BackupStepKind.CLEAN_PBM_RECORDS: StepContract(
+        privilege=StepPrivilege.ROOT,
+        target_kind=StepTargetKind.MEMBER,
+        idempotent=True,
+    ),
 }
 
 #: How long each step's script may run before it is killed, in seconds: the
@@ -260,7 +277,10 @@ STEP_CONTRACTS: Mapping[BackupStepKind, StepContract] = {
 #: inventory step every collection's indexes. A restore's steps run one ``mongosh`` query,
 #: which waits up to 30 seconds each for a primary, for the connections and for most
 #: members; its start runs one ``pbm restore`` after that, and a restart waits up to 65
-#: seconds more for the old agent to end and the new one to stay.
+#: seconds more for the old agent to end and the new one to stay. A storage key step has 70
+#: seconds beside its own waits, as one stopped while it puts a key back leaves none proven.
+#: The clean-up of PBM's records writes each document that holds a key, one per backup, then
+#: waits up to 30 seconds for most members.
 STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.PBM_INSTALL_MEMBER: 900,
     BackupStepKind.PBM_UNINSTALL_MEMBER: 600,
@@ -282,6 +302,8 @@ STEP_TIMEOUTS_S: Mapping[BackupStepKind, int] = {
     BackupStepKind.WRITE_BLOCK: 120,
     BackupStepKind.USERS_UPSERT: 120,
     BackupStepKind.USER_LOGIN: 120,
+    BackupStepKind.PBM_STORAGE_KEY: STORAGE_KEY_WAITS_S + 70,
+    BackupStepKind.CLEAN_PBM_RECORDS: 300,
 }
 #: How long a check's clean-up may run when it also proves other members' directories,
 #: which it may have to wait for as a read waits for the marker.
@@ -298,14 +320,18 @@ class StepPlan:
     :param request: The step's contract, argv and non-secret parameters.
     :param timeout_s: How long the step's script may run.
     :param secret: What the step's script reads from the runner: the install step's
-        connection string or that of a write block step's own login, the configure step's
-        document, the password of the user step's user, or ``None`` for a step that reads
-        no secret from the request.
+        connection string or that of a login the request names, the configure step's
+        document, the password of the user step's user, the two halves of a storage key
+        with a space between them, or ``None`` for a step that reads no secret from the
+        request.
+    :param scrubbed: The secrets to take out of an error of the dispatch: both halves of a
+        storage key, each on its own.
     """
 
     request: HostStepRequest
     timeout_s: int
     secret: SecretStr | None
+    scrubbed: tuple[SecretStr, ...] = ()
 
 
 def _backup_script(body: _BackupStepWrite, nonce: str) -> str:
@@ -413,19 +439,88 @@ def _restore_secret(body: _RestoreStepWrite) -> SecretStr | None:
     return body.secret
 
 
-def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
+def _as_texts(params: Mapping[str, Any]) -> dict[str, str]:
+    """Return a step's parameters as the dispatch records them.
+
+    :param params: The parameters, as JSON values.
+    :return: Each one, a text as it is and any other value as JSON.
+    """
+    return {
+        name: value if isinstance(value, str) else json.dumps(value)
+        for name, value in params.items()
+    }
+
+
+def _plan_storage_key(
+    body: PbmStorageKeyStepWrite, nonce: str, recorded_at: int
+) -> StepPlan:
+    """Build the dispatch of one storage key step.
+
+    :param body: The validated request.
+    :param nonce: The dispatch's nonce, stamped on what the script reports.
+    :param recorded_at: When the step was recorded, in Unix milliseconds.
+    :return: The step's request, timeout and secret. A parameter without a value is left
+        out.
+    """
+    params: dict[str, str | int] = {"step_kind": body.step_kind.value}
+    halves: tuple[SecretStr, ...] = ()
+    if body.secret is not None:
+        key = StorageKey.model_validate_json(body.secret.get_secret_value())
+        halves = (key.access_key_id, key.secret_access_key)
+    return StepPlan(
+        request=HostStepRequest(
+            contract=STEP_CONTRACTS[body.step_kind],
+            argv=[
+                "bash",
+                "-c",
+                build_storage_key_script(
+                    nonce=nonce, recorded_at=recorded_at, params=body.params
+                ),
+            ],
+            params=params
+            | _as_texts(body.params.model_dump(mode="json", exclude_defaults=True)),
+        ),
+        timeout_s=STEP_TIMEOUTS_S[body.step_kind],
+        secret=SecretStr(" ".join(half.get_secret_value() for half in halves))
+        if halves
+        else None,
+        scrubbed=halves,
+    )
+
+
+def _timeout_s(body: HostStepWrite) -> int:
+    """Return how long the runner lets a step run.
+
+    :param body: The validated request.
+    :return: The limit of its kind, in seconds, or the longer one of a shared-directory
+        check that proves other members' files or a reading that lists the namespaces.
+    """
+    if isinstance(body, PbmFsCheckStepWrite) and body.params.peers:
+        return FS_CHECK_PROOF_TIMEOUT_S
+    if isinstance(body, PbmDescribeBackupStepWrite) and body.params.with_namespaces:
+        return DESCRIBE_NAMESPACES_TIMEOUT_S
+    return STEP_TIMEOUTS_S[body.step_kind]
+
+
+def plan_step(body: HostStepWrite, nonce: str, recorded_at: int) -> StepPlan:
     """Build the dispatch of one PBM host step.
 
     :param body: The validated request.
     :param nonce: The dispatch's nonce, stamped on what the script reports.
+    :param recorded_at: When the step was recorded, in Unix milliseconds, the same for
+        every repeat of the dispatch. A storage key step and the removal of PBM refuse to
+        follow a newer one by it.
     :return: The step's request, timeout and secret.
     """
+    if isinstance(body, PbmStorageKeyStepWrite):
+        return _plan_storage_key(body, nonce, recorded_at)
     params: dict[str, str | int] = {
         "step_kind": body.step_kind.value,
         "os": body.params.os.value,
     }
     secret: SecretStr | None = None
-    timeout_s = STEP_TIMEOUTS_S[body.step_kind]
+    scrubbed: tuple[SecretStr, ...] = ()
+    timeout_s = _timeout_s(body)
     match body:
         case PbmInstallStepWrite():
             script = build_install_script(
@@ -437,16 +532,16 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
             }
             secret = connection_uri(body.secret, body.params.mongod_port)
         case PbmUninstallStepWrite():
-            script = build_uninstall_script(nonce=nonce, os_=body.params.os)
+            script = build_uninstall_script(
+                nonce=nonce, recorded_at=recorded_at, os_=body.params.os
+            )
         case PbmAgentsStepWrite():
             script = build_agents_script(nonce=nonce)
         case PbmConfigApplyStepWrite():
             script = build_config_apply_script(nonce=nonce)
-            params["config_version"] = body.params.config_version
+            params |= body.params.model_dump(exclude={"os"}, exclude_defaults=True)
             secret = body.secret
         case PbmFsCheckStepWrite():
-            if body.params.peers:
-                timeout_s = FS_CHECK_PROOF_TIMEOUT_S
             script = build_fs_check_script(
                 nonce=nonce,
                 step_kind=body.step_kind,
@@ -475,18 +570,16 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
         ):
             script = _restore_script(body, nonce)
             secret = _restore_secret(body)
-            params |= {
-                name: value if isinstance(value, str) else json.dumps(value)
-                for name, value in body.params.model_dump(mode="json").items()
-            }
+            params |= _as_texts(body.params.model_dump(mode="json"))
+        case CleanPbmRecordsStepWrite():
+            login = body.params.login
+            script = build_clean_records_script(nonce=nonce, action=body.params.action)
+            secret = connection_uri(body.secret, login.mongod_port, login.username)
+            scrubbed = (body.secret,)
+            params |= _as_texts(body.params.model_dump(mode="json"))
         case _:
             script = _backup_script(body, nonce)
-            params |= body.params.model_dump(mode="json")
-            if isinstance(body, PbmDescribeBackupStepWrite):
-                if body.params.with_namespaces:
-                    timeout_s = DESCRIBE_NAMESPACES_TIMEOUT_S
-                else:
-                    del params["with_namespaces"]
+            params |= body.params.model_dump(mode="json", exclude_defaults=True)
     return StepPlan(
         request=HostStepRequest(
             contract=STEP_CONTRACTS[body.step_kind],
@@ -495,4 +588,5 @@ def plan_step(body: HostStepWrite, nonce: str) -> StepPlan:
         ),
         timeout_s=timeout_s,
         secret=secret,
+        scrubbed=scrubbed,
     )
