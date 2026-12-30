@@ -159,9 +159,12 @@ class TriggerRunRequest(BaseModel):
     :param data_path: Where mongod stores its data on every host. Defaults to
         the same value the column behind it carries
         (``migrations/versions/..._add_run_config_fields.py``), so a caller
-        that omits it gets the path the fixed-path contract used.
+        that omits it gets the path the fixed-path contract used. A ``.`` or
+        ``..`` segment is refused, since the OS resolves the path to a
+        directory the caller did not name.
     :param log_path: Where mongod writes its log file on every host. Same
-        default story as ``data_path``.
+        default story as ``data_path``, and the same refusal of ``.`` and
+        ``..`` segments.
     :param port: The port mongod listens on, on every host. Same default
         story as ``data_path``.
     :param bind_ip: The interface(s) mongod listens on, on every host.
