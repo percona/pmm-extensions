@@ -33,9 +33,11 @@ jobs:
       POETRY: poetry
     steps:
       - name: Restrict to release managers
-        if: github.actor != 'yyyyyyyan' && github.actor != 'maxbube'
+        if: >-
+          github.actor != 'yyyyyyyan' && github.actor != 'maxbube' &&
+          !(github.actor == 'JNKPercona' && (inputs.release_type == 'rc' || inputs.release_type == 'stable'))
         run: |
-          echo "::error::Only release managers (yyyyyyyan, maxbube) can trigger this workflow."
+          echo "::error::Only release managers (yyyyyyyan, maxbube) can trigger this workflow, and JNKPercona for rc and stable."
           exit 1
 
       - name: Validate inputs
